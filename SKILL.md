@@ -245,3 +245,78 @@ antes de aplicar los glob en memoria.
   serie. Serializar el CI solo protege cuando las ramas se tocan.
 - Un frente en rojo no detiene a los demas: aislar, corregir y
   relanzar solo ese frente.
+
+## Adopciones gratis (2026-12-17)
+
+- Mapa de repo antes de explorar: `scripts/repo_map.py <ruta>` (6000
+  caracteres, PageRank sintactico). Orienta, no prueba.
+- Busqueda en memoria: `scripts/memory_search.py "consulta"` (FTS5/BM25).
+- Choques entre ramas antes de integrar:
+  `scripts/check_branches.py <repo> <base> <rama...>` (merge-tree).
+- Coste por tarea: `B cost <task> --input-tokens N --output-tokens N
+  [--usd X]`; `B report` trae totales OpenTelemetry GenAI.
+- CI de verificacion: cache Gradle + jobs paralelos tests/lint/build.
+- Greptile como segundo revisor donde este instalado; no sustituye al
+  revisor independiente (no conoce requisitos ni no-objetivos).
+- Tecnologias revisadas: quedarse SQLite/Python/socket/worktrees/
+  GitHub Actions/ripgrep; cambiar solo con agentes en varias maquinas.
+
+## Requisitos EARS y contract tests
+
+Requisitos en formato EARS (una frase, un comportamiento comprobable):
+
+- Ubicuo: "El sistema debe <comportamiento>."
+- Por evento: "Cuando <disparador>, el sistema debe <respuesta>."
+  Ej.: "Cuando el usuario toca una cancion de los resultados, la cola
+  debe ser la playlist completa anclada en la tocada."
+- Por estado: "Mientras <estado>, el sistema debe <comportamiento>."
+  Ej.: "Mientras la busqueda este activa, reordenar debe estar
+  desactivado."
+- Condicional: "Si <condicion>, entonces el sistema debe <respuesta>."
+  Ej.: "Si ninguna entrada de la copia resuelve, entonces los
+  favoritos existentes deben conservarse."
+- Opcional: "Donde <funcion este presente>, el sistema debe ..."
+
+Cada requisito numerado (REQ1, REQ2...) mapea a un test o comprobacion
+concreta; sin mapeo, no entra en el contrato.
+
+Contract tests entre frentes: obligatorios cuando dos frentes comparten
+interfaz (una funcion, un formato, un evento de pizarra). Quien consume
+la interfaz escribe el test contra el contrato publicado, antes o a la
+vez que el productor implementa; el test vive en la zona del consumidor
+o en una carpeta comun acordada, nunca solo en la del productor. Si el
+contract test falla, no se integra: o el productor cumple el contrato o
+el lider publica un contrato nuevo que sustituye al anterior y ambos
+frentes ajustan. Cambiar la interfaz sin actualizar el contract test es
+un hallazgo importante de revision.
+
+## Cuando usar MCP y Robolectric
+
+- MCP: interfaz tipada de la pizarra para agentes externos o de otro
+  runtime (`scripts/board_mcp.py`, stdio). Agentes propios siguen con
+  CLI/socket; MCP no sustituye a la pizarra, la expone.
+- Robolectric/Paparazzi: verificar interfaz Android sin telefono ni
+  emulador en la rama de verificacion del fork. Solo si el proyecto ya
+  los trae o la prueba en el fork demuestra que son rapidos y estables;
+  no anadir dependencias a un PR upstream solo para verificar.
+
+## Gemini como segundo par de ojos
+
+`scripts/gemini_worker.py` usa el conector Gemini existente (la clave
+vive en el conector, nunca en codigo ni argumentos). Modos: `review
+--diff-file F`, `ask --prompt-file F`, `board-task --db DB --task ID`.
+
+Cuando usarlo:
+- Segundo revisor barato de un diff, ademas del revisor Muse.
+- Tareas simples de texto: resumir, clasificar, redactar borradores.
+- Contexto muy largo (Gemini admite ~1M tokens): leer un log o un
+  archivo enorme y devolver lo relevante.
+
+Cuando NO:
+- Decisiones del equipo: las toma el lider con hechos verificados.
+- Codigo sin revisar: Gemini no edita ni cierra tareas; su salida entra
+  en la pizarra como `suspected` y un agente Muse la comprueba.
+- Datos privados o credenciales en el prompt: sale a Google.
+
+Limites: free tier con rate limits (429 = esperar y reintentar una
+vez); entrada truncada a 100k caracteres; timeout por llamada.

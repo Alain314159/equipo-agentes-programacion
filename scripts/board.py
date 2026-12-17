@@ -15,6 +15,8 @@ import contextlib
 import fnmatch
 import io
 import json
+import re
+import unicodedata
 import sqlite3
 import sys
 import time
@@ -36,7 +38,10 @@ CREATE TABLE IF NOT EXISTS tasks(
   depends_on TEXT NOT NULL DEFAULT '[]',
   files TEXT NOT NULL DEFAULT '[]',
   evidence TEXT DEFAULT '', result TEXT DEFAULT '',
-  created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT);
+  created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  cost_usd REAL NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS events(
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   ts TEXT NOT NULL, author TEXT NOT NULL, type TEXT NOT NULL,
@@ -109,6 +114,9 @@ MIGRATION_COLUMNS = [
     ("tasks", "namespace", "TEXT"),
     ("tasks", "lease_expires_at", "TEXT"),
     ("agents", "last_seen_seq", "INTEGER NOT NULL DEFAULT 0"),
+    ("tasks", "input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("tasks", "output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("tasks", "cost_usd", "REAL NOT NULL DEFAULT 0"),
 ]
 SCHEMA_TABLES = {"run", "agents", "tasks", "events", "deliveries",
                  "reservations", "agent_topics", "agent_files", "agent_seen"}
@@ -766,6 +774,58 @@ def cmd_watch(db, a):
         time.sleep(0.2)
 
 
+def _norm_summary(text):
+    """Resumen normalizado para detectar repeticiones: sin acentos,
+    minusculas, sin numeros ni puntuacion, espacios colapsados."""
+    t = unicodedata.normalize("NFKD", text or "")
+    t = "".join(c for c in t if not unicodedata.combining(c)).lower()
+    t = re.sub(r"\d+", "#", t)
+    t = re.sub(r"[^a-z# ]+", " ", t)
+    return " ".join(t.split())
+
+
+def stuck_actions(db):
+    """Detector de agentes atascados (literatura MAST: deteccion
+    estructural barata gana al juez LLM). Tres senales:
+    - mismo autor publica resumen casi identico 3+ veces (bucle)
+    - tarea running sin heartbeat reciente del dueno (>10 min)
+    - agente con 20+ eventos y tarea running sin cerrar ninguna
+      (presupuesto de pasos agotado sin entregar)"""
+    actions = []
+    groups = {}
+    for e in db.execute("SELECT seq,author,summary FROM events ORDER BY seq"):
+        key = (e["author"], _norm_summary(e["summary"]))
+        if key[1]:
+            groups.setdefault(key, []).append(e)
+    for (author, _), evs in sorted(groups.items()):
+        if len(evs) >= 3:
+            actions.append({"action": "stuck-repeated", "agent": author,
+                            "count": len(evs),
+                            "seqs": [e["seq"] for e in evs],
+                            "summary": evs[-1]["summary"]})
+    cutoff = (datetime.now(timezone.utc)
+              - timedelta(minutes=10)).isoformat(timespec="milliseconds")
+    for t in db.execute(
+            "SELECT t.id,t.owner,ag.heartbeat_at FROM tasks t"
+            " LEFT JOIN agents ag ON ag.name=t.owner"
+            " WHERE t.status='running' ORDER BY t.id"):
+        if t["owner"] and (not t["heartbeat_at"]
+                           or t["heartbeat_at"] < cutoff):
+            actions.append({"action": "stuck-no-heartbeat",
+                            "task": t["id"], "agent": t["owner"],
+                            "heartbeat_at": t["heartbeat_at"]})
+    for r in db.execute(
+            "SELECT e.author, COUNT(*) c FROM events e"
+            " WHERE EXISTS (SELECT 1 FROM tasks t WHERE t.owner=e.author"
+            "  AND t.status='running')"
+            " AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.owner=e.author"
+            "  AND t.status IN ('done','review'))"
+            " GROUP BY e.author HAVING c>=20 ORDER BY e.author"):
+        actions.append({"action": "stuck-many-events", "agent": r["author"],
+                        "events": r["c"]})
+    return actions
+
+
 def cmd_next_actions(db, a):
     actions = []
     for t in db.execute("SELECT * FROM tasks WHERE status='review' ORDER BY id"):
@@ -792,7 +852,29 @@ def cmd_next_actions(db, a):
         actions.append({"action": "ack-overdue", "agent": r["recipient"],
                         "seq": r["event_seq"], "since": r["created_at"],
                         "summary": r["summary"]})
+    actions.extend(stuck_actions(db))
     out({"actions": actions})
+
+
+def cmd_cost(db, a):
+    """Acumula coste de una tarea (tokens/USD). Nombres OpenTelemetry GenAI
+    en la salida para poder exportar a cualquier observabilidad manana."""
+    if a.input_tokens < 0 or a.output_tokens < 0 or a.usd < 0:
+        raise SystemExit("coste negativo no permitido")
+    with write_txn(db):
+        cur = db.execute(
+            "UPDATE tasks SET input_tokens=input_tokens+?,"
+            " output_tokens=output_tokens+?, cost_usd=cost_usd+? WHERE id=?",
+            (a.input_tokens, a.output_tokens, a.usd, a.task))
+        if not cur.rowcount:
+            raise SystemExit(f"tarea no existe: {a.task}")
+        t = db.execute("SELECT input_tokens,output_tokens,cost_usd FROM tasks"
+                       " WHERE id=?", (a.task,)).fetchone()
+    out({"ok": True, "task": a.task,
+         "gen_ai.usage.input_tokens": t["input_tokens"],
+         "gen_ai.usage.output_tokens": t["output_tokens"],
+         "gen_ai.usage.total_tokens": t["input_tokens"] + t["output_tokens"],
+         "cost_usd": round(t["cost_usd"], 6)})
 
 
 def cmd_report(db, a):
@@ -827,6 +909,24 @@ def cmd_report(db, a):
                             .total_seconds(), 1)
                       if t["started_at"] and t["finished_at"] else None)
             for t in st["tasks"]},
+        "task_costs": {
+            t["id"]: {
+                "gen_ai.usage.input_tokens": t["input_tokens"] or 0,
+                "gen_ai.usage.output_tokens": t["output_tokens"] or 0,
+                "gen_ai.usage.total_tokens": (t["input_tokens"] or 0)
+                                             + (t["output_tokens"] or 0),
+                "cost_usd": round(t["cost_usd"] or 0, 6),
+            } for t in st["tasks"]},
+        "cost_totals": {
+            "gen_ai.usage.input_tokens": sum(t["input_tokens"] or 0
+                                             for t in st["tasks"]),
+            "gen_ai.usage.output_tokens": sum(t["output_tokens"] or 0
+                                              for t in st["tasks"]),
+            "gen_ai.usage.total_tokens": sum((t["input_tokens"] or 0)
+                                             + (t["output_tokens"] or 0)
+                                             for t in st["tasks"]),
+            "cost_usd": round(sum(t["cost_usd"] or 0 for t in st["tasks"]), 6),
+        },
         "agents": {
             r["name"]: {
                 "events": db.execute(
@@ -932,6 +1032,12 @@ def build_parser():
     s = sub.add_parser("wait"); s.add_argument("agent")
     s.add_argument("--seconds", type=float, default=60)
     s.add_argument("--since", type=int, default=0); s.set_defaults(fn=cmd_wait)
+
+    s = sub.add_parser("cost"); s.add_argument("task")
+    s.add_argument("--input-tokens", type=int, default=0)
+    s.add_argument("--output-tokens", type=int, default=0)
+    s.add_argument("--usd", type=float, default=0.0)
+    s.set_defaults(fn=cmd_cost)
 
     s = sub.add_parser("report"); s.set_defaults(fn=cmd_report)
 

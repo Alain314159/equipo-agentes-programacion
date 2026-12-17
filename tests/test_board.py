@@ -494,3 +494,61 @@ class BoardFixCoreTest(unittest.TestCase):
         self.assertIn("viejo", ev["delivered_to"])  # backfill de topics
         ctx = self.board("context", "viejo")
         self.assertIn("vieja", ctx)  # status verified migrado, visible
+
+
+class BoardCostTest(BoardTest):
+    def test_cost_acumula_y_report(self):
+        self.board("task", "t1", "--title", "x")
+        out = self.board("cost", "t1", "--input-tokens", "1000",
+                         "--output-tokens", "200", "--usd", "0.01")
+        self.assertEqual(out["gen_ai.usage.total_tokens"], 1200)
+        out = self.board("cost", "t1", "--input-tokens", "500",
+                         "--output-tokens", "100", "--usd", "0.005")
+        self.assertEqual(out["gen_ai.usage.input_tokens"], 1500)
+        rep = self.board("report")
+        self.assertEqual(rep["task_costs"]["t1"]["gen_ai.usage.total_tokens"],
+                         1800)
+        self.assertAlmostEqual(rep["cost_totals"]["cost_usd"], 0.015)
+        self.board("cost", "nope", "--input-tokens", "1", expect_ok=False)
+        self.board("cost", "t1", "--input-tokens", "-5", expect_ok=False)
+
+
+class BoardStuckTest(BoardTest):
+    def actions(self, kind):
+        out = self.board("next-actions")
+        return [a for a in out["actions"] if a["action"] == kind]
+
+    def test_repetidos_casi_identicos(self):
+        for i in range(3):
+            self.board("publish", "ana", "discovery",
+                       f"El test {i} sigue fallando igual")
+        got = self.actions("stuck-repeated")
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["agent"], "ana")
+        self.assertEqual(got[0]["count"], 3)
+
+    def test_dos_repeticiones_no_dispara(self):
+        for _ in range(2):
+            self.board("publish", "ana", "discovery", "mismo aviso")
+        self.assertEqual(self.actions("stuck-repeated"), [])
+
+    def test_running_sin_heartbeat(self):
+        self.board("task", "t1", "--title", "x")
+        self.board("claim", "t1", "ana")
+        self.assertEqual(self.actions("stuck-no-heartbeat"), [])
+        import sqlite3
+        db = sqlite3.connect(self.db)
+        db.execute("UPDATE agents SET heartbeat_at='2020-01-01T00:00:00+00:00'"
+                   " WHERE name='ana'")
+        db.commit(); db.close()
+        got = self.actions("stuck-no-heartbeat")
+        self.assertEqual([g["task"] for g in got], ["t1"])
+
+    def test_muchos_eventos_sin_cerrar(self):
+        self.board("task", "t1", "--title", "x")
+        self.board("claim", "t1", "ana")
+        for i in range(20):
+            self.board("publish", "ana", "note", f"paso distinto numero {i} abc{i}")
+        got = self.actions("stuck-many-events")
+        self.assertEqual(len(got), 1)
+        self.assertGreaterEqual(got[0]["events"], 20)

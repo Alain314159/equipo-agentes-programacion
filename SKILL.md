@@ -77,6 +77,10 @@ disjuntas y los contratos lo permitan.**
    los que aun no trabajan, `--status planned` (no reciben avisos hasta
    reclamar su tarea). El lider no se suscribe a todo: vigila con
    `B watch --important-only` en segundo plano y recibe dirigidos.
+   Si la pizarra lleva varios problemas a la vez, cada problema tiene su
+   **namespace** (`--namespace issue315` en tareas y eventos): las
+   suscripciones y el contexto se acotan por namespace y solo se cruza
+   lo que de verdad se solapa, con un tema comun para esos solapes.
 3. **Opciones antes de decidir.** Tras explorar y antes de repartir, el
    lider pone sobre la mesa las opciones reales de enfoque que la
    exploracion revelo (patron existente a copiar, punto de
@@ -97,6 +101,10 @@ disjuntas y los contratos lo permitan.**
    Publica las interfaces entre modulos como `decision` verificada.
    Crea tareas con dependencias y zona de archivos; cada implementador
    reserva su zona (`B reserve`) y trabaja en rama o worktree propio.
+   Decisiones y contratos que otros ya estan usando se publican con
+   compare-and-set: `B publish ... --expect-version <version-leida>`;
+   si la pizarra cambio desde que leiste, la publicacion falla sin
+   escribir y hay que releer antes de decidir, nunca pisar en silencio.
 5. **Paquete de contexto minimo, por referencias.** A cada agente: su
    tarea y contrato, la salida de `B context <agente> --task <id>`
    (incluye memoria del proyecto y ultimos eventos que le afectan),
@@ -114,17 +122,37 @@ disjuntas y los contratos lo permitan.**
    - `important`: cambia el trabajo de otro o le ahorra un error.
    - `info`: todo lo demas. Inflar severidades satura buzones.
    Sospecha y hecho se distinguen (`--confidence`). Una decision que
-   reemplaza a otra va con `--supersedes <seq>`.
+   reemplaza a otra va con `--supersedes <seq>`. Cada evento tiene
+   estado: `proposed` (sospecha), `verified` (verificado) o `rejected`;
+   un hallazgo que resulta falso se rechaza con
+   `B reject <seq> --by <agente> --reason "..."` y deja de entrar en los
+   contextos, para que el error no siga circulando. Las dudas se
+   publican como `question` y se responden enlazadas con
+   `B answer <seq> <agente> "<texto>"`; las preguntas sin respuesta
+   quedan visibles en el snapshot hasta que alguien las cierra.
 7. **Buzon, espera y confirmacion.** Cada agente revisa `B inbox` antes
    de cada tanda de ediciones, tras cada test importante y antes de
    entregar; confirma con `B ack <agente> <seq> no-afecta|ajusto|bloqueado`
-   (o `ack-all` tras leer el contexto). Para empuje real, el agente puede
-   dejar `B wait <agente> --seconds 600` en segundo plano: al llegar un
-   aviso importante/critico el comando termina y lo despierta con el aviso.
+   (o `ack-all` tras leer el contexto). Con muchos avisos, primero
+   `B inbox <agente> --digest` (conteos por severidad y resumenes
+   importantes/criticos) y solo bajar al detalle si algo le afecta.
+   Para reentrar en el trabajo sin releer todo, `B context <agente>
+   --delta` devuelve solo lo nuevo desde la ultima vez que miro y
+   actualiza su marca; el contexto completo es para la primera entrada
+   o tras una ausencia larga. Para empuje real, el agente puede dejar
+   `B wait <agente> --seconds 600` en segundo plano: al llegar un aviso
+   importante/critico el comando termina y lo despierta con el aviso.
    La pizarra impide cerrar tareas con avisos sin confirmar o sin evidencia.
 8. **Vigilancia del lider y criterio de abandono.** Sigue
    `B watch --important-only`; al ver una entrega importante/critica la
    empuja al afectado con mensaje directo (interrumpe si es critica).
+   El controlador determinista es `B next-actions`: lista lo que pide
+   accion (revision pendiente, tarea caducada, pregunta abierta,
+   bloqueada, importante sin confirmar >10 min); el lider lo consulta
+   entre fases en vez de reconstruir el estado de cabeza. Las tareas
+   reclamadas tienen alquiler de 15 min que el latido del dueno renueva
+   (`B heartbeat <agente>`); si caduca, `B reclaim` lista y recupera
+   las tareas de agentes caidos para reasignarlas sin bloquear al resto.
    Agente atascado sin eventos ni progreso, o enfoque que no converge
    tras dos rondas de correccion: se abandona esa via y se replantea
    (reduce la tarea, cambia el reparto, otra opcion de la fase 3 o
@@ -147,15 +175,51 @@ disjuntas y los contratos lo permitan.**
    primera aprueba limpia, no se repite. Nada se integra con hallazgos
    importantes/criticos abiertos.
 11. **Integracion.** Una rama cada vez, tests tras cada union.
-12. **Cierre con metricas y memoria.** `B report` (duracion, tareas,
-    eventos, hallazgos importantes, latencia de confirmacion de agentes
-    activos) y comparacion honesta contra trabajar solo: tiempo, errores
-    cazados, trabajo rehecho. Guarda lo aprendido del proyecto con
+12. **Cierre con metricas y memoria.** `B report` (duracion total y por
+    tarea, eventos y confirmaciones por agente, hallazgos importantes,
+    latencia de confirmacion de agentes activos) y comparacion honesta
+    contra trabajar solo: tiempo, errores cazados, trabajo rehecho. Guarda lo aprendido del proyecto con
     `B remember "<leccion>"` y los fallos del propio sistema en esta skill.
     Al usuario: que se hizo, que se comprobo, que no (p. ej. sin
     dispositivo real) y que queda abierto. Tras entregar (PR abierto),
     queda vigilancia de respuestas del mantenedor/CI: avisar solo si hay
     respuesta, conflicto, rojo, merge o cierre.
+
+## Escala: muchos agentes
+
+El coste por comando es arrancar Python, no SQLite. Con pocos agentes
+no importa; con decenas publicando a la vez, usa el proceso residente:
+
+- `B serve --socket <ruta>`: pizarra residente en un socket unix; cada
+  peticion es una linea JSON `{"argv": [...]}` y responde la salida.
+- Cliente: `board.py --socket <ruta> --db <db> <comando> ...`, misma
+  sintaxis, sin arranque por comando.
+- `B batch`: lee lineas JSON de stdin y las ejecuta en un solo proceso;
+  para rafagas de comandos del lider (crear agentes/tareas en bloque).
+
+Internamente la pizarra escribe con `BEGIN IMMEDIATE` y
+`synchronous=NORMAL` (WAL): muchos escritores sin errores de bloqueo,
+a cambio de poder perder el ultimo segundo de eventos si la maquina se
+apaga de golpe. Las suscripciones viven en tablas normalizadas
+(`agent_topics`, `agent_files`) y el enrutado filtra candidatos por SQL
+antes de aplicar los glob en memoria.
+
+## Comandos de la pizarra (resumen)
+
+| Comando | Cuando |
+|---|---|
+| `init/agent/task/claim/task-status` | montar el trabajo y repartir |
+| `publish` (`--namespace`, `--expect-version`, `--supersedes`) | publicar hechos, decisiones y contratos |
+| `reject <seq> --by --reason` | hallazgo falso: fuera de contextos |
+| `answer <seq> <agente> "<texto>"` | responder una pregunta enlazada |
+| `inbox [--digest]` / `ack` / `ack-all` / `wait` | buzon y confirmaciones |
+| `context [--delta] [--namespace]` | paquete minimo; delta al reentrar |
+| `reserve/release` | dueno unico por zona de archivos |
+| `heartbeat` / `reclaim` | alquiler de tareas y agentes caidos |
+| `next-actions` | controlador: que pide accion ahora |
+| `snapshot` / `watch` / `report` | estado, vigilancia y metricas |
+| `serve --socket` / `--socket` / `batch` | muchos agentes, sin arranque por comando |
+| `remember` | leccion a la memoria del proyecto |
 
 ## Reglas duras
 
@@ -164,3 +228,20 @@ disjuntas y los contratos lo permitan.**
 - El revisor nunca es quien implemento esa tarea.
 - Compilar en verde no prueba que funcione en dispositivo real: decirlo.
 - Si el equipo no aporta, disuelvelo y termina solo. La metrica manda.
+
+## Lecciones de la prueba triple (2026-12-17, PixelPlayerOSS #315/#319/#334)
+
+- Suscripciones por problema, no globales: con temas genericos
+  (contrato/cola/textos) todos recibieron todo (188 entregas, 91
+  importantes sin confirmar de agentes ya terminados). Temas por issue
+  (issue315, issue319...) + un tema comun solo para solapes reales.
+- Agente que cierra su ultima tarea pasa a `done` y deja de recibir
+  entregas (implementado en board.py con test).
+- El vigilante es de un solo aviso: al saltar, relanzarlo si quedan
+  frentes activos, o el resto de la prueba queda sin vigilancia.
+- Tests no compilados en local fallan por imports (io.mockk.any):
+  antes del CI, revisar imports nuevos contra patrones del repo.
+- CI de ramas independientes en paralelo; la integracion y los PR en
+  serie. Serializar el CI solo protege cuando las ramas se tocan.
+- Un frente en rojo no detiene a los demas: aislar, corregir y
+  relanzar solo ese frente.

@@ -11,12 +11,14 @@ Solo biblioteca estandar. Uso: board.py --db <ruta> <comando> ...
 Todos los comandos imprimen JSON (excepto snapshot/context en markdown).
 """
 import argparse
+import contextlib
 import fnmatch
+import io
 import json
 import sqlite3
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS run(
@@ -53,7 +55,19 @@ CREATE TABLE IF NOT EXISTS reservations(
   PRIMARY KEY(pattern, owner));
 CREATE INDEX IF NOT EXISTS idx_deliveries_recipient ON deliveries(recipient, ack_at);
 CREATE INDEX IF NOT EXISTS idx_events_type ON events(type);
+CREATE TABLE IF NOT EXISTS agent_topics(
+  agent TEXT NOT NULL, topic TEXT NOT NULL, PRIMARY KEY(agent, topic));
+CREATE TABLE IF NOT EXISTS agent_files(
+  agent TEXT NOT NULL, pattern TEXT NOT NULL, PRIMARY KEY(agent, pattern));
+CREATE INDEX IF NOT EXISTS idx_agent_topics_topic ON agent_topics(topic);
+CREATE INDEX IF NOT EXISTS idx_agent_files_agent ON agent_files(agent);
+CREATE TABLE IF NOT EXISTS agent_seen(
+  agent TEXT NOT NULL, namespace TEXT NOT NULL DEFAULT '',
+  last_seen_seq INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(agent, namespace));
 """
+
+LEASE_MINUTES = 15
 
 EVENT_TYPES = {"discovery", "blocker", "question", "decision",
                "interface-change", "test-result", "delivery", "note"}
@@ -66,19 +80,95 @@ def now():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
+def lease_until():
+    return (datetime.now(timezone.utc)
+            + timedelta(minutes=LEASE_MINUTES)).isoformat(timespec="milliseconds")
+
+
+@contextlib.contextmanager
+def write_txn(db):
+    """Escritura con BEGIN IMMEDIATE: evita SQLITE_BUSY de transacciones
+    diferidas que leen y luego intentan escribir."""
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        db.execute("COMMIT")
+    except Exception:
+        db.execute("ROLLBACK")
+        raise
+
+
+MIGRATION_COLUMNS = [
+    ("events", "supersedes", "INTEGER"),
+    ("run", "memory_path", "TEXT"),
+    ("events", "status", "TEXT NOT NULL DEFAULT 'proposed'"),
+    ("events", "reply_to", "INTEGER"),
+    ("events", "namespace", "TEXT"),
+    ("events", "rejected_by", "TEXT"),
+    ("events", "reject_reason", "TEXT"),
+    ("tasks", "namespace", "TEXT"),
+    ("tasks", "lease_expires_at", "TEXT"),
+    ("agents", "last_seen_seq", "INTEGER NOT NULL DEFAULT 0"),
+]
+SCHEMA_TABLES = {"run", "agents", "tasks", "events", "deliveries",
+                 "reservations", "agent_topics", "agent_files", "agent_seen"}
+
+
+def _migration_needed(db):
+    """Solo lectura: True si faltan tablas/columnas (pizarra vieja o nueva)."""
+    tables = {r[0] for r in db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    if not SCHEMA_TABLES <= tables:
+        return True
+    for table, col, _ddl in MIGRATION_COLUMNS:
+        cols = [r[1] for r in db.execute(f"PRAGMA table_info({table})")]
+        if col not in cols:
+            return True
+    return False
+
+
+def _migrate(db):
+    """Migracion/backfill; llamar solo dentro de BEGIN IMMEDIATE."""
+    tables = {r[0] for r in db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    fresh_subs = not {"agent_topics", "agent_files"} <= tables
+    for stmt in SCHEMA.split(";"):
+        if stmt.strip():
+            db.execute(stmt)
+    status_added = False
+    for table, col, ddl in MIGRATION_COLUMNS:
+        cols = [r[1] for r in db.execute(f"PRAGMA table_info({table})")]
+        if col not in cols:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+            status_added = status_added or (table, col) == ("events", "status")
+    if status_added:
+        db.execute("UPDATE events SET status='verified'"
+                   " WHERE confidence='verified' AND status='proposed'")
+    if fresh_subs:
+        # Backfill unico de suscripciones normalizadas desde el JSON historico.
+        for ag in db.execute("SELECT name,topics,files FROM agents"):
+            for t in jlist(ag["topics"]):
+                db.execute("INSERT OR IGNORE INTO agent_topics VALUES(?,?)",
+                           (ag["name"], t))
+            for f in jlist(ag["files"]):
+                db.execute("INSERT OR IGNORE INTO agent_files VALUES(?,?)",
+                           (ag["name"], f))
+
+
 def connect(path):
     db = sqlite3.connect(path, timeout=30, isolation_level=None)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA synchronous=NORMAL")
     db.execute("PRAGMA busy_timeout=30000")
     db.execute("PRAGMA foreign_keys=ON")
-    db.executescript(SCHEMA)
-    cols = [r[1] for r in db.execute("PRAGMA table_info(events)")]
-    if "supersedes" not in cols:
-        db.execute("ALTER TABLE events ADD COLUMN supersedes INTEGER")
-    cols = [r[1] for r in db.execute("PRAGMA table_info(run)")]
-    if "memory_path" not in cols:
-        db.execute("ALTER TABLE run ADD COLUMN memory_path TEXT")
+    # Sin escrituras en el camino normal (lecturas incluidas): migrar solo
+    # si falta algo, y entonces dentro de BEGIN IMMEDIATE re-comprobando,
+    # para que dos procesos abriendo una pizarra vieja no choquen en ALTER.
+    if _migration_needed(db):
+        with write_txn(db):
+            if _migration_needed(db):
+                _migrate(db)
     return db
 
 
@@ -115,7 +205,8 @@ def relevant(agent, topics, files, recipients):
 
 def publish(db, author, type_, summary, severity="info", confidence="suspected",
             detail="", evidence="", topics=None, files=None, task_id=None,
-            recipients=None, supersedes=None):
+            recipients=None, supersedes=None, namespace=None,
+            expect_version=None, reply_to=None):
     topics, files, recipients = topics or [], files or [], recipients or []
     if type_ not in EVENT_TYPES:
         raise SystemExit(f"tipo invalido: {type_} (validos: {sorted(EVENT_TYPES)})")
@@ -123,34 +214,75 @@ def publish(db, author, type_, summary, severity="info", confidence="suspected",
         raise SystemExit(f"severidad invalida: {severity}")
     if confidence not in CONFIDENCES:
         raise SystemExit(f"confianza invalida: {confidence}")
-    db.execute("BEGIN IMMEDIATE")
-    try:
+    with write_txn(db):
+        if expect_version is not None:
+            version = db.execute(
+                "SELECT COALESCE(MAX(seq),0) v FROM events").fetchone()["v"]
+            if version != expect_version:
+                raise SystemExit(
+                    f"compare-and-set: version actual {version} != "
+                    f"esperada {expect_version}; no se publica")
+        status = "verified" if confidence == "verified" else "proposed"
         cur = db.execute(
             "INSERT INTO events(ts,author,type,severity,confidence,summary,"
-            "detail,evidence,topics,files,task_id,supersedes) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "detail,evidence,topics,files,task_id,supersedes,status,reply_to,"
+            "namespace) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (now(), author, type_, severity, confidence, summary, detail,
              evidence, json.dumps(topics), json.dumps(files), task_id,
-             supersedes))
+             supersedes, status, reply_to, namespace))
         seq = cur.lastrowid
         if supersedes:
             db.execute("UPDATE deliveries SET ack_at=?,ack_impact='superado' "
                        "WHERE event_seq=? AND ack_at IS NULL",
                        (now(), supersedes))
         delivered = []
-        for agent in db.execute("SELECT * FROM agents WHERE status='active'"):
-            if agent["name"] == author:
+        # Candidatos por SQL (temas normalizados / destinatarios); el glob
+        # de archivos se comprueba en memoria solo sobre candidatos.
+        cand = {}
+        if recipients:
+            q = ("SELECT * FROM agents WHERE status='active' AND name IN (%s)"
+                 % ",".join("?" * len(recipients)))
+            for agent in db.execute(q, recipients):
+                cand[agent["name"]] = agent
+        else:
+            if topics:
+                q = ("SELECT a.* FROM agents a JOIN agent_topics t"
+                     " ON t.agent=a.name WHERE a.status='active'"
+                     " AND t.topic IN (%s)" % ",".join("?" * len(topics)))
+                for agent in db.execute(q, topics):
+                    cand[agent["name"]] = agent
+                # Suscripciones con glob (p. ej. issue*): candidatas por
+                # patron y comprobacion en memoria, como hacia relevant().
+                for agent in db.execute(
+                        "SELECT DISTINCT a.* FROM agents a"
+                        " JOIN agent_topics t ON t.agent=a.name"
+                        " WHERE a.status='active' AND (t.topic LIKE '%*%'"
+                        " OR t.topic LIKE '%?%' OR t.topic LIKE '%[%'"
+                        " ESCAPE '\\')"):
+                    pats = [r["topic"] for r in db.execute(
+                        "SELECT topic FROM agent_topics WHERE agent=?",
+                        (agent["name"],))]
+                    if match_any(pats, topics):
+                        cand[agent["name"]] = agent
+            if files:
+                for agent in db.execute(
+                        "SELECT DISTINCT a.* FROM agents a"
+                        " JOIN agent_files f ON f.agent=a.name"
+                        " WHERE a.status='active'"):
+                    pats = [r["pattern"] for r in db.execute(
+                        "SELECT pattern FROM agent_files WHERE agent=?",
+                        (agent["name"],))]
+                    if match_any(pats, files):
+                        cand[agent["name"]] = agent
+        for name in sorted(cand):
+            if name == author:
                 continue
-            if relevant(agent, topics, files, recipients):
-                db.execute(
-                    "INSERT INTO deliveries(event_seq,recipient,created_at) "
-                    "VALUES(?,?,?)", (seq, agent["name"], now()))
-                delivered.append(agent["name"])
-        db.execute("COMMIT")
-    except Exception:
-        db.execute("ROLLBACK")
-        raise
-    return {"seq": seq, "delivered_to": delivered, "severity": severity}
+            db.execute(
+                "INSERT INTO deliveries(event_seq,recipient,created_at) "
+                "VALUES(?,?,?)", (seq, name, now()))
+            delivered.append(name)
+    return {"seq": seq, "delivered_to": delivered, "severity": severity,
+            "status": status}
 
 
 def cmd_init(db, a):
@@ -195,14 +327,21 @@ def cmd_wait(db, a):
 def cmd_agent(db, a):
     if a.status not in {"planned", "active"}:
         raise SystemExit("estado de agente invalido: planned | active")
-    db.execute(
-        "INSERT INTO agents(name,role,topics,files,status,heartbeat_at,created_at)"
-        " VALUES(?,?,?,?,?,?,?)"
-        " ON CONFLICT(name) DO UPDATE SET role=excluded.role,"
-        " topics=excluded.topics, files=excluded.files, status=excluded.status,"
-        " heartbeat_at=excluded.heartbeat_at",
-        (a.name, a.role, json.dumps(csv(a.topics)), json.dumps(csv(a.files)),
-         a.status, now(), now()))
+    with write_txn(db):
+        db.execute(
+            "INSERT INTO agents(name,role,topics,files,status,heartbeat_at,"
+            "created_at) VALUES(?,?,?,?,?,?,?)"
+            " ON CONFLICT(name) DO UPDATE SET role=excluded.role,"
+            " topics=excluded.topics, files=excluded.files,"
+            " status=excluded.status, heartbeat_at=excluded.heartbeat_at",
+            (a.name, a.role, json.dumps(csv(a.topics)),
+             json.dumps(csv(a.files)), a.status, now(), now()))
+        db.execute("DELETE FROM agent_topics WHERE agent=?", (a.name,))
+        db.execute("DELETE FROM agent_files WHERE agent=?", (a.name,))
+        for t in csv(a.topics):
+            db.execute("INSERT OR IGNORE INTO agent_topics VALUES(?,?)", (a.name, t))
+        for f in csv(a.files):
+            db.execute("INSERT OR IGNORE INTO agent_files VALUES(?,?)", (a.name, f))
     out({"ok": True, "agent": a.name, "status": a.status})
 
 
@@ -216,17 +355,21 @@ def cmd_agent_status(db, a):
 
 def cmd_heartbeat(db, a):
     db.execute("UPDATE agents SET heartbeat_at=? WHERE name=?", (now(), a.name))
-    out({"ok": True})
+    cur = db.execute(
+        "UPDATE tasks SET lease_expires_at=? WHERE owner=? AND status='running'",
+        (lease_until(), a.name))
+    out({"ok": True, "leases_renewed": cur.rowcount})
 
 
 def cmd_task(db, a):
     db.execute(
-        "INSERT INTO tasks(id,title,detail,depends_on,files,created_at)"
-        " VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET"
+        "INSERT INTO tasks(id,title,detail,depends_on,files,created_at,namespace)"
+        " VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET"
         " title=excluded.title, detail=excluded.detail,"
-        " depends_on=excluded.depends_on, files=excluded.files",
+        " depends_on=excluded.depends_on, files=excluded.files,"
+        " namespace=excluded.namespace",
         (a.id, a.title, a.detail, json.dumps(csv(a.depends)),
-         json.dumps(csv(a.files)), now()))
+         json.dumps(csv(a.files)), now(), a.namespace))
     out({"ok": True, "task": a.id})
 
 
@@ -246,12 +389,16 @@ def cmd_claim(db, a):
         if not task:
             raise SystemExit(f"tarea no existe: {a.task}")
         if task["owner"] and task["owner"] != a.agent and task["status"] == "running":
-            raise SystemExit(f"tarea ya reclamada por {task['owner']}")
+            lease = task["lease_expires_at"]
+            if not lease or lease > now():
+                raise SystemExit(f"tarea ya reclamada por {task['owner']}")
+            # Lease caducado: el dueno murio o abandono; se reclama.
         pending = deps_done(db, task)
         if pending:
             raise SystemExit(f"dependencias sin terminar: {pending}")
-        db.execute("UPDATE tasks SET owner=?,status='running',started_at=? WHERE id=?",
-                   (a.agent, now(), a.task))
+        db.execute("UPDATE tasks SET owner=?,status='running',started_at=?,"
+                   "lease_expires_at=? WHERE id=?",
+                   (a.agent, now(), lease_until(), a.task))
         db.execute("UPDATE agents SET status='active',heartbeat_at=? WHERE name=?",
                    (now(), a.agent))
         db.execute("COMMIT")
@@ -288,6 +435,14 @@ def cmd_task_status(db, a):
                     % (owner, [p["event_seq"] for p in pending]))
         db.execute("UPDATE tasks SET status='done',evidence=?,result=?,finished_at=?"
                    " WHERE id=?", (evidence, a.result, now(), a.task))
+        if owner:
+            running = db.execute(
+                "SELECT COUNT(*) c FROM tasks WHERE owner=? AND status='running'",
+                (owner,)).fetchone()["c"]
+            if not running:
+                # Agente sin trabajo: deja de recibir entregas (ruido en
+                # pruebas con muchos agentes que ya terminaron).
+                db.execute("UPDATE agents SET status='done' WHERE name=?", (owner,))
     else:
         db.execute("UPDATE tasks SET status=?,evidence=CASE WHEN ?<>'' THEN ? "
                    "ELSE evidence END,result=CASE WHEN ?<>'' THEN ? ELSE result END"
@@ -299,10 +454,78 @@ def cmd_task_status(db, a):
 def cmd_publish(db, a):
     out(publish(db, a.author, a.type, a.summary, a.severity, a.confidence,
                 a.detail, a.evidence, csv(a.topics), csv(a.files), a.task,
-                csv(a.to), a.supersedes))
+                csv(a.to), a.supersedes, namespace=a.namespace,
+                expect_version=a.expect_version))
+
+
+def cmd_reject(db, a):
+    with write_txn(db):
+        cur = db.execute(
+            "UPDATE events SET status='rejected',rejected_by=?,reject_reason=?"
+            " WHERE seq=?", (a.by, a.reason, a.seq))
+        if not cur.rowcount:
+            raise SystemExit(f"evento no existe: {a.seq}")
+        db.execute("UPDATE deliveries SET ack_at=?,ack_impact='rechazado'"
+                   " WHERE event_seq=? AND ack_at IS NULL", (now(), a.seq))
+    out({"ok": True, "seq": a.seq, "status": "rejected"})
+
+
+def cmd_answer(db, a):
+    q = db.execute("SELECT * FROM events WHERE seq=?", (a.seq,)).fetchone()
+    if not q or q["type"] != "question":
+        raise SystemExit(f"pregunta no existe: {a.seq}")
+    out(publish(db, a.author, "note", a.text, severity="important",
+                confidence="verified", topics=jlist(q["topics"]),
+                task_id=q["task_id"], recipients=[q["author"]],
+                namespace=q["namespace"], reply_to=a.seq))
+
+
+def expired_tasks(db):
+    return [dict(r) for r in db.execute(
+        "SELECT * FROM tasks WHERE status='running'"
+        " AND lease_expires_at IS NOT NULL AND lease_expires_at<?"
+        " ORDER BY id", (now(),))]
+
+
+def cmd_reclaim(db, a):
+    expired = expired_tasks(db)
+    claimed = []
+    if a.by:
+        for t in expired:
+            if deps_done(db, t):
+                continue
+            with write_txn(db):
+                # Revalidar dentro de la transaccion: un heartbeat entre la
+                # lectura y aqui renueva el lease y la tarea ya no se roba.
+                cur = db.execute(
+                    "UPDATE tasks SET owner=?,started_at=?,lease_expires_at=?"
+                    " WHERE id=? AND status='running' AND owner=?"
+                    " AND lease_expires_at IS NOT NULL AND lease_expires_at<?",
+                    (a.by, now(), lease_until(), t["id"], t["owner"], now()))
+            if cur.rowcount:
+                claimed.append(t["id"])
+        db.execute("UPDATE agents SET status='active',heartbeat_at=?"
+                   " WHERE name=?", (now(), a.by))
+    out({"expired": [{"task": t["id"], "owner": t["owner"],
+                      "lease_expires_at": t["lease_expires_at"]}
+                     for t in expired],
+         "claimed_by": a.by, "claimed": claimed})
 
 
 def cmd_inbox(db, a):
+    if a.digest:
+        rows = db.execute(
+            "SELECT e.severity, e.seq, e.author, e.summary FROM deliveries d"
+            " JOIN events e ON e.seq=d.event_seq WHERE d.recipient=?"
+            " AND d.ack_at IS NULL ORDER BY d.id", (a.agent,))
+        counts, important = {}, []
+        for r in rows:
+            counts[r["severity"]] = counts.get(r["severity"], 0) + 1
+            if r["severity"] in ("important", "critical"):
+                important.append({"seq": r["seq"], "severity": r["severity"],
+                                  "author": r["author"], "summary": r["summary"]})
+        out({"agent": a.agent, "counts": counts, "important": important})
+        return
     rows = db.execute(
         "SELECT d.id AS delivery_id, d.event_seq, d.created_at, e.ts, e.author,"
         " e.type, e.severity, e.confidence, e.summary, e.detail, e.evidence,"
@@ -369,6 +592,10 @@ def board_state(db):
             "SELECT * FROM events WHERE type='blocker' ORDER BY seq DESC LIMIT 20")],
         "recent_events": [dict(r) for r in db.execute(
             "SELECT * FROM events ORDER BY seq DESC LIMIT 30")][::-1],
+        "open_questions": [dict(r) for r in db.execute(
+            "SELECT q.* FROM events q WHERE q.type='question'"
+            " AND q.status<>'rejected' AND NOT EXISTS"
+            " (SELECT 1 FROM events r WHERE r.reply_to=q.seq) ORDER BY q.seq")],
         "reservations": [dict(r) for r in db.execute("SELECT * FROM reservations")],
         "unacked": [dict(r) for r in db.execute(
             "SELECT d.recipient, d.event_seq, e.severity, e.summary FROM deliveries d"
@@ -388,12 +615,30 @@ def cmd_snapshot(db, a):
                   f"Repo: {st['run']['repo'] or '-'}",
                   f"Aceptacion: {st['run']['acceptance'] or '-'}", ""]
     lines.append("## Tareas")
-    for t in st["tasks"]:
+    tasks = st["tasks"]
+    if any(t.get("namespace") for t in tasks):
+        tasks = sorted(tasks, key=lambda t: (t.get("namespace") or "", t["id"]))
+        current = object()
+        grouped = []
+        for t in tasks:
+            if t.get("namespace") != current:
+                current = t.get("namespace")
+                grouped.append(f"### namespace: {current or '(global)'}")
+            grouped.append(t)
+        tasks = grouped
+    for t in tasks:
+        if isinstance(t, str):
+            lines.append(t)
+            continue
         lines.append(f"- [{t['status']}] {t['id']}: {t['title']} "
                      f"(dueno: {t['owner'] or '-'}; depende de: {t['depends_on']})")
         if t["evidence"]:
             lines.append(f"  evidencia: {t['evidence']}")
     superseded = {e["supersedes"] for e in st["recent_events"] if e.get("supersedes")}
+    if st["open_questions"]:
+        lines += ["", "## Preguntas abiertas"]
+        for q in st["open_questions"]:
+            lines.append(f"- #{q['seq']} ({q['author']}): {q['summary']}")
     lines += ["", "## Decisiones"]
     for e in st["decisions"]:
         mark = " [SUPERADA]" if e["seq"] in superseded else ""
@@ -433,9 +678,20 @@ def cmd_context(db, a):
         files += jlist(task["files"])
     superseded = {r[0] for r in db.execute(
         "SELECT supersedes FROM events WHERE supersedes IS NOT NULL")}
+    ns_key = a.namespace or ""
+    since = 0
+    if a.delta and agent:
+        row = db.execute(
+            "SELECT last_seen_seq FROM agent_seen WHERE agent=? AND namespace=?",
+            (a.agent, ns_key)).fetchone()
+        since = row[0] if row else 0
     relevant_events = []
     for e in db.execute("SELECT * FROM events ORDER BY seq"):
-        if e["seq"] in superseded:
+        if e["seq"] in superseded or e["status"] == "rejected":
+            continue
+        if e["seq"] <= since:
+            continue
+        if a.namespace and e["namespace"] not in (None, a.namespace):
             continue
         if (e["type"] in {"decision", "interface-change"}
                 or match_any(topics, jlist(e["topics"]))
@@ -460,9 +716,16 @@ def cmd_context(db, a):
             mem = open(mp, encoding="utf-8").read()[-4000:]
             lines += ["## Memoria del proyecto (trabajos anteriores)", mem, ""]
     if len(relevant_events) > 20:
-        lines.append(f"(eventos recortados a los ultimos 20 de "
-                     f"{len(relevant_events)}; el resto esta en la pizarra)")
-        relevant_events = relevant_events[-20:]
+        if a.delta:
+            # Delta: mostrar los mas viejos y avanzar solo hasta el ultimo
+            # mostrado; el resto llega en el siguiente delta, no se pierde.
+            lines.append(f"(delta recortado a los primeros 20 de "
+                         f"{len(relevant_events)}; repite --delta para seguir)")
+            relevant_events = relevant_events[:20]
+        else:
+            lines.append(f"(eventos recortados a los ultimos 20 de "
+                         f"{len(relevant_events)}; el resto esta en la pizarra)")
+            relevant_events = relevant_events[-20:]
     lines.append("## Decisiones y eventos que te afectan")
     for e in relevant_events:
         lines.append(f"- #{e['seq']} [{e['type']}/{e['confidence']}] "
@@ -472,6 +735,15 @@ def cmd_context(db, a):
     for i in inbox:
         lines.append(f"- #{i['event_seq']} [{i['severity']}] {i['author']}: {i['summary']}")
     print("\n".join(lines))
+    if agent and a.delta and relevant_events:
+        # Solo el delta avanza el marcador, por namespace y hasta el ultimo
+        # evento realmente mostrado: ver un namespace no marca vistos los
+        # eventos de otro, y sin --delta no se marca nada.
+        db.execute(
+            "INSERT INTO agent_seen(agent,namespace,last_seen_seq)"
+            " VALUES(?,?,?) ON CONFLICT(agent,namespace) DO UPDATE SET"
+            " last_seen_seq=MAX(last_seen_seq, excluded.last_seen_seq)",
+            (a.agent, ns_key, relevant_events[-1]["seq"]))
 
 
 def cmd_watch(db, a):
@@ -492,6 +764,35 @@ def cmd_watch(db, a):
         if deadline and time.time() >= deadline:
             return
         time.sleep(0.2)
+
+
+def cmd_next_actions(db, a):
+    actions = []
+    for t in db.execute("SELECT * FROM tasks WHERE status='review' ORDER BY id"):
+        actions.append({"action": "review", "task": t["id"],
+                        "owner": t["owner"], "namespace": t["namespace"]})
+    for t in expired_tasks(db):
+        actions.append({"action": "reclaim-expired", "task": t["id"],
+                        "owner": t["owner"],
+                        "lease_expires_at": t["lease_expires_at"]})
+    st = board_state(db)
+    for q in st["open_questions"]:
+        actions.append({"action": "answer-question", "seq": q["seq"],
+                        "author": q["author"], "summary": q["summary"]})
+    for t in db.execute("SELECT * FROM tasks WHERE status='blocked' ORDER BY id"):
+        actions.append({"action": "unblock", "task": t["id"],
+                        "owner": t["owner"]})
+    cutoff = (datetime.now(timezone.utc)
+              - timedelta(minutes=10)).isoformat(timespec="milliseconds")
+    for r in db.execute(
+            "SELECT d.recipient, d.event_seq, d.created_at, e.summary"
+            " FROM deliveries d JOIN events e ON e.seq=d.event_seq"
+            " WHERE d.ack_at IS NULL AND e.severity IN ('important','critical')"
+            " AND d.created_at<? ORDER BY d.id", (cutoff,)):
+        actions.append({"action": "ack-overdue", "agent": r["recipient"],
+                        "seq": r["event_seq"], "since": r["created_at"],
+                        "summary": r["summary"]})
+    out({"actions": actions})
 
 
 def cmd_report(db, a):
@@ -520,10 +821,28 @@ def cmd_report(db, a):
         "duration_seconds": round(dur, 1) if dur is not None else None,
         "important_findings": findings,
         "unacked_important": len(st["unacked"]),
+        "task_durations": {
+            t["id"]: (round((datetime.fromisoformat(t["finished_at"])
+                             - datetime.fromisoformat(t["started_at"]))
+                            .total_seconds(), 1)
+                      if t["started_at"] and t["finished_at"] else None)
+            for t in st["tasks"]},
+        "agents": {
+            r["name"]: {
+                "events": db.execute(
+                    "SELECT COUNT(*) c FROM events WHERE author=?",
+                    (r["name"],)).fetchone()["c"],
+                "acks": db.execute(
+                    "SELECT COUNT(*) c FROM deliveries WHERE recipient=?"
+                    " AND ack_at IS NOT NULL", (r["name"],)).fetchone()["c"],
+                "deliveries": db.execute(
+                    "SELECT COUNT(*) c FROM deliveries WHERE recipient=?",
+                    (r["name"],)).fetchone()["c"],
+            } for r in st["agents"]},
     })
 
 
-def main():
+def build_parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--db", required=True)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -545,7 +864,8 @@ def main():
 
     s = sub.add_parser("task"); s.add_argument("id"); s.add_argument("--title", required=True)
     s.add_argument("--detail", default=""); s.add_argument("--depends", default="")
-    s.add_argument("--files", default=""); s.set_defaults(fn=cmd_task)
+    s.add_argument("--files", default=""); s.add_argument("--namespace", default=None)
+    s.set_defaults(fn=cmd_task)
 
     s = sub.add_parser("claim"); s.add_argument("task"); s.add_argument("agent")
     s.set_defaults(fn=cmd_claim)
@@ -561,9 +881,25 @@ def main():
     s.add_argument("--topics", default=""); s.add_argument("--files", default="")
     s.add_argument("--task", default=None); s.add_argument("--to", default="")
     s.add_argument("--supersedes", type=int, default=None)
+    s.add_argument("--namespace", default=None)
+    s.add_argument("--expect-version", type=int, default=None)
     s.set_defaults(fn=cmd_publish)
 
-    s = sub.add_parser("inbox"); s.add_argument("agent"); s.set_defaults(fn=cmd_inbox)
+    s = sub.add_parser("reject"); s.add_argument("seq", type=int)
+    s.add_argument("--by", required=True); s.add_argument("--reason", default="")
+    s.set_defaults(fn=cmd_reject)
+
+    s = sub.add_parser("answer"); s.add_argument("seq", type=int)
+    s.add_argument("author"); s.add_argument("text")
+    s.set_defaults(fn=cmd_answer)
+
+    s = sub.add_parser("reclaim"); s.add_argument("--by", default=None)
+    s.set_defaults(fn=cmd_reclaim)
+
+    s = sub.add_parser("next-actions"); s.set_defaults(fn=cmd_next_actions)
+
+    s = sub.add_parser("inbox"); s.add_argument("agent")
+    s.add_argument("--digest", action="store_true"); s.set_defaults(fn=cmd_inbox)
 
     s = sub.add_parser("ack"); s.add_argument("agent"); s.add_argument("seq", type=int)
     s.add_argument("impact"); s.set_defaults(fn=cmd_ack)
@@ -581,7 +917,9 @@ def main():
     s.set_defaults(fn=cmd_snapshot)
 
     s = sub.add_parser("context"); s.add_argument("agent")
-    s.add_argument("--task", default=None); s.set_defaults(fn=cmd_context)
+    s.add_argument("--task", default=None)
+    s.add_argument("--delta", action="store_true")
+    s.add_argument("--namespace", default=None); s.set_defaults(fn=cmd_context)
 
     s = sub.add_parser("watch"); s.add_argument("--since", type=int, default=0)
     s.add_argument("--seconds", type=float, default=0)
@@ -597,12 +935,128 @@ def main():
 
     s = sub.add_parser("report"); s.set_defaults(fn=cmd_report)
 
-    a = p.parse_args()
-    db = connect(a.db)
+    s = sub.add_parser("batch"); s.set_defaults(fn=cmd_batch)
+
+    s = sub.add_parser("serve"); s.add_argument("--socket", required=True)
+    s.set_defaults(fn=cmd_serve)
+    return p
+
+
+def run_argv(argv, default_db=None):
+    """Ejecuta un comando capturando salida; devuelve (texto, codigo)."""
+    if default_db and "--db" not in argv:
+        argv = ["--db", default_db] + list(argv)
+    buf = io.StringIO()
     try:
-        a.fn(db, a)
-    finally:
-        db.close()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            a = build_parser().parse_args(argv)
+            db = connect(a.db)
+            try:
+                a.fn(db, a)
+            finally:
+                db.close()
+        return buf.getvalue(), 0
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else 1
+        if e.code and not isinstance(e.code, int):
+            buf.write(str(e.code) + "\n")
+        return buf.getvalue(), code or 1
+
+
+def cmd_batch(db, a):
+    """Lee lineas JSON de stdin: {"argv":[...]} o [...]. Un solo proceso."""
+    # La conexion de batch solo fija la db por defecto; cada comando abre
+    # la suya para no compartir transacciones entre lineas.
+    path = db.execute("PRAGMA database_list").fetchone()["file"]
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+            argv = req["argv"] if isinstance(req, dict) else req
+            text, code = run_argv(argv, default_db=path)
+            print(json.dumps({"ok": code == 0, "code": code,
+                              "output": text}, ensure_ascii=False), flush=True)
+        except Exception as e:  # linea mala no mata el batch
+            print(json.dumps({"ok": False, "code": 1, "output": str(e)},
+                             ensure_ascii=False), flush=True)
+
+
+def cmd_serve(db, a):
+    """Proceso residente: socket unix, una linea JSON por peticion
+    {"argv":[...]} -> {"ok":bool,"code":int,"output":str}.
+    Evita arrancar Python por comando (~120 ms -> pocos ms)."""
+    import os
+    import socket
+    import socketserver
+    path = db.execute("PRAGMA database_list").fetchone()["file"]
+    if os.path.exists(a.socket):
+        os.unlink(a.socket)
+
+    blocked = {"serve", "batch", "watch", "wait", "remember"}
+
+    class Handler(socketserver.StreamRequestHandler):
+        def handle(self):
+            for line in self.rfile:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    req = json.loads(line)
+                    argv = req["argv"] if isinstance(req, dict) else req
+                    argv = [str(x) for x in argv]
+                    # La db es la servida, fija: nada de --db ajeno, y los
+                    # comandos que bloquean o escriben fuera quedan fuera.
+                    if "--db" in argv or "--socket" in argv:
+                        raise ValueError(
+                            "daemon: --db/--socket no aceptados; la db es la servida")
+                    if argv and argv[0] in blocked:
+                        raise ValueError(
+                            f"daemon: comando no permitido via socket: {argv[0]}")
+                    text, code = run_argv(argv, default_db=path)
+                    resp = {"ok": code == 0, "code": code, "output": text}
+                except Exception as e:
+                    resp = {"ok": False, "code": 1, "output": str(e)}
+                self.wfile.write((json.dumps(resp, ensure_ascii=False)
+                                  + "\n").encode())
+
+    class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        daemon_threads = True
+
+    with Server(a.socket, Handler) as srv:
+        os.chmod(a.socket, 0o600)
+        print(json.dumps({"ok": True, "socket": a.socket, "db": path}),
+              flush=True)
+        srv.serve_forever()
+
+
+def socket_client(sock_path, argv):
+    import socket
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sk:
+        sk.connect(sock_path)
+        sk.sendall((json.dumps({"argv": argv}) + "\n").encode())
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = sk.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    resp = json.loads(data.decode())
+    sys.stdout.write(resp["output"])
+    return resp["code"]
+
+
+def main():
+    argv = sys.argv[1:]
+    # Cliente del residente: board.py --socket <ruta> --db <db> <cmd>...
+    # (serve lleva --socket despues del subcomando y no entra aqui)
+    if argv[:1] == ["--socket"]:
+        code = socket_client(argv[1], argv[2:])
+        raise SystemExit(code)
+    text, code = run_argv(argv)
+    sys.stdout.write(text)
+    raise SystemExit(code)
 
 
 if __name__ == "__main__":

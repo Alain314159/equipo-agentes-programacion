@@ -552,3 +552,279 @@ class BoardStuckTest(BoardTest):
         got = self.actions("stuck-many-events")
         self.assertEqual(len(got), 1)
         self.assertGreaterEqual(got[0]["events"], 20)
+
+
+class BoardMaxTest(BoardTest):
+    """Mejora maxima por modos: meta/verdict/vistas/metricas/puertas."""
+
+    def meta(self, **kw):
+        return json.dumps(kw)
+
+    def finding(self, author="ana", summary="CVE en lib", location="lib@1.0",
+                **extra):
+        m = dict(location=location, scenario="entrada no confiable",
+                 evidence="osv-scanner: CVE-1", fix="actualizar a 2.0",
+                 check="osv-scanner limpio")
+        m.update(extra)
+        return self.board("publish", author, "finding", summary,
+                          "--meta", self.meta(**m))
+
+    def test_init_mode_level_close_y_report(self):
+        self.board("init", "--objective", "auditar", "--mode", "auditar",
+                   "--level", "profundo")
+        self.board("init", "--objective", "x", "--mode", "inventado",
+                   expect_ok=False)
+        self.board("init", "--objective", "auditar", "--mode", "auditar",
+                   "--level", "profundo")
+        out = self.board("close", "--outcome", "success", "--reason", "ok",
+                         "--errors-before", "5", "--errors-after", "1")
+        self.assertEqual(out["outcome"], "success")
+        rep = self.board("report")
+        self.assertEqual((rep["mode"], rep["level"], rep["outcome"]),
+                         ("auditar", "profundo", "success"))
+        self.assertEqual((rep["errors_before"], rep["errors_after"]), (5, 1))
+        self.assertIsNotNone(rep["wall_seconds"])
+        self.assertIn("agent_time_seconds", rep)
+        self.assertIn("coordination", rep)
+
+    def test_finding_validacion_forzado_proposed_y_dedup(self):
+        self.board("publish", "ana", "finding", "sin meta", expect_ok=False)
+        self.board("publish", "ana", "finding", "incompleto", "--meta",
+                   self.meta(location="a.py:1"), expect_ok=False)
+        ev = self.finding()
+        self.assertEqual(ev["status"], "proposed")
+        ev2 = self.board("publish", "beto", "finding", "CVE en lib",
+                         "--confidence", "verified", "--meta", self.meta(
+                             location="lib@1.0", scenario="s", evidence="e",
+                             fix="f", check="c"))
+        self.assertEqual(ev2["status"], "proposed")  # no autoverificado
+        self.assertEqual(ev2["possible_duplicates"], [ev["seq"]])
+
+    def test_verdict_independencia_e_incierto(self):
+        ev = self.finding()
+        self.board("verdict", str(ev["seq"]), "--by", "ana",
+                   "--status", "confirmed", "--final-severity", "alta",
+                   "--reason", "yo mismo", expect_ok=False)
+        out = self.board("verdict", str(ev["seq"]), "--by", "lider",
+                         "--status", "uncertain", "--final-severity", "media",
+                         "--reason", "falta alcance")
+        self.assertEqual((out["verdict"], out["status"]),
+                         ("uncertain", "proposed"))
+        out = self.board("verdict", str(ev["seq"]), "--by", "lider",
+                         "--status", "confirmed", "--final-severity", "alta",
+                         "--reason", "alcanzable", "--evidence", "grep x")
+        self.assertEqual(out["status"], "verified")
+        snap = self.board("snapshot", "--findings", "--json")
+        self.assertEqual([d["seq"] for d in snap["findings"]["confirmed"]],
+                         [ev["seq"]])
+        self.assertEqual(snap["findings"]["confirmed"][0]["meta"]
+                         ["final_severity"], "alta")
+        rep = self.board("report")
+        self.assertEqual(rep["audit_precision"]["confirmed"], 1)
+        self.assertEqual(rep["audit_precision"]["precision"], 1.0)
+
+    def test_snapshot_findings_orden_bucket_score(self):
+        a = self.finding(summary="menor", location="a@1", bucket="planificar",
+                         impact=5, risk=5, exposure=5, effort=1)
+        b = self.finding(summary="urgente", location="b@1", bucket="hacer-ya",
+                         impact=1, risk=1, exposure=1, effort=5)
+        for ev in (a, b):
+            self.board("verdict", str(ev["seq"]), "--by", "lider",
+                       "--status", "confirmed", "--final-severity", "media",
+                       "--reason", "ok")
+        snap = self.board("snapshot", "--findings", "--json")
+        self.assertEqual([d["seq"] for d in snap["findings"]["confirmed"]],
+                         [b["seq"], a["seq"]])
+
+    def test_claim_source_research_y_next(self):
+        q = self.board("publish", "lider", "question", "subpregunta 1?")
+        self.board("publish", "ana", "claim", "sin enlace", expect_ok=False)
+        c = self.board("publish", "ana", "claim", "X es verdad",
+                       "--reply-to", str(q["seq"]))
+        self.board("publish", "ana", "source", "fuente mala",
+                   "--reply-to", str(c["seq"]), "--meta",
+                   self.meta(url="https://e.example"), expect_ok=False)
+        self.board("publish", "ana", "source", "fuente 1",
+                   "--reply-to", str(c["seq"]), "--meta", self.meta(
+                       url="https://a.example", date="2026-12-01",
+                       primary=True, independence_group="paper-a"))
+        acts = [x for x in self.board("next-actions")["actions"]
+                if x["action"] == "claim-fuentes-insuficientes"]
+        self.assertEqual([x["seq"] for x in acts], [c["seq"]])
+        self.board("publish", "beto", "source", "fuente 2",
+                   "--reply-to", str(c["seq"]), "--meta", self.meta(
+                       url="https://b.example", date="2026-12-02",
+                       primary=False, independence_group="blog-b"))
+        snap = self.board("snapshot", "--research", "--json")
+        claim = snap["research"]["claims"][0]
+        self.assertEqual(claim["independent_sources"], 2)
+        rep = self.board("report")
+        self.assertEqual(rep["research_coverage"]["coverage"], 1.0)
+
+    def test_hypothesis_reproduction_next(self):
+        self.board("publish", "ana", "hypothesis", "h", "--meta",
+                   self.meta(prediction="p"), expect_ok=False)
+        h = self.board("publish", "ana", "hypothesis", "es la cache",
+                       "--meta", self.meta(prediction="sin cache no falla",
+                                           experiment="desactivar cache"))
+        acts = [x for x in self.board("next-actions")["actions"]
+                if x["action"] == "hypothesis-sin-experiment"]
+        self.assertEqual([x["seq"] for x in acts], [h["seq"]])
+        self.board("publish", "ana", "experiment", "probado",
+                   "--reply-to", str(h["seq"]))
+        acts = [x for x in self.board("next-actions")["actions"]
+                if x["action"] == "hypothesis-sin-experiment"]
+        self.assertEqual(acts, [])
+        self.board("publish", "ana", "reproduction", "repro", "--meta",
+                   self.meta(command="pytest -x", rate="3/50"))
+        self.board("publish", "ana", "reproduction", "repro mala",
+                   "--meta", self.meta(command="pytest"), expect_ok=False)
+
+    def test_measurement_attempt_delta_y_puerta_optimizar(self):
+        self.board("init", "--objective", "rapido", "--mode", "optimizar")
+        self.board("task", "t1", "--title", "optimizar arranque")
+        self.board("claim", "t1", "ana")
+        self.board("task-status", "t1", "done", "--evidence", "creo que va",
+                   expect_ok=False)  # sin mediciones no cierra
+        self.board("publish", "ana", "measurement", "base mala", "--meta",
+                   self.meta(metric="arranque", value="mil", unit="ms",
+                              phase="baseline"), expect_ok=False)
+        self.board("publish", "ana", "measurement", "baseline", "--task", "t1",
+                   "--meta", self.meta(metric="arranque", value=1000,
+                                       unit="ms", phase="baseline",
+                                       dispersion=50))
+        acts = [x for x in self.board("next-actions")["actions"]
+                if x["action"] == "measurement-sin-after"]
+        self.assertEqual(len(acts), 1)
+        self.board("publish", "ana", "measurement", "despues", "--task", "t1",
+                   "--meta", self.meta(metric="arranque", value=800,
+                                       unit="ms", phase="after"))
+        self.board("publish", "ana", "attempt", "indice", "--meta",
+                   self.meta(change="indice en tabla", verdict="keep"))
+        snap = self.board("snapshot", "--attempts", "--json")
+        d = snap["attempts"]["deltas"][0]
+        self.assertEqual(d["delta_pct"], -20.0)
+        self.assertTrue(d["exceeds_dispersion"])
+        self.board("task-status", "t1", "done", "--evidence", "1000->800ms")
+
+    def test_parity_puerta_y_zones(self):
+        self.board("task", "z1", "--title", "migrar zona a",
+                   "--meta", self.meta(zone="a"))
+        self.board("claim", "z1", "ana")
+        self.board("publish", "ana", "parity-result", "paridad a", "--meta",
+                   self.meta(zone="a", green=True, old_remaining=3))
+        self.board("task-status", "z1", "done", "--evidence", "casi",
+                   expect_ok=False)
+        acts = [x for x in self.board("next-actions")["actions"]
+                if x["action"] == "parity-viejo-restante"]
+        self.assertEqual(len(acts), 1)
+        self.board("publish", "ana", "parity-result", "paridad a ok",
+                   "--meta", self.meta(zone="a", green=True, old_remaining=0))
+        snap = self.board("snapshot", "--zones", "--json")
+        self.assertEqual((snap["zones"]["migrated"], snap["zones"]["total"]),
+                         (1, 1))
+        self.board("task-status", "z1", "done", "--evidence", "paridad ok")
+
+    def test_approval_incident_mode_change(self):
+        self.board("publish", "ana", "approval-request", "desplegar",
+                   "--meta", self.meta(scope="deploy-prod"))
+        acts = [x["action"] for x in self.board("next-actions")["actions"]]
+        self.assertIn("approval-pendiente", acts)
+        self.board("publish", "lider", "approval", "aprobado", "--meta",
+                   self.meta(scope="deploy-prod", hash="abc123",
+                              expires="2000-01-01T00:00:00+00:00"))
+        acts = [x["action"] for x in self.board("next-actions")["actions"]]
+        self.assertNotIn("approval-pendiente", acts)
+        self.assertIn("approval-caducada", acts)
+        self.board("publish", "ana", "incident", "caida", "--meta",
+                   self.meta(state="open", incident_id="inc1"))
+        acts = [x["action"] for x in self.board("next-actions")["actions"]]
+        self.assertIn("incident-sin-mitigar", acts)
+        self.board("publish", "ana", "incident", "mitigado", "--meta",
+                   self.meta(state="mitigated", incident_id="inc1"))
+        acts = [x["action"] for x in self.board("next-actions")["actions"]]
+        self.assertNotIn("incident-sin-mitigar", acts)
+        self.board("publish", "lider", "mode-change", "a arreglar",
+                   "--meta", self.meta(**{"from": "crear/estandar",
+                                          "to": "arreglar/expres",
+                                          "reason": "causa conocida"}))
+        rep = self.board("report")
+        self.assertEqual((rep["mode"], rep["level"]), ("arreglar", "expres"))
+
+    def test_task_parent_meta_reopens(self):
+        self.board("task", "padre", "--title", "principal")
+        self.board("task", "hija", "--title", "sub", "--parent", "padre",
+                   "--meta", self.meta(zone="ui"))
+        self.board("task", "huerfana", "--title", "x", "--parent", "nope",
+                   expect_ok=False)
+        self.board("claim", "hija", "ana")
+        self.board("task-status", "hija", "review", "--evidence", "v1")
+        self.board("task-status", "hija", "running")
+        self.board("task-status", "hija", "review", "--evidence", "v2")
+        self.board("task-status", "hija", "running")
+        acts = [x for x in self.board("next-actions")["actions"]
+                if x["action"] == "tarea-reabierta"]
+        self.assertEqual([(x["task"], x["reopens"]) for x in acts],
+                         [("hija", 2)])
+        snap = self.board("snapshot", "--json")
+        hija = [t for t in snap["tasks"] if t["id"] == "hija"][0]
+        self.assertEqual(hija["parent_id"], "padre")
+        self.assertEqual(json.loads(hija["meta"])["zone"], "ui")
+
+    def test_reservations_task_ttl_release(self):
+        self.board("task", "t1", "--title", "x")
+        self.board("task", "t2", "--title", "y")
+        r = self.board("reserve", "ana", "--files", "src/ui/*",
+                       "--task", "t1", "--ttl-min", "30")
+        self.assertIsNotNone(r["expires_at"])
+        self.board("reserve", "ana", "--files", "src/db/*", "--task", "t2")
+        out = self.board("release", "ana", "--task", "t1")
+        self.assertEqual(out["released"], 1)
+        self.board("reserve", "beto", "--files", "src/ui/main.kt")
+        self.board("reserve", "beto", "--files", "src/db/api.kt",
+                   expect_ok=False)
+        # Reserva caducada no bloquea.
+        import sqlite3
+        con = sqlite3.connect(self.db)
+        con.execute("UPDATE reservations SET expires_at="
+                    "'2000-01-01T00:00:00+00:00' WHERE owner='ana'")
+        con.commit(); con.close()
+        self.board("reserve", "beto", "--files", "src/db/api.kt")
+
+    def test_usage_proveedores_y_coste_por_exito(self):
+        self.board("init", "--objective", "x", "--mode", "crear")
+        self.board("task", "t1", "--title", "x")
+        self.board("claim", "t1", "ana")
+        self.board("cost", "t1", "--input-tokens", "1000",
+                   "--output-tokens", "200", "--provider", "claude",
+                   "--phase", "implementacion")
+        self.board("cost", "-", "--input-tokens", "5000",
+                   "--output-tokens", "500", "--provider", "gemini",
+                   "--agent", "gemini", "--phase", "mapa")
+        self.board("task-status", "t1", "done", "--evidence", "ok")
+        self.board("close", "--outcome", "success")
+        rep = self.board("report")
+        self.assertEqual(rep["tokens_by_provider"]["claude"]["total_tokens"],
+                         1200)
+        self.assertEqual(rep["tokens_by_provider"]["gemini"]["total_tokens"],
+                         5500)
+        self.assertEqual(rep["cost_per_done_task"]["total_tokens"], 6700)
+        self.assertEqual(rep["cost_per_success"]["total_tokens"], 6700)
+
+    def test_context_incluye_detail_y_meta(self):
+        self.board("publish", "lider", "note", "con detalle",
+                   "--topics", "ui", "--detail", "detalle importante",
+                   "--meta", self.meta(clave="valor-meta"))
+        ctx = self.board("context", "ana")
+        self.assertIn("detalle importante", ctx)
+        self.assertIn("valor-meta", ctx)
+
+    def test_impuesto_coordinacion(self):
+        self.board("task", "t1", "--title", "x")
+        for i in range(10):
+            self.board("publish", "lider", "note", f"aviso distinto {i}",
+                       "--topics", "ui,db", "--severity", "important")
+        acts = [x for x in self.board("next-actions")["actions"]
+                if x["action"] == "impuesto-coordinacion"]
+        self.assertEqual(len(acts), 1)
+        self.assertGreater(acts[0]["deliveries_per_task"], 10)

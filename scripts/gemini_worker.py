@@ -14,11 +14,16 @@ Modos:
                             lee el contexto de la tarea en la pizarra,
                             pregunta a Gemini y publica un discovery
                             suspected con su respuesta resumida
+  project-map --repo RUTA [--out ARCHIVO] [--budget N]
+                            primer mapa del proyecto: mapa sintactico
+                            (repo_map.py) + arbol + archivos clave ->
+                            Gemini devuelve el mapa en markdown
 
 Limites: timeout por llamada, entrada truncada, reintento unico ante
 429/503 (free tier con rate limits).
 """
 import argparse
+import datetime
 import json
 import os
 import subprocess
@@ -112,6 +117,130 @@ def cmd_board_task(a):
                      ensure_ascii=False, indent=1))
 
 
+SKIP_DIRS = {".git", ".hg", ".svn", "build", "node_modules", ".gradle",
+             "target", "dist", "out", "__pycache__", ".venv", "venv",
+             ".idea", ".next", "vendor", ".cxx", "captures"}
+KEY_NAMES = {"readme.md", "readme.txt", "readme", "build.gradle",
+             "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
+             "package.json", "pyproject.toml", "cargo.toml", "go.mod",
+             "pom.xml", "androidmanifest.xml", "libs.versions.toml",
+             "requirements.txt", "dockerfile", "makefile"}
+
+
+def repo_tree(root, max_chars=6000, max_depth=3):
+    lines = []
+    used = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel = os.path.relpath(dirpath, root)
+        depth = 0 if rel == "." else rel.count(os.sep) + 1
+        dirnames[:] = sorted(d for d in dirnames
+                             if d not in SKIP_DIRS and not d.startswith("."))
+        if depth >= max_depth:
+            dirnames[:] = []
+        if rel != ".":
+            line = "  " * (depth - 1) + os.path.basename(dirpath) + "/"
+            lines.append(line)
+            used += len(line) + 1
+            if used > max_chars:
+                break
+        if depth < max_depth:
+            for fn in sorted(filenames)[:40]:
+                line = "  " * depth + fn
+                lines.append(line)
+                used += len(line) + 1
+                if used > max_chars:
+                    break
+        if used > max_chars:
+            lines.append("... (arbol recortado)")
+            break
+    return "\n".join(lines)[:max_chars]
+
+
+def key_files(root, max_chars=24000):
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel = os.path.relpath(dirpath, root)
+        depth = 0 if rel == "." else rel.count(os.sep) + 1
+        dirnames[:] = [d for d in dirnames
+                       if d not in SKIP_DIRS and not d.startswith(".")]
+        if depth >= 3:
+            dirnames[:] = []
+        for fn in filenames:
+            if fn.lower() in KEY_NAMES or fn.lower().startswith("readme"):
+                found.append(os.path.join(dirpath, fn))
+    # Raiz primero, luego por profundidad: lo estructural manda.
+    found.sort(key=lambda p: (os.path.relpath(p, root).count(os.sep), p))
+    parts, used = [], 0
+    per_file = max(1500, max_chars // max(len(found), 1))
+    for path in found[:14]:
+        try:
+            text = open(path, encoding="utf-8", errors="replace").read()
+        except OSError:
+            continue
+        chunk = text[:per_file]
+        rel = os.path.relpath(path, root)
+        part = f"### `{rel}`\n```\n{chunk}\n```\n"
+        if used + len(part) > max_chars:
+            break
+        parts.append(part)
+        used += len(part)
+    return "\n".join(parts)
+
+
+def syntactic_map(root, budget):
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "repo_map.py")
+    r = subprocess.run([sys.executable, script, root,
+                        "--budget", str(budget)],
+                       capture_output=True, text=True, timeout=300)
+    if r.returncode != 0:
+        raise SystemExit(f"repo_map.py fallo: {r.stderr.strip()}")
+    return r.stdout
+
+
+def cmd_project_map(a):
+    root = os.path.abspath(os.path.expanduser(a.repo))
+    if not os.path.isdir(root):
+        raise SystemExit(f"no es un directorio: {root}")
+    budget = max(4000, min(a.budget, 60000))
+    smap = syntactic_map(root, budget)
+    tree = repo_tree(root)
+    keys = key_files(root)
+    prompt = (
+        "Eres el cartografo inicial de un equipo de programacion. Con el "
+        "mapa sintactico, el arbol de directorios y los archivos clave de "
+        "abajo, escribe el PRIMER MAPA del proyecto en markdown, en "
+        "espanol, con estas secciones exactas:\n"
+        "# Mapa del proyecto: <nombre>\n"
+        "## Que es\n## Modulos y responsabilidades\n"
+        "## Puntos de entrada\n## Flujos principales\n"
+        "## Donde tocar para cambios tipicos\n## Riesgos y zonas fragiles\n"
+        "Cita rutas reales de los datos; no inventes archivos ni "
+        "comportamiento que no se deduzca de ellos. Si algo es inferencia, "
+        "marcalo con (inferido). Se concreto y breve: es orientacion para "
+        "exploradores que luego verificaran contra el codigo.\n\n"
+        f"## Arbol de directorios\n```\n{tree}\n```\n\n"
+        f"## Archivos clave\n{keys}\n\n"
+        f"## Mapa sintactico (simbolos por importancia)\n{smap}")
+    text, secs = call_gemini(prompt, a.timeout, a.model)
+    fecha = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
+    doc = (f"> Generado por Gemini, NO verificado — {fecha}. "
+           f"Repo: `{root}`. Los exploradores deben verificarlo contra "
+           f"el codigo antes de usarlo.\n\n{text}\n")
+    if a.out:
+        out = os.path.abspath(os.path.expanduser(a.out))
+        os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write(doc)
+        print(json.dumps({"verificado": False, "fuente": "gemini",
+                          "segundos": round(secs, 1), "out": out,
+                          "bytes": len(doc.encode("utf-8")),
+                          "caracteres": len(doc)},
+                         ensure_ascii=False, indent=1))
+    else:
+        sys.stdout.write(doc)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--timeout", type=int, default=120)
@@ -126,6 +255,12 @@ def main():
     b.add_argument("--task", required=True)
     b.add_argument("--agent", default="gemini")
     b.set_defaults(fn=cmd_board_task)
+    m = sub.add_parser("project-map")
+    m.add_argument("--repo", required=True)
+    m.add_argument("--out", default=None)
+    m.add_argument("--budget", type=int, default=30000,
+                   help="presupuesto del mapa sintactico (defecto 30000)")
+    m.set_defaults(fn=cmd_project_map)
     a = p.parse_args()
     a.fn(a)
 

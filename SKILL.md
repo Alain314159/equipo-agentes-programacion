@@ -304,9 +304,23 @@ un hallazgo importante de revision.
 
 `scripts/gemini_worker.py` usa el conector Gemini existente (la clave
 vive en el conector, nunca en codigo ni argumentos). Modos: `review
---diff-file F`, `ask --prompt-file F`, `board-task --db DB --task ID`.
+--diff-file F`, `ask --prompt-file F`, `board-task --db DB --task ID`,
+`project-map --repo RUTA [--out ARCHIVO] [--budget N]`.
+
+**Primer mapa del proyecto: lo crea Gemini.** Al entrar en un repo
+nuevo (o sin memoria de proyecto), antes de lanzar exploradores:
+`gemini_worker.py project-map --repo <ruta> --out <mapa.md>` genera el
+mapa sintactico con `repo_map.py`, le suma arbol de directorios y
+archivos clave, y Gemini devuelve el mapa en markdown (que es,
+modulos, puntos de entrada, flujos, donde tocar, riesgos) con cabecera
+"Generado por Gemini, NO verificado" y fecha. Ese mapa es el contexto
+inicial de los exploradores, que lo **verifican contra el codigo** y
+publican correcciones en la pizarra; ninguna afirmacion del mapa se usa
+como hecho sin verificar. Ahorra la exploracion a ciegas sin convertir
+a Gemini en fuente de verdad.
 
 Cuando usarlo:
+- Primer mapa del proyecto al arrancar en un repo nuevo (arriba).
 - Segundo revisor barato de un diff, ademas del revisor Muse.
 - Tareas simples de texto: resumir, clasificar, redactar borradores.
 - Contexto muy largo (Gemini admite ~1M tokens): leer un log o un

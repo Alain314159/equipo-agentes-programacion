@@ -305,7 +305,10 @@ un hallazgo importante de revision.
 `scripts/gemini_worker.py` usa el conector Gemini existente (la clave
 vive en el conector, nunca en codigo ni argumentos). Modos: `review
 --diff-file F`, `ask --prompt-file F`, `board-task --db DB --task ID`,
-`project-map --repo RUTA [--out ARCHIVO] [--budget N]`.
+`project-map --repo RUTA [--out ARCHIVO] [--budget N] [--verify]`,
+`visual-review --image F [--image F2] [--prompt-file F]` (capturas UI
+como imagen base64 inline via conector; caza texto cortado, solapes,
+contraste bajo en screenshots de Paparazzi/Robolectric sin telefono).
 
 **Primer mapa del proyecto: lo crea Gemini.** Al entrar en un repo
 nuevo (o sin memoria de proyecto), antes de lanzar exploradores:
@@ -319,9 +322,31 @@ publican correcciones en la pizarra; ninguna afirmacion del mapa se usa
 como hecho sin verificar. Ahorra la exploracion a ciegas sin convertir
 a Gemini en fuente de verdad.
 
+Mitigacion de errores del mapa (automatica, en el propio modo):
+- Puntos de entrada reales detectados antes de preguntar (activity
+  MAIN/LAUNCHER del AndroidManifest, main/index/app, package.json) y
+  pasados a Gemini como hechos obligatorios: no puede omitirlos.
+- Cada afirmacion marcada [hecho] (con ruta citada) o [inferencia];
+  la seccion de riesgos es siempre [inferencia] salvo evidencia citada.
+- Verificacion automatica al final del mapa: rutas citadas existentes,
+  existentes solo por nombre y NO encontradas (errores del mapa).
+- `--verify`: segunda pasada donde Gemini corrige solo lo no
+  sustentado (rutas inexistentes, hechos sin cita, entradas omitidas)
+  y se reverifican las rutas del mapa corregido.
+
 Cuando usarlo:
 - Primer mapa del proyecto al arrancar en un repo nuevo (arriba).
 - Segundo revisor barato de un diff, ademas del revisor Muse.
+- Casos borde antes de cerrar el contrato (`edge-cases`): devuelve
+  casos por gravedad y requisitos EARS propuestos; el lider acepta
+  los que entren como REQ/test y descarta el resto.
+- Clasificar un CI rojo (`ci-classify`): tipo, job, linea culpable
+  citada del log y siguiente paso; un agente Muse confirma antes
+  de tocar codigo.
+- Triaje de issues (`issue-triage`) con el mapa del proyecto:
+  tipo, modulo probable, duplicado probable, necesita dispositivo.
+  Solo etiquetas propuestas, nunca prioridad ni cierre.
+- Revision visual de capturas UI (`visual-review`) antes de integrar.
 - Tareas simples de texto: resumir, clasificar, redactar borradores.
 - Contexto muy largo (Gemini admite ~1M tokens): leer un log o un
   archivo enorme y devolver lo relevante.

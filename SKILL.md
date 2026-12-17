@@ -359,3 +359,13 @@ Cuando NO:
 
 Limites: free tier con rate limits (429 = esperar y reintentar una
 vez); entrada truncada a 100k caracteres; timeout por llamada.
+
+## Robolectric (adoptado 2026-12-17)
+
+Verificacion UI Android sin emulador ni telefono, en rama verify del fork:
+Robolectric 4.18.1 + compose ui-test-junit4 como testImplementation,
+isIncludeAndroidResources=true, tests con @Config(sdk=[36]) (en SDK 37
+la inyeccion de entrada de Espresso falla). Probado en PixelPlayerOSS:
+1867 tests verdes, job unit tests 4m12s con cache. Paparazzi descartado
+por ahora: para AGP 9 solo alpha. No anadir dependencias a un PR
+upstream solo para verificar; van en la rama del fork.

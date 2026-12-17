@@ -60,7 +60,16 @@ disjuntas y los contratos lo permitan.**
 
 ## Protocolo
 
-1. **Arranque con memoria.** `B init --objective ... --repo ...
+1. **Especificacion y reproduccion primero.** Antes de explorar, la
+   aceptacion queda como requisitos numerados y comprobables mas
+   no-objetivos explicitos; cada requisito tendra al menos un test o una
+   comprobacion nombrada, y el revisor verificara contra esa lista, no
+   contra el recuerdo del chat. Si es un bug: primero reproduccion
+   minima y determinista (test que falla por la razon reportada); sin
+   reproduccion no hay correccion, solo hipotesis. Los tests que definen
+   el comportamiento se escriben antes o a la vez que el codigo, nunca
+   se ajustan despues para que el codigo pase.
+2. **Arranque con memoria.** `B init --objective ... --repo ...
    --acceptance ... --memory ~/workspace/equipo-programacion/memoria/<proyecto>.md`.
    La memoria del proyecto (lo aprendido en trabajos anteriores) entra
    sola en los paquetes de contexto: nadie re-explora lo ya sabido.
@@ -68,7 +77,7 @@ disjuntas y los contratos lo permitan.**
    los que aun no trabajan, `--status planned` (no reciben avisos hasta
    reclamar su tarea). El lider no se suscribe a todo: vigila con
    `B watch --important-only` en segundo plano y recibe dirigidos.
-2. **Opciones antes de decidir.** Tras explorar y antes de repartir, el
+3. **Opciones antes de decidir.** Tras explorar y antes de repartir, el
    lider pone sobre la mesa las opciones reales de enfoque que la
    exploracion revelo (patron existente a copiar, punto de
    interceptacion, alcance, ubicacion), con ventajas, costes y riesgos de
@@ -80,7 +89,7 @@ disjuntas y los contratos lo permitan.**
    varias vias con consecuencias, merece investigacion propia (codigo,
    documentacion, como lo resolvieron otros proyectos). Nunca se reparte
    implementacion sin haber elegido enfoque.
-3. **Contratos antes de repartir.** Cada tarea lleva en `--detail` su
+4. **Contratos antes de repartir.** Cada tarea lleva en `--detail` su
    contrato cerrado: entradas, salidas, comportamiento exacto en los
    casos borde y, cuando se pueda, el test que lo prueba. Una decision
    ambigua ("desempate: disco, album, titulo") obliga a adivinar y crea
@@ -88,14 +97,14 @@ disjuntas y los contratos lo permitan.**
    Publica las interfaces entre modulos como `decision` verificada.
    Crea tareas con dependencias y zona de archivos; cada implementador
    reserva su zona (`B reserve`) y trabaja en rama o worktree propio.
-4. **Paquete de contexto minimo, por referencias.** A cada agente: su
+5. **Paquete de contexto minimo, por referencias.** A cada agente: su
    tarea y contrato, la salida de `B context <agente> --task <id>`
    (incluye memoria del proyecto y ultimos eventos que le afectan),
    limites de lo que no tocar y la regla de publicacion instantanea.
    Rutas y lineas, nunca contenido volcado ni historiales enteros.
    Respuesta con tope duro: estado, resumen, archivos, checks, riesgos
    (objetivo 1.000-2.000 tokens); el detalle va a un archivo.
-5. **Publicacion instantanea (regla central).** En cuanto un agente
+6. **Publicacion instantanea (regla central).** En cuanto un agente
    descubra algo que pueda afectar a otro, lo publica ANTES de seguir:
    `B publish <agente> discovery|blocker|interface-change|decision|test-result
    "<resumen>" --severity info|important|critical
@@ -106,37 +115,47 @@ disjuntas y los contratos lo permitan.**
    - `info`: todo lo demas. Inflar severidades satura buzones.
    Sospecha y hecho se distinguen (`--confidence`). Una decision que
    reemplaza a otra va con `--supersedes <seq>`.
-6. **Buzon, espera y confirmacion.** Cada agente revisa `B inbox` antes
+7. **Buzon, espera y confirmacion.** Cada agente revisa `B inbox` antes
    de cada tanda de ediciones, tras cada test importante y antes de
    entregar; confirma con `B ack <agente> <seq> no-afecta|ajusto|bloqueado`
    (o `ack-all` tras leer el contexto). Para empuje real, el agente puede
    dejar `B wait <agente> --seconds 600` en segundo plano: al llegar un
    aviso importante/critico el comando termina y lo despierta con el aviso.
    La pizarra impide cerrar tareas con avisos sin confirmar o sin evidencia.
-7. **Vigilancia del lider.** Sigue `B watch --important-only`; al ver una
-   entrega importante/critica la empuja al afectado con mensaje directo
-   (interrumpe si es critica). Agente atascado sin eventos ni progreso:
-   replantea (reduce la tarea, cambia el reparto o hazlo solo).
-8. **Verificacion automatica antes que revision.** Tests, lint y
+8. **Vigilancia del lider y criterio de abandono.** Sigue
+   `B watch --important-only`; al ver una entrega importante/critica la
+   empuja al afectado con mensaje directo (interrumpe si es critica).
+   Agente atascado sin eventos ni progreso, o enfoque que no converge
+   tras dos rondas de correccion: se abandona esa via y se replantea
+   (reduce la tarea, cambia el reparto, otra opcion de la fase 3 o
+   hazlo solo). Abandonar pronto una via mala es mas rapido que
+   pulirla.
+9. **Verificacion automatica antes que revision.** Tests, lint y
    compilacion locales primero, siempre que el entorno lo permita
    (Android: `source ~/workspace/tools/android-env.sh` da JDK 21 + SDK;
    ojo, la red de la VM bloquea la descarga de dependencias de Gradle,
    asi que sin cache previa la verificacion completa es el CI del fork).
    La evidencia de entrega dice que se corrio y que no, sin inventar.
    El implementador publica `delivery` y marca la tarea `review`.
-9. **Revision independiente.** Contexto fresco: contrato, diff, evidencia
-   automatica. Hallazgos como eventos; los importantes vuelven como tarea
-   de correccion que depende de la implementacion, NO de la revision
-   (circulo). Tras corregir, segunda revision que depende de la correccion.
-   Nada se integra con hallazgos importantes/criticos abiertos.
-10. **Integracion.** Una rama cada vez, tests tras cada union.
-11. **Cierre con metricas y memoria.** `B report` (duracion, tareas,
+10. **Revision independiente, por riesgo.** Contexto fresco: requisitos,
+   contrato, diff, evidencia automatica; verifica requisito a requisito.
+   Revisores especialistas solo cuando el riesgo lo pide (seguridad,
+   accesibilidad, rendimiento, datos), no por ceremonia. Hallazgos como
+   eventos; los importantes vuelven como tarea de correccion que depende
+   de la implementacion, NO de la revision (circulo). Segunda revision
+   solo si hubo hallazgos importantes o la correccion toca logica; si la
+   primera aprueba limpia, no se repite. Nada se integra con hallazgos
+   importantes/criticos abiertos.
+11. **Integracion.** Una rama cada vez, tests tras cada union.
+12. **Cierre con metricas y memoria.** `B report` (duracion, tareas,
     eventos, hallazgos importantes, latencia de confirmacion de agentes
     activos) y comparacion honesta contra trabajar solo: tiempo, errores
     cazados, trabajo rehecho. Guarda lo aprendido del proyecto con
     `B remember "<leccion>"` y los fallos del propio sistema en esta skill.
     Al usuario: que se hizo, que se comprobo, que no (p. ej. sin
-    dispositivo real) y que queda abierto.
+    dispositivo real) y que queda abierto. Tras entregar (PR abierto),
+    queda vigilancia de respuestas del mantenedor/CI: avisar solo si hay
+    respuesta, conflicto, rojo, merge o cierre.
 
 ## Reglas duras
 

@@ -49,7 +49,8 @@ EVENT_TYPES = ["approval", "approval-request", "attempt", "blocker",
                "claim", "decision", "delivery", "discovery", "experiment",
                "finding", "hypothesis", "incident", "interface-change",
                "measurement", "mode-change", "note", "parity-result",
-               "question", "reproduction", "source", "test-result"]
+               "placement", "protocol", "question", "redemption",
+               "reproduction", "source", "test-result"]
 
 
 def _schema(props, required=()):
@@ -72,7 +73,7 @@ TOOLS = [
          "memory": _STR,
          "mode": {"type": "string", "enum": ["arreglar", "crear",
                   "auditar", "refactorizar", "optimizar", "investigar",
-                  "desplegar", "seguridad", "datos"]},
+                  "desplegar", "seguridad", "datos", "campana"]},
          "level": {"type": "string",
                    "enum": ["expres", "estandar", "profundo"]}},
          ["objective"])},
@@ -192,10 +193,11 @@ TOOLS = [
     {"name": "board_snapshot",
      "description": "Estado de la pizarra (markdown, o JSON con "
                     "json=true). Vistas: findings, research, attempts, "
-                    "zones.",
+                    "zones, campaign.",
      "inputSchema": _schema({
          "json": _BOOL, "full": _BOOL, "findings": _BOOL,
-         "research": _BOOL, "attempts": _BOOL, "zones": _BOOL})},
+         "research": _BOOL, "attempts": _BOOL, "zones": _BOOL,
+         "campaign": _BOOL})},
     {"name": "board_next_actions",
      "description": "Proximas acciones deterministas segun el estado de "
                     "la pizarra (revisiones, caducadas, preguntas, "
@@ -433,7 +435,8 @@ def call_tool(db, name, args):
         _add(argv, "--mode", _opt_enum(
             t, args, "mode", ("arreglar", "crear", "auditar",
                               "refactorizar", "optimizar", "investigar",
-                              "desplegar", "seguridad", "datos")))
+                              "desplegar", "seguridad", "datos",
+                              "campana")))
         _add(argv, "--level", _opt_enum(
             t, args, "level", ("expres", "estandar", "profundo")))
     elif t == "board_agent":
@@ -582,10 +585,10 @@ def call_tool(db, name, args):
             argv.append("--delta")
     elif t == "board_snapshot":
         _check_args(t, args, ("json", "full", "findings", "research",
-                              "attempts", "zones"))
+                              "attempts", "zones", "campaign"))
         argv = ["snapshot"]
         for key in ("json", "full", "findings", "research", "attempts",
-                    "zones"):
+                    "zones", "campaign"):
             if _opt_bool(t, args, key):
                 argv.append(f"--{key}")
     elif t == "board_next_actions":

@@ -4,8 +4,9 @@ Sistema para que varios agentes de IA programen como un equipo sin perder
 contexto: un núcleo común (pizarra de hechos con sincronización
 instantánea, memoria de proyecto, verificación automática, métricas) y
 modos según el tipo de trabajo — arreglar, crear, auditar, refactorizar,
-optimizar, investigar, desplegar, seguridad ofensiva, datos/ML — con
-nivel de ceremonia exprés/estándar/profundo.
+optimizar, investigar, desplegar, seguridad ofensiva, datos/ML y
+campaña (distribución/referidos) — con nivel de ceremonia
+exprés/estándar/profundo.
 
 La idea central: **compartir hechos, no pensamientos**. Una mente común
 total crea ruido, distracción y contagio de errores; cada agente trabaja
@@ -28,8 +29,9 @@ hagan falta según los frentes reales, nunca un número fijo.
   dependencias y alquiler con caducidad (`heartbeat`/`reclaim`),
   suscripciones por tema/archivo, eventos tipados y validados
   (`finding`, `claim`, `source`, `hypothesis`, `measurement`,
-  `mode-change`…), veredicto independiente (`verdict`, nadie se
-  autoverifica), decisiones con compare-and-set
+  `mode-change`, `placement`, `redemption`, `protocol`…), veredicto
+  independiente (`verdict`, nadie se autoverifica), decisiones con
+  compare-and-set
   (`publish --expect-version`), namespaces por problema, buzón con
   resumen (`inbox --digest`), contexto por diferencia
   (`context --delta`), controlador determinista (`next-actions`),
@@ -102,6 +104,28 @@ $B verdict <seq> --by verificador --status confirmed \
 $B snapshot --findings
 ```
 
+Investigación profunda con protocolo pre-registrado (la pizarra bloquea
+el cierre `success` en nivel profundo sin él) y campaña de distribución
+con registro maestro de placements y canjes por ola (detalle en
+`SKILL.md`):
+
+```bash
+$B init --objective "¿Conviene X?" --mode investigar --level profundo
+$B publish lider protocol "protocolo" --meta \
+  '{"question":"¿X mejora Y?","threshold":"mejora >=10% en 2 raíces",
+    "decision":"si se cumple, adoptar; si no, quedarse"}'
+$B snapshot --research
+
+$B init --objective "Distribuir código de invitación" --mode campana
+$B publish lider placement "directorio" --meta \
+  '{"url":"https://ejemplo.org/p/1","channel":"directorio",
+    "disclosure":"Si usas mi código, ambos recibimos crédito.",
+    "status":"published","wave":1,"tier":1,"expires":"2027-01-31"}'
+$B publish lider redemption "canjes ola 1" --meta '{"delta":3,"wave":1}'
+$B snapshot --campaign   # placements, warnings, caducados, canjes/ola
+$B next-actions          # placement-warning = parada dura de ese canal
+```
+
 ## Reglas que hacen que funcione
 
 1. Equipo solo si hay al menos dos frentes independientes; lo secuencial
@@ -117,6 +141,12 @@ $B snapshot --findings
 6. Integrar en serie con puerta de tests sobre el árbol fusionado y su
    SHA registrado.
 7. Cierre con métricas y comparación honesta contra trabajar solo.
+8. En campaña: disclosure junto al código y registro maestro siempre;
+   primer warning para ese canal; nada de autorreferido, cuentas falsas,
+   spam ni DM frío; se miden canjes por ola, no enlaces.
+9. En investigación: protocolo pre-registrado en profundo, citas solo
+   recuperadas y verificadas en existencia y soporte, y se cuentan
+   raíces de independencia, no enlaces.
 
 ## Estado (honesto)
 

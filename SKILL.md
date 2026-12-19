@@ -1,6 +1,6 @@
 ---
 name: equipo-programacion
-description: Enjambre (nombre elegido por Alain el 2026-12-17; cuando diga «Enjambre» se refiere a esta herramienta). Sistema de programacion por modos (arreglar, crear, auditar, refactorizar, optimizar, investigar, desplegar, seguridad ofensiva, datos/ML) sobre un nucleo comun de pizarra con sincronizacion instantanea, memoria de proyecto, verificacion automatica y metricas. Agentes segun frentes reales, nunca numero fijo; agente solo por defecto, equipo solo donde descompone. Use for any programming task: fix bugs, build features or projects, audit code/technology, refactor/migrate, optimize performance, research options, deploy/operate, offensive security testing, data/ML work.
+description: Enjambre (nombre elegido por Alain el 2026-12-17; cuando diga «Enjambre» se refiere a esta herramienta). Sistema de programacion por modos (arreglar, crear, auditar, refactorizar, optimizar, investigar, desplegar, seguridad ofensiva, datos/ML, campana) sobre un nucleo comun de pizarra con sincronizacion instantanea, memoria de proyecto, verificacion automatica y metricas. Agentes segun frentes reales, nunca numero fijo; agente solo por defecto, equipo solo donde descompone. Use for any programming task: fix bugs, build features or projects, audit code/technology, refactor/migrate, optimize performance, research options, deploy/operate, offensive security testing, data/ML work, and for distribution/referral campaigns (invite codes, placements in third-party channels, redemption measurement).
 ---
 
 # Enjambre — sistema de programacion por modos
@@ -34,13 +34,18 @@ orden de precedencia (gana la primera que aplica al entregable):
 2. Entregable = respuesta o decision, sin tocar el sistema ->
    **investigar**; si el objeto es un sistema existente y el entregable
    son hallazgos verificados sobre el -> **auditar**.
-3. Comportamiento observado != esperado, con esperado enunciable ->
+3. Entregable = placements de una oferta/codigo/enlace en canales de
+   terceros y canjes medidos -> **campana**, aunque cree assets o
+   investigue canales por el camino (subfrentes, no el modo). Solo
+   decidir donde publicar = investigar; solo construir el asset = crear;
+   publicar lo propio (release, web propia) = desplegar.
+4. Comportamiento observado != esperado, con esperado enunciable ->
    **arreglar**. Si el esperado no existe todavia, no es bug: es crear.
-4. Comportamiento identico, cambia la estructura -> **refactorizar**.
-5. Un numero que siente el usuario debe mejorar -> **optimizar**.
-6. Capacidad nueva -> **crear**. Salida a produccion/externo o paso
+5. Comportamiento identico, cambia la estructura -> **refactorizar**.
+6. Un numero que siente el usuario debe mejorar -> **optimizar**.
+7. Capacidad nueva -> **crear**. Salida a produccion/externo o paso
    irreversible como entregable -> **desplegar**.
-7. Probar que un sistema resiste ataque -> **seguridad ofensiva**;
+8. Probar que un sistema resiste ataque -> **seguridad ofensiva**;
    el entregable es un modelo/dataset/pipeline de datos -> **datos/ML**.
 
 | Senal observable | Apunta a | Sonda barata que discrimina |
@@ -54,6 +59,7 @@ orden de precedencia (gana la primera que aplica al entregable):
 | publicar, desplegar, release, caido | desplegar | estado del pipeline/entorno |
 | explotar, pentest, bypass, CTF | seguridad ofensiva | alcance y autorizacion escritos |
 | entrenar, dataset, precision, deriva | datos/ML | baseline trivial y split honesto |
+| codigo de invitacion, referidos, placements, canjes, publicar en directorios/foros de terceros | campana | ¿entregable = placement + medicion, o solo decision/asset? terminos del programa y blacklist ya escritos |
 
 Sondas baratas: minutos, no fases — `git status/log`, `rg` acotado,
 mapa de repo, correr el test que ya existe, leer el archivo que la
@@ -85,6 +91,9 @@ resulta mecanica -> arreglar/expres; la auditoria encuentra dano en
 curso -> incidente; optimizar revela bug de correccion -> arreglar;
 investigar concluye "hay que construirlo" -> crear; refactorizar
 descubre que la conducta actual es un bug -> arreglar ese frente;
+investigar canales concluye "a publicar" -> campana; campana necesita
+un asset nuevo -> crear como subfrente sin cambiar el modo principal;
+warning en campana no reclasifica: para ese canal (parada dura);
 cualquier modo resulta pequeno -> solo y directo. Pegajoso: una vez
 escalado no oscilar hasta que una verificacion pase.
 
@@ -419,32 +428,111 @@ deterministas (bytes, consultas); pocos % no son demostrables ahi.
 ## Modo INVESTIGAR
 
 Donde el equipo mas gana: lectura descomponible, sintesis en serie.
-Pregunta cerrada antes de lanzar: pregunta principal, subpreguntas
-numeradas, decision que habilita, criterios de fuentes, fecha de corte,
-formato de salida y regla de parada. Un explorador por frente
+Riesgo principal: confirmar lo que ya se creia con ecos de una sola
+raiz y citas que nadie abrio. El metodo de abajo es el antidoto;
+escala por nivel al final de la seccion. Un explorador por frente
 independiente; encargos con objetivo, formato, fuentes y limites (sin
-eso duplican y dejan huecos). Exploracion ancha -> estrecha; retorno
+eso duplican y dejan huecos); exploracion ancha -> estrecha; retorno
 comprimido con evidencia, fuente, fecha y confianza, tope duro.
-Sintesis en serie por el lider: consenso independiente = confianza alta;
-contradiccion se reporta, no se promedia; hueco = segunda ronda dirigida.
-Verificacion de fuentes como paso separado: afirmacion clave enlaza a
-fuente primaria abierta; cadenas de citas cuentan como una evidencia;
-buscar evidencia en contra. En la pizarra: subpreguntas como `question`,
-afirmaciones como `claim` enlazado a su subpregunta, fuentes como
-`source --reply-to <claim>` con `url/date/primary/independence_group`;
-`snapshot --research` muestra cobertura y fuentes independientes reales.
 
-Escala por nivel: **expres** = 1 agente, 1-3 fuentes primarias, respuesta
-con fecha; **estandar** = un explorador por frente real, verificacion de
-fuentes separada, sintesis del lider; **profundo** = lo anterior +
-busqueda deliberada de evidencia en contra, segunda ronda dirigida a
-huecos y contradicciones, y registro completo claim/fuente en pizarra.
-Parada: saturacion (una ronda entera sin afirmacion nueva que cambie la
-decision) + contradicciones identificadas o resueltas + la siguiente
-busqueda no cambiaria la decision; o presupuesto agotado, diciendolo.
-Sintesis en serie por un solo dueno: tabla afirmacion -> evidencia ->
-confianza -> que la invalidaria; lo no resuelto se declara hueco con su
-busqueda negativa, no se rellena. Pregunta de un dato = 1 agente.
+**Protocolo pre-registrado, antes de buscar.** Pregunta principal,
+subpreguntas numeradas, decision que habilita, **umbral** (que magnitud/
+direccion/certeza cambiaria la decision), **regla de decision** (si X ->
+A, si Y -> B, si incierto -> que), criterios de inclusion/exclusion de
+fuentes, fecha de corte, formato de salida, presupuesto y regla de
+parada. En profundo se registra en la pizarra antes de la primera
+busqueda: `publish lider protocol "..." --meta '{"question":"...",
+"threshold":"...","decision":"...","queries":[...],
+"inclusion":[...],"exclusion":[...]}'` y el cierre success profundo lo
+exige (puerta en codigo). Cambiar el protocolo tras ver resultados =
+enmienda registrada con motivo y fecha, nunca reescribir el original;
+lo exploratorio se etiqueta exploratorio. Sin umbral fijado antes,
+cualquier resultado "convence": eso no es investigar, es ilustrar.
+
+**Busqueda reproducible (PRISMA-S).** Cada busqueda se registra para que
+otro la repita: fuente/base, fecha, query exacta, filtros y limites,
+resultados devueltos, cribados, incluidos y excluidos con motivo
+(flujo de numeros, no impresiones). Variantes: sinonimos, terminos
+tecnicos y de usuario, otro idioma si la literatura vive ahi, nombres
+anteriores. "No hay evidencia de X" solo vale con ese registro
+(busqueda negativa); sin el, se dice "no encontrado en <alcance>".
+
+**Queries simetricas en contra.** Por cada query a favor, su pareja en
+contra con el mismo esfuerzo y las mismas fuentes: beneficios/limites,
+funciona/falla, criticas, alternativas, quien lo abandono y por que.
+Buscar la refutacion deliberadamente, no esperar a que aparezca. Si la
+busqueda en contra es mas floja que la de a favor, la conclusion esta
+sesgada por construccion y se dice.
+
+**Cribado.** Titulo/resumen -> texto completo, contra los criterios del
+protocolo, con excluidos y motivo. En profundo, **cribado duplicado**:
+dos cribadores independientes (ninguno ve el veredicto del otro hasta
+terminar), desacuerdos resueltos por el criterio escrito o un tercero,
+acuerdo registrado; si el volumen obliga a muestrear, la regla de
+muestreo se declara antes y el limite queda en el informe. Estandar: un
+cribador + verificador sobre una muestra declarada.
+
+**Citas solo recuperadas, verificadas en existencia y soporte.** Solo
+se cita lo abierto y leido de verdad: nada de memoria del modelo, nada
+de cita de segunda mano sin abrir el original (si solo se accede al
+resumen, se cita como resumen). Verificacion en dos pasos: **existencia**
+(autor/titulo/fecha/DOI o URL resuelven, no retractado, version y fecha
+de acceso anotadas) y **soporte** (la fuente dice eso, en esa pagina/
+seccion, con esa magnitud y esas condiciones; no solo trata del tema).
+Cita que no soporta = fuera, o claim rebajado a lo que si soporta.
+Afirmacion clave enlaza a fuente primaria abierta; cadenas de citas
+cuentan como la raiz, no como N evidencias.
+
+**Contar raices de independencia, no enlaces.** Independencia = raiz de
+datos, autoria y financiacion: diez articulos citando el mismo estudio
+son **una** raiz; dos estudios del mismo equipo con los mismos datos,
+una raiz; un blog y el paper que resume, una raiz. En la pizarra,
+`source --reply-to <claim>` con `url/date/primary/independence_group`
+donde el grupo es la raiz; `snapshot --research` cuenta grupos, no
+fuentes. Claim clave con una sola raiz se declara como tal y su certeza
+no pasa de baja, por muchos enlaces que lo repitan.
+
+**Hipotesis rivales (ACH).** Listar las hipotesis que explican lo
+observado, incluida la nula y la incomoda, antes de concluir. Matriz
+evidencia x hipotesis (consistente / inconsistente / diagnostica):
+se busca la evidencia que **discrimina** entre rivales, no la que
+confirma la favorita. Conclusion = hipotesis menos refutada, con que
+evidencia la tumbaria. Una sola hipotesis sin rival no es analisis, es
+defensa.
+
+**Certeza GRADE-lite por claim.** Alta/media/baja/muy baja segun:
+diseno y numero de raices, consistencia entre raices, precision (rango,
+no solo punto), directitud (aplica a nuestro contexto o es prestado),
+riesgo de sesgo e intereses, actualidad. Se baja por una sola raiz,
+conflicto de interes, evidencia indirecta o imprecisa, resultados que
+se contradicen sin explicacion. Sintesis en serie por el lider, tabla
+claim -> evidencia (raices) -> certeza -> que la invalidaria;
+contradiccion entre raices se reporta, no se promedia; consenso de ecos
+no es consenso independiente.
+
+**Parada por saturacion sobre raices.** Se para cuando una ronda entera
+(queries nuevas, fuentes nuevas) no anade **raiz independiente nueva**
+ni claim que cambie la decision segun el umbral del protocolo, y las
+contradicciones estan resueltas o identificadas como hueco. Repetir
+ecos no es saturacion ni es evidencia. O presupuesto agotado,
+diciendolo con lo que quedo sin cubrir.
+
+**Cierre auditable.** El informe permite rehacer el camino: protocolo
+(y enmiendas), flujo de busqueda con numeros, incluidos/excluidos con
+motivo, matriz ACH, certeza por claim, huecos con su busqueda negativa,
+limitaciones y fecha de corte. En la pizarra: subpreguntas `question`,
+afirmaciones `claim` enlazadas a su subpregunta, fuentes `source`,
+protocolo `protocol`; `snapshot --research` muestra protocolo,
+cobertura y raices reales. Lo no resuelto se declara hueco, no se
+rellena con prosa segura.
+
+Escala por nivel: **expres** = 1 agente, 1-3 fuentes primarias abiertas,
+pregunta y umbral en el brief, respuesta con fecha; **estandar** =
+protocolo breve registrado, queries simetricas, verificacion de soporte
+separada, un explorador por frente real, sintesis del lider;
+**profundo** = todo lo anterior + protocolo en pizarra (puerta de
+cierre), cribado duplicado, ACH, GRADE-lite y cierre auditable completo.
+Pregunta de un dato = 1 agente, en cualquier nivel.
 
 ## Modo DESPLEGAR / OPERAR
 
@@ -491,6 +579,118 @@ fecha de revision. Datos personales: minimo necesario, fuera de
 servicios externos sin autorizacion (ver privacidad). Sin baseline ni
 split honesto, cualquier mejora es sospechada, no verificada.
 
+## Modo CAMPANA (distribucion / referidos)
+
+Entregable: placements verificados en canales de terceros y **canjes
+medidos**, no enlaces publicados. Exito = canjes atribuibles por ola sin
+dano a la cuenta ni a la comunidad; publicar mucho con cero canjes es
+actividad, no resultado. Lectura de canales en paralelo; **un solo
+publicador por canal/cuenta a la vez** (nunca dos agentes publicando en
+el mismo canal: candado por canal, publicacion en serie). Campana
+siempre lleva pizarra/registro maestro, tambien en expres: el nivel
+reduce ceremonia, nunca registro, disclosure ni baseline. Estandar por
+defecto; profundo si cuenta principal, dinero, codigo escaso o muchos
+canales, con verificador independiente de reglas/disclosure/privacidad
+antes de cada ola.
+
+**Fase 0 — baseline, terminos, reglas y blacklist, antes de publicar.**
+Leer los terminos del programa en fuente oficial: elegibilidad, ventana
+de canje, limite de usos, caducidad del codigo, que cuenta como canje y
+que esta prohibido (autorreferido, incentivo, donde se puede compartir).
+Reglas de cada canal candidato: autopromocion permitida o no, disclosure
+exigido, frecuencia, formato, donde va el codigo/enlace. **Blacklist
+escrita**: canales vetados por el usuario, comunidades donde ya hubo
+retirada o warning, propiedades propias si estan excluidas, canales que
+exigen datos personales o pago para publicar. **Baseline registrado**:
+canjes y usos restantes antes de empezar, con fecha/hora y fuente (la
+pantalla oficial del programa); sin baseline no hay delta atribuible.
+Codigo caducado o agotado no se distribuye. Si los terminos prohiben
+esta distribucion, no se publica: se reporta y se para.
+
+**Assets: valor primero, disclosure junto al codigo.** Cada asset vale
+sin el codigo (tutorial, guia, comparativa, lista, respuesta real a una
+pregunta real); si quitando el codigo no queda nada util, no se publica
+ahi. **Disclosure visible junto al codigo/enlace, antes de usarlo**, no
+enterrado al final: texto claro del beneficio mutuo ("si usas mi codigo,
+ambos recibimos X", adaptado a lo que los terminos garantizan, sin
+prometer mas). Variantes por canal y audiencia: la copia identica masiva
+es spam para la comunidad y para los filtros. **Privacidad: primer
+nombre como maximo** en todo lo publico; nada de apellidos, email,
+direccion, fecha de nacimiento ni datos de cuenta, tampoco en metadatos,
+nombres de archivo o parametros del enlace. Revisar el asset entero
+antes de publicar, no solo el parrafo del codigo.
+
+**Olas escalonadas por tiers, una variable por ola.** Tier 1: mayor
+encaje y menor riesgo (directorios de referidos, comunidades donde la
+autopromocion esta permitida y el tema encaja). Tier 2: encaje medio.
+Tier 3: canales amplios de menor encaje, solo si las olas previas no
+dieron warning y dieron alguna senal. Escalonar tambien en tiempo:
+respetar la frecuencia de cada canal, no todo el mismo dia a la misma
+hora. **Una variable por ola** (canal, o asset, o audiencia, o horario;
+no todo a la vez) o no se puede atribuir el resultado. Antes de cada ola
+se escribe: hipotesis, placements previstos, ventana de medicion y
+umbral para seguir/cambiar/parar. Escalar por volumen con cero canjes y
+cero senal no es una ola, es ruido: cambiar la variable o parar.
+
+**Registro maestro de placements.** Cada placement entra en la pizarra
+al publicar, no de memoria al final, y se verifica en vivo (la URL abre
+y el disclosure se ve junto al codigo):
+`publish <autor> placement "..." --meta '{"url":"https://...",
+"channel":"...","disclosure":"<texto exacto publicado>",
+"status":"published","wave":1,"tier":1,"expires":"YYYY-MM-DD"}'`
+(`expires`, `wave`, `tier`, `asset` opcionales; `status` en
+planned|published|pending|removed|expired|warning). Cambio de estado =
+nuevo evento `placement` de la misma URL (el ultimo manda; el historial
+queda). El registro es la fuente de verdad si el codigo cambia: de ahi
+sale la lista completa de sitios a actualizar o retirar.
+`snapshot --campaign` da placements vigentes, warnings, caducados y
+canjes por ola.
+
+**Medicion: canjes por ola, no enlaces.** `publish <autor> redemption
+"..." --meta '{"delta":<canjes nuevos>,"wave":<ola>}'` o `{"count":
+<total acumulado observado>}` (exactamente uno), medido en la ventana
+definida para la ola y comparado contra baseline y ola anterior.
+Enlaces, vistas y clics son diagnostico, no resultado. Atribucion
+honesta: canje que no se puede ligar a una ola se registra sin ola, no
+se reparte a ojo; correlacion temporal no prueba que canal fue. La
+decision de cada ola (seguir, cambiar variable, parar) se toma con
+canjes, no con placements.
+
+**Vigilancia de caducidades.** Cada placement con `expires` (pool o
+directorio que caduca, post que se archiva, ventana del codigo) se
+vigila: `next-actions` marca `placement-caducado`. Renovar solo si el
+canal sigue rindiendo y las reglas vigentes lo permiten; si no,
+retirar y actualizar el registro. Si el codigo cambia o se agota, se
+actualizan o retiran **todos** los placements del registro maestro, no
+los que uno recuerde. Cadencia de vigilancia proporcional a la ventana
+de canje; avisar solo si hay canje, warning o caducidad que exija accion.
+
+**Parada dura ante warning.** Primer warning, retirada o bloqueo en un
+canal: **parar ese canal de inmediato**, registrar el placement con
+`status":"warning"`, no republicar una variante ni usar otra cuenta
+para esquivarlo. Warning sobre la cuenta o el programa = parada total
+de la campana hasta decision del usuario. Resolver = retirar o corregir
+segun la regla infringida y registrar el nuevo estado de la misma URL;
+apelacion solo por la via oficial si existe. Con warning sin resolver
+no hay cierre success (puerta en codigo) y `next-actions` lo marca
+`placement-warning` hasta resolverlo.
+
+**Cierre.** Codigo agotado (usos restantes 0) o ventana cerrada:
+retirar o actualizar los placements donde se pueda, marcar
+removed/expired, e informar canjes por ola, coste, canales que rindieron
+y los que no, warnings y como se resolvieron, placements que quedan
+vivos y su caducidad. Tambien se cierra por saturacion (olas sin canjes
+ni senal) o por parada, diciendolo. Cierre success en la pizarra exige
+placements realizados con disclosure y sin warning sin resolver.
+
+**Prohibido siempre, en cualquier nivel:** autorreferido (canjear el
+propio codigo, tambien con cuentas controladas), cuentas falsas, spam
+(copia masiva, frecuencia contra las reglas, publicar donde no encaja),
+DM frio o mensajes no solicitados, comprar canjes/codigos/cuentas,
+incentivar contra los terminos, ocultar o enterrar el disclosure,
+esquivar un ban o warning con otra cuenta. Si un canal solo funciona
+haciendo eso, ese canal queda fuera de la campana.
+
 ## Pizarra: uso y comandos
 
 Solo si hay >=2 frentes. Hechos, no pensamientos; severidad disciplinada
@@ -515,6 +715,8 @@ para solapes reales (leccion triple: 191 -> 13 entregas).
 | `agent/task/claim/task-status` | montar trabajo y repartir |
 | `publish mode-change --meta {from,to,reason}` | reclasificacion registrada |
 | `publish finding --meta {...}` / `verdict` | pipeline de auditoria |
+| `publish protocol --meta {question,threshold,decision}` | protocolo pre-registrado (investigar profundo) |
+| `publish placement --meta {url,channel,disclosure,status}` / `redemption --meta {delta|count,wave}` | registro maestro y canjes de campana; `snapshot --campaign` |
 | `publish` (`--namespace`, `--expect-version`, `--supersedes`) | hechos, decisiones, contratos |
 | `reject` / `answer` | hallazgo falso fuera; responder pregunta enlazada |
 | `inbox [--digest]` / `ack` / `ack-all` / `wait` | buzon; ack solo important/critical |
@@ -627,3 +829,9 @@ cuando la segunda clave sea valida.
   corregido; datos corrompidos se reparan aparte o no esta cerrado.
 - Integracion sin puerta sobre arbol fusionado con SHA registrado no
   cuenta como integrada. `--public` solo con codigo realmente publico.
+- Campana: disclosure junto al codigo y registro maestro siempre;
+  primer warning para ese canal; nada de autorreferido, cuentas falsas,
+  spam ni DM frio; se miden canjes por ola, no enlaces.
+- Investigar: citas solo recuperadas y verificadas en existencia y
+  soporte; se cuentan raices de independencia, no enlaces; profundo sin
+  protocolo pre-registrado no cierra.

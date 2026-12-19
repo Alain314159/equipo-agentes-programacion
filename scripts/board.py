@@ -142,12 +142,21 @@ EVENT_TYPES = {"discovery", "blocker", "question", "decision",
                "finding", "claim", "source", "hypothesis", "experiment",
                "reproduction", "measurement", "attempt", "parity-result",
                "approval", "approval-request", "incident", "mode-change",
-               "integration", "contract", "phase0"}
+               "integration", "contract", "phase0", "placement",
+               "redemption", "protocol"}
 SEVERITIES = {"info", "important", "critical"}
 CONFIDENCES = {"suspected", "verified"}
 TASK_STATUSES = {"pending", "running", "blocked", "review", "done", "failed"}
 MODES = {"arreglar", "crear", "auditar", "refactorizar", "optimizar",
-         "investigar", "desplegar", "seguridad", "datos"}
+         "investigar", "desplegar", "seguridad", "datos", "campana"}
+# Estado de un placement de campana (meta.status). "warning" = aviso del
+# canal/programa sin resolver: parada dura de ese canal hasta que un
+# placement posterior de la misma URL lo deje en otro estado.
+PLACEMENT_STATUSES = {"planned", "published", "pending", "removed",
+                      "expired", "warning"}
+# Estados que cuentan como placement realizado (no solo planificado).
+PLACEMENT_REALIZED = {"published", "pending", "removed", "expired",
+                      "warning"}
 LEVELS = {"expres", "estandar", "profundo"}
 OUTCOMES = {"success", "failed", "dissolved", "abandoned"}
 VERDICT_STATUSES = {"confirmed", "uncertain", "rejected"}
@@ -822,6 +831,33 @@ def _valid_sha(meta, type_, key="sha"):
             f"evento {type_}: meta.{key} hash hex de 7-64 obligatorio")
 
 
+def _expiry_dt(value):
+    """Fecha/datetime ISO -> datetime UTC, o None si no parsea. Una fecha
+    sola (YYYY-MM-DD) caduca al final de ese dia UTC, no al empezarlo."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    v = value.strip()
+    try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", v):
+            return (datetime.fromisoformat(v).replace(tzinfo=timezone.utc)
+                    + timedelta(hours=23, minutes=59, seconds=59))
+        dt = datetime.fromisoformat(v.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _opt_wave(meta, type_):
+    """meta.wave opcional (ola de campana): entero >=1 si viene."""
+    if "wave" in meta:
+        w = meta["wave"]
+        if isinstance(w, bool) or not isinstance(w, int) or w < 1:
+            raise SystemExit(
+                f"evento {type_}: meta.wave entero >=1 obligatorio si viene")
+
+
 def validate_event(type_, meta, reply_to):
     """Validacion por tipo, falla cerrado."""
     if type_ == "finding":
@@ -923,6 +959,59 @@ def validate_event(type_, meta, reply_to):
                     _norm_word(parts[1]) not in LEVELS:
                 raise SystemExit(f"evento mode-change: meta.{key} nivel invalido:"
                                  f" {meta[key]} (validos: {sorted(LEVELS)})")
+    elif type_ == "placement":
+        # Registro maestro de campana: sin disclosure textual (el que va
+        # junto al codigo/enlace) no entra; falla cerrado.
+        _req_str(meta, type_, "url", "channel", "disclosure")
+        url = meta["url"].strip()
+        host = url.split("://", 1)[1].split("/", 1)[0] \
+            if "://" in url else ""
+        if not url.startswith(("http://", "https://")) or not host \
+                or any(c.isspace() for c in url):
+            raise SystemExit("evento placement: meta.url debe ser una URL"
+                             " http(s) completa, sin espacios")
+        if meta.get("status") not in PLACEMENT_STATUSES:
+            raise SystemExit("evento placement: meta.status debe ser "
+                             + "|".join(sorted(PLACEMENT_STATUSES)))
+        if "expires" in meta and _expiry_dt(meta["expires"]) is None:
+            raise SystemExit("evento placement: meta.expires debe ser fecha"
+                             " o datetime ISO valido si viene")
+        _opt_wave(meta, type_)
+        if "tier" in meta and not (
+                (isinstance(meta["tier"], str) and meta["tier"].strip())
+                or (isinstance(meta["tier"], int)
+                    and not isinstance(meta["tier"], bool)
+                    and meta["tier"] >= 1)):
+            raise SystemExit("evento placement: meta.tier texto no vacio o"
+                             " entero >=1 si viene")
+        if "asset" in meta:
+            _req_str(meta, type_, "asset")
+    elif type_ == "redemption":
+        # Canjes medidos: count = total acumulado observado, delta =
+        # incremento desde la ultima medicion. Exactamente uno.
+        has_count, has_delta = "count" in meta, "delta" in meta
+        if has_count == has_delta:
+            raise SystemExit("evento redemption: meta.count o meta.delta,"
+                             " exactamente uno de los dos")
+        key = "count" if has_count else "delta"
+        v = meta[key]
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            raise SystemExit(f"evento redemption: meta.{key} entero >=0"
+                             " obligatorio")
+        _opt_wave(meta, type_)
+    elif type_ == "protocol":
+        # Protocolo pre-registrado de investigacion: pregunta, umbral que
+        # cambiaria la decision y regla de decision, antes de buscar.
+        _req_str(meta, type_, "question", "decision")
+        th = meta.get("threshold")
+        if not ((isinstance(th, str) and th.strip())
+                or (isinstance(th, (int, float))
+                    and not isinstance(th, bool))):
+            raise SystemExit("evento protocol: meta.threshold obligatorio"
+                             " (texto no vacio o numero)")
+        for key in ("queries", "inclusion", "exclusion"):
+            if key in meta:
+                _req_list(meta, type_, key, minimum=1)
 
 
 def _norm_summary(text):
@@ -977,6 +1066,10 @@ def publish(db, author, type_, summary, severity="info", confidence="suspected",
     meta = strip_reserved(raw_meta)
     if type_ == "attempt" and "verdict" in raw_meta:
         meta["verdict"] = raw_meta["verdict"]  # keep|revert, no es verdict de finding
+    if type_ == "placement" and "status" in raw_meta:
+        # Estado del placement (published/warning/...), no el status del
+        # evento: la validacion lo acota a PLACEMENT_STATUSES.
+        meta["status"] = raw_meta["status"]
     validate_event(type_, meta, reply_to)
     if type_ in {"finding", "claim"}:
         confidence = "suspected"  # nadie se autoverifica
@@ -1135,6 +1228,18 @@ def success_criteria(db, run, errors_after=None):
         checks["claims_con_2_fuentes"] = bool(rv["claims"]) and all(
             c["independent_sources"] >= 2 or c["state"] == "rejected"
             for c in rv["claims"])
+        if run and run["level"] == "profundo":
+            # Profundo sin protocolo pre-registrado no cierra success:
+            # sin umbral fijado antes, cualquier resultado "convence".
+            checks["protocol"] = bool(rv["protocols"])
+    elif mode == "campana":
+        cv = campaign_view(db)
+        checks["placements_con_disclosure"] = bool(cv["placements"]) and \
+            not cv["without_disclosure"]
+        checks["placements_realizados"] = any(
+            p["meta"].get("status") in PLACEMENT_REALIZED
+            for p in cv["placements"])
+        checks["sin_warning_sin_resolver"] = not cv["warnings"]
     elif mode == "desplegar":
         incidents = {}
         for e in _current_events(db, "type='incident'"):
@@ -1986,10 +2091,94 @@ def research_view(db):
     by_state = {}
     for c in claims:
         by_state[c["state"]] = by_state.get(c["state"], 0) + 1
+    protocols = [_event_view(e) for e in _current_events(
+        db, "type='protocol' AND status<>'rejected'")]
     return {"questions": questions,
             "questions_answered": sum(1 for q in questions if q["answered"]),
             "questions_total": len(questions),
-            "claims": claims, "claims_by_state": by_state}
+            "claims": claims, "claims_by_state": by_state,
+            "protocols": protocols, "protocol": bool(protocols)}
+
+
+def _superseded_seqs(db):
+    """Seqs superados por un evento vigente (no rechazado)."""
+    return {e["supersedes"] for e in _current_events(
+        db, "supersedes IS NOT NULL AND status<>'rejected'")}
+
+
+def campaign_view(db):
+    """Registro maestro de campana: estado vigente por URL (el ultimo
+    placement de cada URL manda; el historial queda en los eventos) y
+    canjes por ola. Un warning se resuelve publicando un placement
+    posterior de la misma URL en otro estado (o supersedes)."""
+    superseded = _superseded_seqs(db)
+    latest = {}
+    for e in _current_events(db, "type='placement' AND status<>'rejected'"):
+        if e["seq"] in superseded:
+            continue
+        d = _event_view(e)
+        url = str(d["meta"].get("url") or "").strip()
+        latest[url] = d  # orden por seq: el ultimo de la URL es el vigente
+    now_dt = datetime.now(timezone.utc)
+    placements, by_status, by_channel, by_wave = [], {}, {}, {}
+    expired, warnings, without_disclosure = [], [], []
+    for url, d in sorted(latest.items()):
+        m = d["meta"]
+        status = m.get("status")
+        exp_dt = _expiry_dt(m.get("expires")) if m.get("expires") else None
+        d["expired"] = bool(exp_dt and exp_dt < now_dt
+                            and status in ("planned", "published", "pending"))
+        d["warning"] = status == "warning"
+        d["disclosure_ok"] = isinstance(m.get("disclosure"), str) \
+            and bool(m["disclosure"].strip())
+        placements.append(d)
+        by_status[status] = by_status.get(status, 0) + 1
+        channel = m.get("channel") or "sin-canal"
+        by_channel[channel] = by_channel.get(channel, 0) + 1
+        wave = str(m["wave"]) if isinstance(m.get("wave"), int) else "sin-ola"
+        by_wave[wave] = by_wave.get(wave, 0) + 1
+        if d["expired"]:
+            expired.append(d["seq"])
+        if d["warning"]:
+            warnings.append(d["seq"])
+        if not d["disclosure_ok"]:
+            without_disclosure.append(d["seq"])
+    # Canjes: delta suma; count es checkpoint absoluto (manda el ultimo
+    # observado y la diferencia positiva se atribuye a su ola). Un count
+    # menor que el total previo se marca regresion, no se disimula.
+    redemptions, by_wave_red, regressions = [], {}, []
+    total = 0
+    for e in _current_events(db, "type='redemption' AND status<>'rejected'"):
+        if e["seq"] in superseded:
+            continue
+        d = _event_view(e)
+        m = d["meta"]
+        wave = str(m["wave"]) if isinstance(m.get("wave"), int) else "sin-ola"
+        if isinstance(m.get("delta"), int):
+            gained = m["delta"]
+            total += gained
+        elif isinstance(m.get("count"), int):
+            gained = m["count"] - total
+            if gained < 0:
+                regressions.append(d["seq"])
+                gained = 0
+            total = m["count"]
+        else:
+            continue  # legado sin count/delta: no suma ni se inventa
+        by_wave_red[wave] = by_wave_red.get(wave, 0) + gained
+        d["gained"] = gained
+        d["running_total"] = total
+        redemptions.append(d)
+    return {"placements": placements,
+            "placements_total": len(placements),
+            "by_status": by_status, "by_channel": by_channel,
+            "placements_by_wave": by_wave,
+            "expired": expired, "warnings": warnings,
+            "without_disclosure": without_disclosure,
+            "redemptions": redemptions,
+            "redemptions_total": total,
+            "redemptions_by_wave": by_wave_red,
+            "count_regressions": regressions}
 
 
 def attempts_view(db):
@@ -2061,6 +2250,8 @@ def cmd_snapshot(db, a):
         views["attempts"] = attempts_view(db)
     if a.zones:
         views["zones"] = zones_view(db)
+    if a.campaign:
+        views["campaign"] = campaign_view(db)
     if views:
         if a.json:
             out(views)
@@ -2095,6 +2286,15 @@ def cmd_snapshot(db, a):
                          f" {v['confirmed_by_final_severity']}")
         if "research" in views:
             v = views["research"]
+            if v["protocols"]:
+                for p in v["protocols"]:
+                    lines.append(f"## Protocolo pre-registrado #{p['seq']}: "
+                                 f"{p['meta'].get('question')} "
+                                 f"(umbral: {p['meta'].get('threshold')}; "
+                                 f"decision: {p['meta'].get('decision')})")
+            else:
+                lines.append("## Protocolo pre-registrado: ninguno"
+                             " (obligatorio en investigar profundo)")
             lines.append(f"## Investigacion: subpreguntas "
                          f"{v['questions_answered']}/{v['questions_total']} "
                          f"respondidas")
@@ -2125,6 +2325,33 @@ def cmd_snapshot(db, a):
                 lines.append(f"- {z['zone']}: verde={z['green']} "
                              f"viejos={z['old_remaining']} "
                              f"migrada={z['migrated']}")
+        if "campaign" in views:
+            v = views["campaign"]
+            lines.append(f"## Campana: {v['placements_total']} placements "
+                         f"vigentes {v['by_status']}, canjes "
+                         f"{v['redemptions_total']} por ola "
+                         f"{v['redemptions_by_wave']}")
+            if v["warnings"]:
+                lines.append(f"- WARNING sin resolver {v['warnings']}:"
+                             " parada dura de ese canal")
+            if v["expired"]:
+                lines.append(f"- caducados sin actualizar: {v['expired']}")
+            if v["without_disclosure"]:
+                lines.append("- sin disclosure:"
+                             f" {v['without_disclosure']}")
+            for p in v["placements"]:
+                m = p["meta"]
+                lines.append(
+                    f"- #{p['seq']} [{m.get('status')}] {m.get('channel')}"
+                    f" ola {m.get('wave', '-')} tier {m.get('tier', '-')}"
+                    f" {m.get('url')} caduca {m.get('expires') or '-'}"
+                    f"{' CADUCADO' if p['expired'] else ''}")
+                lines.append(f"  disclosure: {m.get('disclosure')}")
+            for r in v["redemptions"]:
+                m = r["meta"]
+                lines.append(f"- canjes #{r['seq']} ola "
+                             f"{m.get('wave', 'sin-ola')}: +{r['gained']}"
+                             f" (total {r['running_total']})")
         print("\n".join(lines))
         return
     st = board_state(db)
@@ -2366,6 +2593,35 @@ def cmd_next_actions(db, a):
         actions.append({"action": "phase0-pendiente",
                         "detail": "modo crear sin phase0: no se reclama ni"
                                   " se cierra"})
+    cv = campaign_view(db)
+    for p in cv["placements"]:
+        if p["warning"]:
+            actions.append({"action": "placement-warning", "seq": p["seq"],
+                            "url": p["meta"].get("url"),
+                            "channel": p["meta"].get("channel"),
+                            "detail": "parada dura de ese canal: no publicar"
+                                      " mas ahi hasta resolver y registrar"
+                                      " el nuevo estado de la misma URL"})
+        elif p["expired"]:
+            actions.append({"action": "placement-caducado", "seq": p["seq"],
+                            "url": p["meta"].get("url"),
+                            "channel": p["meta"].get("channel"),
+                            "expires": p["meta"].get("expires"),
+                            "detail": "renovar si sigue rindiendo y las"
+                                      " reglas vigentes lo permiten, o"
+                                      " retirar/actualizar el registro"})
+    if run and run["mode"] == "campana" and not cv["placements"]:
+        actions.append({"action": "campana-sin-placements",
+                        "detail": "modo campana sin registro maestro: cada"
+                                  " placement entra como evento placement"
+                                  " con disclosure al publicar"})
+    if run and run["mode"] == "investigar" and run["level"] == "profundo" \
+            and _current_events(db, "type='protocol'"
+                                " AND status<>'rejected'").fetchone() is None:
+        actions.append({"action": "protocol-pendiente",
+                        "detail": "investigar profundo sin protocolo"
+                                  " pre-registrado (question/threshold/"
+                                  "decision): registrar antes de buscar"})
     for t in db.execute("SELECT * FROM tasks WHERE status='review' ORDER BY id"):
         actions.append({"action": "review", "task": t["id"],
                         "owner": t["owner"], "namespace": t["namespace"]})
@@ -2619,6 +2875,7 @@ def cmd_report(db, a):
         "SELECT COALESCE(MAX(c),0) mx, COALESCE(AVG(c),0) av FROM"
         " (SELECT COUNT(*) c FROM deliveries GROUP BY event_seq)").fetchone()
     criteria = success_criteria(db, current_run(db)) if run else {}
+    cv = campaign_view(db)
     out({
         "mode": run.get("mode"), "level": run.get("level"),
         "run_id": run.get("run_id"),
@@ -2681,7 +2938,17 @@ def cmd_report(db, a):
             "claims": len(rv["claims"]),
             "claims_with_2plus_independent_sources": claims_ok,
             "coverage": (round(claims_ok / len(rv["claims"]), 3)
-                         if rv["claims"] else None)},
+                         if rv["claims"] else None),
+            "protocol": rv["protocol"],
+            "protocols": len(rv["protocols"])},
+        "campaign": {
+            "placements_total": cv["placements_total"],
+            "by_status": cv["by_status"],
+            "by_channel": cv["by_channel"],
+            "redemptions_total": cv["redemptions_total"],
+            "redemptions_by_wave": cv["redemptions_by_wave"],
+            "warnings": cv["warnings"], "expired": cv["expired"],
+            "without_disclosure": cv["without_disclosure"]},
         "version": st["version"],
         "tasks": {s: sum(1 for t in st["tasks"] if t["status"] == s)
                   for s in sorted(TASK_STATUSES)},
@@ -2936,6 +3203,7 @@ def build_parser():
     s.add_argument("--research", action="store_true")
     s.add_argument("--attempts", action="store_true")
     s.add_argument("--zones", action="store_true")
+    s.add_argument("--campaign", action="store_true")
     s.set_defaults(fn=cmd_snapshot)
 
     s = sub.add_parser("context"); s.add_argument("agent")

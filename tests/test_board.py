@@ -621,6 +621,7 @@ class BoardMaxTest(BoardTest):
         self.board("init", "--objective", "auditar", "--mode", "auditar",
                    "--level", "profundo")
         out = self.board("close", "--outcome", "success", "--reason", "ok",
+                         "--cost-unknown-reason", "test sin coste",
                          "--errors-before", "5", "--errors-after", "1")
         self.assertEqual(out["outcome"], "success")
         rep = self.board("report")
@@ -1324,6 +1325,41 @@ class BoardAtaqueTest(BoardHarness, unittest.TestCase):
         self.assertFalse(mod.pattern_match("src/ui/main.kt", "src/ui/*"))
         self.assertEqual(mod.jlist('"ui"'), ["ui"])
         self.assertEqual(mod.jlist("basura"), [])
+
+class AckCosteAutomaticoTest(BoardTest):
+    def test_close_success_exige_ack_important(self):
+        ev = self.board("publish", "ana", "discovery", "ojo db",
+                        "--topics", "db", "--severity", "important")
+        r = self.board("close", "--outcome", "success",
+                       "--cost-unknown-reason", "sin medidor",
+                       expect_ok=False)
+        self.assertIn("sin ack", r.stderr + r.stdout)
+        inbox = self.board("inbox", "beto")
+        self.assertTrue(inbox[0]["ack_required"])
+        self.assertIn("ack beto", inbox[0]["ack_command"])
+        ctx = self.board("context", "beto")
+        self.assertIn("OBLIGATORIO", ctx)
+        self.board("ack", "beto", str(ev["seq"]), "ajusto")
+        out = self.board("close", "--outcome", "success",
+                         "--errors-before", "1", "--errors-after", "0",
+                         "--cost-unknown-reason", "sin medidor")
+        self.assertEqual(out["cost_unknown_reason"], "sin medidor")
+        self.assertFalse(out["cost_known"])
+        rep = self.board("report")
+        self.assertEqual(rep["cost_unknown_reason"], "sin medidor")
+
+    def test_close_success_exige_coste_o_motivo_y_captura_en_cierre(self):
+        self.board("close", "--outcome", "success", expect_ok=False)
+        out = self.board("close", "--outcome", "success",
+                         "--errors-before", "1", "--errors-after", "0",
+                         "--input-tokens", "1000",
+                         "--output-tokens", "250")
+        self.assertTrue(out["cost_known"])
+        rep = self.board("report")
+        self.assertEqual(rep["cost_totals"]["gen_ai.usage.total_tokens"],
+                         1250)
+        self.assertIsNone(rep["cost_unknown_reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

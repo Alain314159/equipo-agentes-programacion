@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS run(
   created_at TEXT NOT NULL, memory_path TEXT,
   mode TEXT, level TEXT, outcome TEXT, outcome_reason TEXT,
   finished_at TEXT, errors_before INTEGER, errors_after INTEGER,
-  run_id TEXT);
+  run_id TEXT, cost_unknown_reason TEXT);
 CREATE TABLE IF NOT EXISTS agents(
   name TEXT PRIMARY KEY, role TEXT NOT NULL,
   topics TEXT NOT NULL DEFAULT '[]', files TEXT NOT NULL DEFAULT '[]',
@@ -243,6 +243,7 @@ MIGRATION_COLUMNS = [
     ("run", "finished_at", "TEXT"),
     ("run", "errors_before", "INTEGER"), ("run", "errors_after", "INTEGER"),
     ("run", "run_id", "TEXT"),
+    ("run", "cost_unknown_reason", "TEXT"),
     ("reservations", "task_id", "TEXT"),
     ("reservations", "expires_at", "TEXT"),
 ]
@@ -1272,26 +1273,69 @@ def cmd_close(db, a):
         if val is not None and val < 0:
             raise SystemExit(f"--{name} no puede ser negativo")
     criteria = success_criteria(db, run, a.errors_after)
+    # Coste capturado en el propio cierre: sin paso manual aparte.
+    in_tok = getattr(a, "input_tokens", None)
+    out_tok = getattr(a, "output_tokens", None)
+    usd = getattr(a, "cost_usd", None)
+    for name, val in (("input-tokens", in_tok), ("output-tokens", out_tok),
+                      ("cost-usd", usd)):
+        if val is not None and val < 0:
+            raise SystemExit(f"--{name} no puede ser negativo")
+    cost_reason = (getattr(a, "cost_unknown_reason", "") or "").strip()
+    usage_n = db.execute("SELECT COUNT(*) c FROM usage").fetchone()["c"]
+    has_cost = usage_n > 0 or in_tok is not None or out_tok is not None \
+        or usd is not None
     if a.outcome == "success":
+        # Puerta ack: ningun important/critical sin confirmar.
+        pending = [dict(r) for r in db.execute(
+            "SELECT d.recipient, d.event_seq, e.severity FROM deliveries d"
+            " JOIN events e ON e.seq=d.event_seq WHERE d.ack_at IS NULL"
+            " AND e.severity IN ('important','critical')"
+            " ORDER BY d.id")]
+        criteria["acks_important"] = not pending
+        criteria["coste_registrado_o_motivo"] = has_cost or bool(cost_reason)
         failed = [k for k, v in criteria.items() if not v]
         if failed:
+            extra = ""
+            if pending:
+                extra = ("; sin ack: " + ", ".join(
+                    f"{x['recipient']} #{x['event_seq']} ({x['severity']})"
+                    for x in pending[:10])
+                    + " -> inbox + ack <agente> <seq> <impacto>")
+            if not criteria["coste_registrado_o_motivo"]:
+                extra += ("; coste desconocido sin motivo -> close"
+                          " --input-tokens/--output-tokens o"
+                          " --cost-unknown-reason '<motivo>'")
             raise SystemExit(
                 f"close success bloqueado en modo {run['mode']}: criterios"
-                f" sin cumplir {failed} (cierra failed/abandoned con"
+                f" sin cumplir {failed}{extra} (cierra failed/abandoned con"
                 " --reason si no se cumplieron)")
     with write_txn(db):
+        if in_tok is not None or out_tok is not None or usd is not None:
+            agent = getattr(a, "agent", None)
+            if agent:
+                require_agent(db, agent)
+            db.execute(
+                "INSERT INTO usage(task_id,agent,provider,model,phase,"
+                "input_tokens,output_tokens,cost_usd,ts)"
+                " VALUES(NULL,?,?,NULL,?,?,?,?,?)",
+                (agent, _norm_word(getattr(a, "provider", "claude"))
+                 or "claude", run["mode"], in_tok or 0, out_tok or 0,
+                 usd or 0, now()))
         db.execute(
             "UPDATE run SET outcome=?,outcome_reason=?,finished_at=?,"
-            "errors_before=?,errors_after=? WHERE id=1",
+            "errors_before=?,errors_after=?,cost_unknown_reason=?"
+            " WHERE id=1",
             (a.outcome, a.reason or None, now(), a.errors_before,
-             a.errors_after))
+             a.errors_after, cost_reason or None))
     run = current_run(db)
     usage_n = db.execute("SELECT COUNT(*) c FROM usage").fetchone()["c"]
     out({"ok": True, "mode": run["mode"], "level": run["level"],
          "run_id": run["run_id"], "outcome": a.outcome,
          "reason": a.reason or None, "finished_at": run["finished_at"],
          "errors_before": a.errors_before, "errors_after": a.errors_after,
-         "success_criteria": criteria, "cost_known": usage_n > 0})
+         "success_criteria": criteria, "cost_known": usage_n > 0,
+         "cost_unknown_reason": run["cost_unknown_reason"]})
 
 
 def cmd_remember(db, a):
@@ -1876,7 +1920,15 @@ def cmd_inbox(db, a):
         " e.topics, e.files, e.task_id FROM deliveries d"
         " JOIN events e ON e.seq=d.event_seq"
         " WHERE d.recipient=? AND d.ack_at IS NULL ORDER BY d.id", (a.agent,))
-    out([dict(r) for r in rows])
+    result = []
+    for r in rows:
+        d = dict(r)
+        if d["severity"] in ("important", "critical"):
+            d["ack_required"] = True
+            d["ack_command"] = (f"ack {a.agent} {d['event_seq']}"
+                                " <no-afecta|ajusto|bloqueado>")
+        result.append(d)
+    out(result)
 
 
 def cmd_ack(db, a):
@@ -2513,6 +2565,13 @@ def cmd_context(db, a):
     lines += ["", "## Tu buzon sin confirmar"]
     for i in inbox:
         lines.append(f"- #{i['event_seq']} [{i['severity']}] {i['author']}: {i['summary']}")
+    imp = [i for i in inbox if i["severity"] in ("important", "critical")]
+    if imp:
+        lines += ["", "OBLIGATORIO antes de seguir trabajando: confirma"
+                  " cada important/critical con ack (no-afecta|ajusto|"
+                  "bloqueado). Sin ack, el cierre success queda bloqueado:"]
+        for i in imp:
+            lines.append(f"- ack {a.agent} {i['event_seq']} <impacto>")
     print("\n".join(lines))
     if a.delta and relevant_events:
         db.execute(
@@ -2887,6 +2946,7 @@ def cmd_report(db, a):
         "wall_seconds": wall,
         "agent_time_seconds": round(agent_time, 1),
         "cost_known": cost_known,
+        "cost_unknown_reason": run.get("cost_unknown_reason"),
         "tokens_by_provider": by_provider if cost_known else None,
         "tokens_by_phase": by_phase if cost_known else None,
         "tokens_by_agent": by_agent if cost_known else None,
@@ -3107,6 +3167,12 @@ def build_parser():
     s.add_argument("--errors-before", type=int, default=None)
     s.add_argument("--errors-after", type=int, default=None)
     s.add_argument("--force", action="store_true")
+    s.add_argument("--cost-unknown-reason", default="")
+    s.add_argument("--input-tokens", type=int, default=None)
+    s.add_argument("--output-tokens", type=int, default=None)
+    s.add_argument("--cost-usd", type=float, default=None)
+    s.add_argument("--provider", default="claude")
+    s.add_argument("--agent", default=None)
     s.set_defaults(fn=cmd_close)
 
     s = sub.add_parser("agent"); s.add_argument("name")

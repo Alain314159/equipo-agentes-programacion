@@ -21,7 +21,11 @@ trabajo elegida (`<trabajo>/board.db`), memoria de proyecto en
 `B` = `python3 <skill>/scripts/board.py --db <trabajo>/board.db`.
 Al crearla: `B init --objective ... --mode <modo> --level <nivel>`; al
 cerrar: `B close --outcome success|failed|dissolved|abandoned --reason ...`
-con errores antes/despues si se contaron. Sin registro no hay metrica.
+con errores antes/despues si se contaron. Cierre success exige en
+codigo: ningun important/critical sin ack y coste registrado
+(`close --input-tokens N --output-tokens N` lo captura en el propio
+cierre, o `cost` durante el trabajo) o desconocido explicito con
+`--cost-unknown-reason '<motivo>'`. Sin registro no hay metrica.
 
 ## Enrutado: funcion de decision modo + nivel
 
@@ -147,7 +151,10 @@ DENTRO: <alcance exacto>   FUERA: <no-objetivos explicitos>
 CONTRATO: entrada <...> -> salida <formato y tope de tokens>
 RESTRICCIONES: <zona de archivos, no tocar X, privacidad, presupuesto>
 EVIDENCIA EXIGIDA: <test/comando/fuente que prueba el resultado>
-PUBLICAR: al descubrir lo que afecte a otros; ack solo important/critical
+PUBLICAR: al descubrir lo que afecte a otros
+BUZON OBLIGATORIO: al empezar y antes de entregar, `inbox <tu-nombre>` y
+  ack de cada important/critical (no-afecta|ajusto|bloqueado); sin ack
+  el cierre success queda bloqueado en codigo
 PARADA/ESCALADO: <cuando parar, aparcar o pedir decision, y a quien>
 SUPUESTOS: <cada supuesto asumido y como se invalida>
 ```

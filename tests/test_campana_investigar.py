@@ -178,22 +178,26 @@ class CampanaTest(Harness):
         self.init("campana")
         # Sin placements no cierra success.
         self.board("close", "--outcome", "success", "--reason", "ok",
+                         "--cost-unknown-reason", "test sin coste",
                    expect_ok=False)
         # Solo planificado tampoco: no se realizo nada.
         self.placement(status="planned")
         self.board("close", "--outcome", "success", "--reason", "ok",
+                         "--cost-unknown-reason", "test sin coste",
                    expect_ok=False)
         # Warning sin resolver bloquea aunque haya publicado.
         self.placement(status="published")
         self.placement(url="https://z.example/p", channel="foro-z",
                        status="warning")
         r = self.board("close", "--outcome", "success", "--reason", "ok",
+                         "--cost-unknown-reason", "test sin coste",
                        expect_ok=False)
         self.assertIn("sin_warning_sin_resolver", r.stderr + r.stdout)
         # Resuelto retirando: cierra.
         self.placement(url="https://z.example/p", channel="foro-z",
                        status="removed")
-        out = self.board("close", "--outcome", "success", "--reason", "ok")
+        out = self.board("close", "--outcome", "success", "--reason", "ok",
+                         "--cost-unknown-reason", "test sin coste")
         self.assertTrue(all(out["success_criteria"].values()))
 
     def test_close_campana_disclosure_legado_sin_disclosure(self):
@@ -212,6 +216,7 @@ class CampanaTest(Harness):
         snap = self.board("snapshot", "--campaign", "--json")["campaign"]
         self.assertEqual(snap["without_disclosure"], [ev["seq"]])
         r = self.board("close", "--outcome", "success", "--reason", "ok",
+                         "--cost-unknown-reason", "test sin coste",
                        expect_ok=False)
         self.assertIn("placements_con_disclosure", r.stderr + r.stdout)
         # Abandoned con motivo si puede cerrar: la puerta es de success.
@@ -262,6 +267,7 @@ class InvestigarProtocolTest(Harness):
         self.assertEqual(len(self.actions("protocol-pendiente")), 1)
         self.claim_con_dos_raices()
         r = self.board("close", "--outcome", "success", "--reason", "ok",
+                         "--cost-unknown-reason", "test sin coste",
                        expect_ok=False)
         self.assertIn("protocol", r.stderr + r.stdout)
         self.protocol()
@@ -271,7 +277,8 @@ class InvestigarProtocolTest(Harness):
         self.assertEqual(len(snap["protocols"]), 1)
         md = self.board("snapshot", "--research")
         self.assertIn("Protocolo pre-registrado #", md)
-        out = self.board("close", "--outcome", "success", "--reason", "ok")
+        out = self.board("close", "--outcome", "success", "--reason", "ok",
+                         "--cost-unknown-reason", "test sin coste")
         self.assertTrue(out["success_criteria"]["protocol"])
         self.assertTrue(self.board("report")["research_coverage"]["protocol"])
 
@@ -279,7 +286,8 @@ class InvestigarProtocolTest(Harness):
         self.init("investigar", "estandar")
         self.assertEqual(self.actions("protocol-pendiente"), [])
         self.claim_con_dos_raices()
-        out = self.board("close", "--outcome", "success", "--reason", "ok")
+        out = self.board("close", "--outcome", "success", "--reason", "ok",
+                         "--cost-unknown-reason", "test sin coste")
         self.assertNotIn("protocol", out["success_criteria"])
 
 

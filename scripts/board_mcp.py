@@ -224,12 +224,15 @@ TOOLS = [
                     "(integrity_check, claves foraneas, conteos).",
      "inputSchema": _schema({})},
     {"name": "board_close",
-     "description": "Cierra el run con outcome y motivo.",
+     "description": "Cierra el run. Success exige ack de important/"
+                    "critical y coste registrado o cost_unknown_reason.",
      "inputSchema": _schema({
          "outcome": {"type": "string",
                      "enum": ["success", "failed", "dissolved",
                               "abandoned"]},
-         "reason": _STR}, ["outcome"])},
+         "reason": _STR, "cost_unknown_reason": _STR,
+         "input_tokens": {"type": "integer"},
+         "output_tokens": {"type": "integer"}}, ["outcome"])},
 ]
 TOOL_NAMES = {t["name"] for t in TOOLS}
 
@@ -607,13 +610,21 @@ def call_tool(db, name, args):
         _check_args(t, args, ())
         argv = ["integrity"]
     elif t == "board_close":
-        _check_args(t, args, ("outcome", "reason"))
+        _check_args(t, args, ("outcome", "reason",
+                              "cost_unknown_reason", "input_tokens",
+                              "output_tokens"))
         argv = ["close", "--outcome",
                 _opt_enum(t, args, "outcome",
                           ("success", "failed", "dissolved",
                            "abandoned"))
                 or _req_str(t, args, "outcome")]
         _add(argv, "--reason", _opt_str(t, args, "reason"))
+        _add(argv, "--cost-unknown-reason",
+             _opt_str(t, args, "cost_unknown_reason"))
+        for key, flag in (("input_tokens", "--input-tokens"),
+                          ("output_tokens", "--output-tokens")):
+            if args.get(key) is not None:
+                argv += [flag, str(args[key])]
     else:
         raise InvalidParams(f"herramienta desconocida: {name}",
                             {"tool": name,

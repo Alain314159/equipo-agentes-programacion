@@ -1,9 +1,9 @@
 ---
 name: equipo-programacion
-description: Sistema de programacion por modos (arreglar, crear, auditar, refactorizar, optimizar, investigar, desplegar) sobre un nucleo comun de pizarra con sincronizacion instantanea, memoria de proyecto, verificacion automatica y metricas. Agentes segun frentes reales, nunca numero fijo; agente solo por defecto, equipo solo donde descompone. Use for any programming task: fix bugs, build features or projects, audit code/technology, refactor/migrate, optimize performance, research options, deploy/operate.
+description: Enjambre (nombre elegido por Alain el 2026-12-17; cuando diga «Enjambre» se refiere a esta herramienta). Sistema de programacion por modos (arreglar, crear, auditar, refactorizar, optimizar, investigar, desplegar, seguridad ofensiva, datos/ML) sobre un nucleo comun de pizarra con sincronizacion instantanea, memoria de proyecto, verificacion automatica y metricas. Agentes segun frentes reales, nunca numero fijo; agente solo por defecto, equipo solo donde descompone. Use for any programming task: fix bugs, build features or projects, audit code/technology, refactor/migrate, optimize performance, research options, deploy/operate, offensive security testing, data/ML work.
 ---
 
-# Sistema de programacion por modos
+# Enjambre — sistema de programacion por modos
 
 Objetivo: Muse mas productivo y rapido, gastando los menos tokens
 posible. Principio rector: **agente solo fuerte por defecto; equipo solo
@@ -15,29 +15,86 @@ Reportar al usuario cuantos agentes van en cada fase y por que, despues
 de explorar, no antes.
 
 Herramienta: `scripts/board.py` (SQLite, solo biblioteca estandar).
-Pizarra por trabajo en `~/workspace/equipo-programacion/<slug>/board.db`,
-memoria de proyecto en `~/workspace/equipo-programacion/memoria/<proyecto>.md`.
-`B` = `python3 ~/workspace/custom-skills/equipo-programacion/scripts/board.py --db <board.db>`.
+`<skill>` = carpeta de esta skill; pizarra por trabajo en una carpeta de
+trabajo elegida (`<trabajo>/board.db`), memoria de proyecto en
+`<trabajo>/memoria/<proyecto>.md` o donde el proyecto ya la guarde.
+`B` = `python3 <skill>/scripts/board.py --db <trabajo>/board.db`.
+Al crearla: `B init --objective ... --mode <modo> --level <nivel>`; al
+cerrar: `B close --outcome success|failed|dissolved|abandoned --reason ...`
+con errores antes/despues si se contaron. Sin registro no hay metrica.
 
-## Enrutado: modo + nivel de ceremonia
+## Enrutado: funcion de decision modo + nivel
 
-Antes de trabajar, clasificar con senales ya disponibles (triaje casi
-gratuito, sin llamada especial): objetivo, incertidumbre (¿causa o
-diseno conocidos?), descomponibilidad (¿frentes independientes o cadena
-secuencial?), riesgo (datos, seguridad, produccion, irreversibilidad) y
-verificacion disponible (¿test o medicion que decide exito?).
-Anunciar en una linea el modo elegido y por que.
+Clasificar antes de trabajar, con senales ya disponibles y sondas
+baratas; anunciar en una linea modo, nivel y por que. La funcion, en
+orden de precedencia (gana la primera que aplica al entregable):
 
-El modo es **hipotesis revisable**, no contrato: si la evidencia lo
-desmiente (un bug conocido exige decision de diseno; una feature resulta
-mecanica), se cambia de modo heredando lo hecho, sin rehacer artefactos.
-Pegajoso: una vez escalado no oscilar hasta que una verificacion pase.
-Salida de emergencia: cualquier modo baja a "solo y directo" si el
-trabajo resulta pequeno.
+1. Produccion caida/degradada o dano en curso -> **desplegar/incidente**
+   (mitigar antes que diagnosticar; el arreglo viene despues).
+2. Entregable = respuesta o decision, sin tocar el sistema ->
+   **investigar**; si el objeto es un sistema existente y el entregable
+   son hallazgos verificados sobre el -> **auditar**.
+3. Comportamiento observado != esperado, con esperado enunciable ->
+   **arreglar**. Si el esperado no existe todavia, no es bug: es crear.
+4. Comportamiento identico, cambia la estructura -> **refactorizar**.
+5. Un numero que siente el usuario debe mejorar -> **optimizar**.
+6. Capacidad nueva -> **crear**. Salida a produccion/externo o paso
+   irreversible como entregable -> **desplegar**.
+7. Probar que un sistema resiste ataque -> **seguridad ofensiva**;
+   el entregable es un modelo/dataset/pipeline de datos -> **datos/ML**.
 
-Nivel de ceremonia ortogonal al modo: **expres** (pequeno, reversible,
-verificable), **estandar**, **profundo** (riesgo, produccion, datos).
-El modo dice el tipo de trabajo; el nivel, cuanto proceso.
+| Senal observable | Apunta a | Sonda barata que discrimina |
+|---|---|---|
+| error, regresion, "antes funcionaba", test rojo | arreglar | correr el test/repro minimo; `git log` de la zona |
+| "anadir", "que pueda", pantalla/flujo nuevo | crear | buscar precedente analogo (`rg`, mapa de repo) |
+| "revisa", "esta bien?", deuda, CVE, EOL | auditar | inventario determinista de una dimension |
+| "migrar", "renombrar", "extraer", misma conducta | refactorizar | ¿hay red de caracterizacion? |
+| lento, p95, tamano, arranque | optimizar | una medicion repetida del numero |
+| "que conviene", comparar, no se sabe | investigar | ¿una fuente primaria lo cierra? |
+| publicar, desplegar, release, caido | desplegar | estado del pipeline/entorno |
+| explotar, pentest, bypass, CTF | seguridad ofensiva | alcance y autorizacion escritos |
+| entrenar, dataset, precision, deriva | datos/ML | baseline trivial y split honesto |
+
+Sondas baratas: minutos, no fases — `git status/log`, `rg` acotado,
+mapa de repo, correr el test que ya existe, leer el archivo que la
+senal nombra, una busqueda de fuente primaria. Se para en cuanto una
+sonda discrimina; si dos sondas no discriminan, no seguir sondeando:
+aplicar el default y que la primera fase del modo discrimine.
+
+**Default fail-safe ante ambiguedad: nivel estandar, nunca expres.**
+Expres exige las cuatro a la vez: reversible, radio pequeno, causa o
+diseno conocidos y verificacion determinista disponible; si alguna es
+dudosa, no es expres. Profundo si hay alguna: produccion, datos que se
+pueden perder/corromper, seguridad, irreversibilidad, dinero. Modo
+ambiguo entre dos: elegir el de entregable mas cercano y registrar el
+otro como reclasificacion probable; nunca quedarse sin modo.
+
+Escala de proceso por nivel (el modo dice el tipo, el nivel el cuanto):
+- **Expres**: 1 agente, sin pizarra, sin opciones ni revision salvo
+  riesgo; verificacion automatica y entrega. Minutos, no fases.
+- **Estandar**: fases del modo, pizarra solo si >=2 frentes, revision
+  independiente por riesgo, registro de modo/nivel y cierre.
+- **Profundo**: todo lo estandar + alcance/criterio escritos antes de
+  leer, verificador independiente obligatorio, puerta de evidencia,
+  aprobacion humana solo en irreversible/externo, retest o seguimiento.
+
+El modo es **hipotesis revisable**, no contrato. Disparadores de
+reclasificacion (al verlos, cambiar heredando lo hecho, sin rehacer
+artefactos): el bug exige decision de diseno -> crear; la feature
+resulta mecanica -> arreglar/expres; la auditoria encuentra dano en
+curso -> incidente; optimizar revela bug de correccion -> arreglar;
+investigar concluye "hay que construirlo" -> crear; refactorizar
+descubre que la conducta actual es un bug -> arreglar ese frente;
+cualquier modo resulta pequeno -> solo y directo. Pegajoso: una vez
+escalado no oscilar hasta que una verificacion pase.
+
+**Registrar el mal-enrutado, siempre**: con pizarra,
+`B publish lider mode-change "<de> -> <a>: <evidencia>" --severity
+important --meta '{"from":"<de>","to":"<a>/<nivel>","reason":"..."}'`
+(el run refleja el modo vigente); sin pizarra, una linea en el informe
+final y, si la leccion es reutilizable, en memoria de proyecto. La
+metrica modo inicial vs final alimenta el triaje: un disparador que se
+repite se convierte en senal de la tabla.
 
 ## Nucleo comun (solo lo que el modo necesite)
 
@@ -66,6 +123,44 @@ El modo dice el tipo de trabajo; el nivel, cuanto proceso.
   ruido de coordinacion. Si en un modo el equipo no multiplica segun
   los datos, ese modo pasa a solo por defecto. Presupuesto de proceso:
   si coordinar supera ~15-20% del coste sin cazar errores, disolver.
+
+## Brief, ambiguedad y busqueda negativa
+
+Brief con plantilla fija y orden canonico (estable primero, volatil al
+final, para cache de contexto). Plantilla real, rellenar entera; un
+campo vacio se escribe "ninguno", no se omite:
+
+```text
+OBJETIVO: <entregable en una frase, comprobable>
+MODO/NIVEL: <modo>/<nivel> porque <senal>; reclasificar si <disparador>
+CONTEXTO: <rutas:lineas, commits, enlaces; nunca volcados de codigo>
+DENTRO: <alcance exacto>   FUERA: <no-objetivos explicitos>
+CONTRATO: entrada <...> -> salida <formato y tope de tokens>
+RESTRICCIONES: <zona de archivos, no tocar X, privacidad, presupuesto>
+EVIDENCIA EXIGIDA: <test/comando/fuente que prueba el resultado>
+PUBLICAR: al descubrir lo que afecte a otros; ack solo important/critical
+PARADA/ESCALADO: <cuando parar, aparcar o pedir decision, y a quien>
+SUPUESTOS: <cada supuesto asumido y como se invalida>
+```
+
+Protocolo de ambiguedad, preguntar vs asumir. **Preguntar** (una
+pregunta, con opciones y recomendacion) si la respuesta cambia el
+entregable y es preferencia del usuario, o si el paso es irreversible,
+toca produccion/datos/seguridad/dinero, o cuesta deshacer mas que
+preguntar. **Asumir y seguir** si es reversible, hay convencion del
+repo que lo decide, o el coste de equivocarse es un reintento barato.
+Nunca asumir: credenciales, permisos, alcance de seguridad, datos
+personales, ni que algo es publico (ver privacidad). Todo supuesto se
+registra en el brief y, con pizarra, como `decision` con el supuesto,
+la alternativa descartada y el disparador que lo invalida; un supuesto
+que resulta falso se supersede, no se borra.
+
+**Evidencia de busqueda negativa**: "no existe / no hay precedente /
+sin variantes" solo vale con la busqueda registrada: herramienta y
+consulta exacta (terminos y variantes), alcance (rutas, refs, fecha),
+resultado cero y limites (generado, dinamico, privado, otro idioma).
+Sin eso se dice "no encontrado en <alcance>", que es otra afirmacion.
+Aplica a precedente, variantes de un bug, fuentes y hallazgos.
 
 ## Modo ARREGLAR
 
@@ -96,6 +191,27 @@ una hipotesis; uno solo arregla. Dos intentos sin converger: parar y
 replantear hipotesis, no parchear. Varios bugs independientes a la vez:
 equipo completo, un namespace por bug.
 
+**Estados intermedios y salidas** (un bug no solo termina "arreglado";
+cada estado se publica con siguiente accion y dueno, ninguno queda en
+silencio): reportado -> reproducido | no-reproducido -> causa localizada
+| hipotesis viva -> mitigado -> corregido -> verificado -> cerrado.
+Salidas validas, cada una con su evidencia:
+- **Corregido**: causa raiz + test de regresion rojo->verde + variantes
+  buscadas (la clase entera: mismo patron en otros call sites/versiones,
+  con busqueda negativa registrada si no hay mas).
+- **Mitigado, no corregido**: workaround/flag/rollback que corta el
+  dano; se registra como tal con dueno, fecha de caducidad y condicion
+  de reapertura. Mitigar no cierra el bug ni cuenta como arreglo.
+- **Datos reparados**: si el bug corrompio datos, el arreglo de codigo
+  no basta; reparacion aparte con dry-run, conteo antes/despues,
+  script idempotente y reversible, y verificacion de que no quedan
+  filas afectadas. Sin esto, salida incompleta aunque el codigo este bien.
+- **No reproducido**: evidencia de busqueda negativa (entorno, pasos,
+  tasa intentada) y que dato lo reabriria; no se cierra como falso.
+- **No es bug / duplicado / bloqueado externo / riesgo aceptado**:
+  con la especificacion citada, el original enlazado, el bloqueo y su
+  dueno, o la aceptacion con caducidad, respectivamente.
+
 ## Modo CREAR
 
 El riesgo no es falta de codigo, es coherencia: decisiones implicitas
@@ -111,6 +227,18 @@ coherencia; despues escala el equipo por zonas reales.
   prioridad donde la feature se aparte; deuda que afecta a esta feature
   (hotspots churn x complejidad) y su decision; vigencia de tecnologias
   de la zona. Salida: paquete de contexto corto para cada implementador.
+- **Hibrido (lo habitual): fase 0 en doble direccion a la vez.** Sistema
+  existente + pieza nueva (subsistema, servicio, libreria grande, stack
+  nuevo en una zona): hacia dentro, lo que el existente impone
+  (convenciones, puntos de integracion, datos que ya existen, precedente
+  de integracion); hacia fuera, lo que la pieza impone (su modelo, sus
+  limites, su vigencia). Las dos lecturas se encuentran en la frontera:
+  ahi se decide el contrato y si hace falta capa adaptadora/anticorrupcion
+  para que el modelo externo no contamine el propio. Hibrido tambien es
+  desde-cero con datos legacy que migrar, y existente con zona reescrita.
+  No especificar la feature hasta que ambas direcciones esten leidas;
+  especificar solo desde dentro reinventa la pieza, solo desde fuera
+  rompe las convenciones.
 - Proyecto desde cero, fase 0 hacia fuera: soluciones completas
   existentes, piezas dificiles con libreria/servicio probado, plantillas
   solo oficiales o muy mantenidas (una plantilla vieja es deuda del dia
@@ -120,6 +248,21 @@ coherencia; despues escala el equipo por zonas reales.
   corto por eleccion.
 La lectura de fase 0 paraleliza libre; exploradores segun frentes reales.
 Primer mapa del proyecto lo crea Gemini y los exploradores lo verifican.
+
+Metodo de fase 0 (precedente, hotspot, vigencia), con registro:
+- **Precedente**: buscar 2-3 analogos y puntuar cercania funcional,
+  actividad reciente, tests y dueno; elegir uno primario a copiar con
+  rutas y lista de no-copiar. Sin analogos, busqueda negativa registrada
+  y se disena desde las convenciones, diciendolo.
+- **Hotspot**: churn (`git log` 6-12 meses) x complejidad (tamano/
+  anidamiento como proxy) x arreglos de bugs, solo en la zona de la
+  feature. Decision explicita por hotspot tocado: evitar, tocar minimo
+  o refactorizar antes como frente propio; nunca refactorizar de paso.
+- **Vigencia**: EOL, releases y soporte de seguridad verificados en
+  fuente oficial, con **fecha de verificacion y fecha de caducidad**
+  del dato: la menor entre EOL menos 180 dias y +6 meses (+3 en zonas
+  que se mueven rapido). Caducado = reverificar antes de reutilizar la
+  afirmacion; el dato vive en memoria/ADR con su fuente, no en la cabeza.
 
 Despues: especificacion informada (requisitos numerados comprobables,
 EARS, no-objetivos, cada requisito mapeado a test) -> opciones con
@@ -167,6 +310,29 @@ pasa a arreglar/crear/refactorizar.
    informe principal.
 5. **Priorizacion** impacto x riesgo x exposicion / esfuerzo:
    hacer ya / planificar / vigilar / no hacer, con siguiente paso concreto.
+
+**Pipeline en la pizarra** (bruto -> canonico -> veredicto -> prioridad
+-> retest; la pizarra es el registro, no un informe paralelo):
+- **Bruto**: cada candidato entra como `publish <autor> finding
+  "<titulo>" --meta '{"location":"ruta:linea","scenario":"...",
+  "evidence":"...","fix":"...","check":"..."}'` (nace `proposed`,
+  nadie se autoverifica). Lo que no cumple el formato no entra.
+- **Canonico**: deduplicar por causa raiz, no por sintoma: variantes de
+  la misma clase se fusionan en un hallazgo canonico y los demas se
+  retiran con `reject --reason "duplicado de #<seq>"`; severidad
+  propuesta y dimension en el meta (`impact/risk/exposure/effort`,
+  `bucket`).
+- **Veredicto**: verificador independiente (nunca el autor; la pizarra
+  lo bloquea) con `B verdict <seq> --by <verificador> --status
+  confirmed|uncertain|rejected --final-severity critica|alta|media|baja
+  --reason "..." --evidence "..."`. Solo `confirmed` entra al informe
+  principal; `uncertain` va aparte con que lo resolveria.
+- **Prioridad**: `B snapshot --findings` da confirmados ordenados por
+  bucket (hacer-ya/planificar/vigilar/no-hacer) y puntuacion; el informe
+  sale de ahi, no de memoria. Siguiente paso y dueno por hallazgo.
+- **Retest**: tras el arreglo, el verificador repite el `check` del
+  hallazgo y publica el resultado enlazado; sin retest verde o excepcion
+  con caducidad, la auditoria no se cierra.
 Exito = hallazgos confirmados sin falsos positivos que se convierten en
 decisiones, no longitud del informe.
 
@@ -263,9 +429,22 @@ Sintesis en serie por el lider: consenso independiente = confianza alta;
 contradiccion se reporta, no se promedia; hueco = segunda ronda dirigida.
 Verificacion de fuentes como paso separado: afirmacion clave enlaza a
 fuente primaria abierta; cadenas de citas cuentan como una evidencia;
-buscar evidencia en contra. Parar por saturacion + contradicciones
-identificadas + la siguiente busqueda no cambiaria la decision.
-Pregunta de un dato = 1 agente, sin ceremonia.
+buscar evidencia en contra. En la pizarra: subpreguntas como `question`,
+afirmaciones como `claim` enlazado a su subpregunta, fuentes como
+`source --reply-to <claim>` con `url/date/primary/independence_group`;
+`snapshot --research` muestra cobertura y fuentes independientes reales.
+
+Escala por nivel: **expres** = 1 agente, 1-3 fuentes primarias, respuesta
+con fecha; **estandar** = un explorador por frente real, verificacion de
+fuentes separada, sintesis del lider; **profundo** = lo anterior +
+busqueda deliberada de evidencia en contra, segunda ronda dirigida a
+huecos y contradicciones, y registro completo claim/fuente en pizarra.
+Parada: saturacion (una ronda entera sin afirmacion nueva que cambie la
+decision) + contradicciones identificadas o resueltas + la siguiente
+busqueda no cambiaria la decision; o presupuesto agotado, diciendolo.
+Sintesis en serie por un solo dueno: tabla afirmacion -> evidencia ->
+confianza -> que la invalidaria; lo no resuelto se declara hueco con su
+busqueda negativa, no se rellena. Pregunta de un dato = 1 agente.
 
 ## Modo DESPLEGAR / OPERAR
 
@@ -286,14 +465,45 @@ decision si/no), cumplimiento/licencias (auditar).
 Cadencias que disparan modos, no modos: mantenimiento continuo
 (Dependabot/Renovate, escaneos) y triaje de entrada.
 
+## Modo SEGURIDAD OFENSIVA (breve)
+
+Entregable: demostrar explotabilidad real en un alcance autorizado, no
+coleccionar tecnicas. Alcance y autorizacion escritos antes de tocar
+nada (sistemas, ventana, que queda fuera, reglas de parada); sin
+autorizacion clara no se empieza. Reconocimiento -> superficie ->
+hipotesis de ataque con prediccion -> explotacion minima que prueba el
+impacto (sin dano ni exfiltracion real: prueba de concepto acotada) ->
+variantes de la misma clase -> informe condicion-criterio-causa-efecto-
+recomendacion con retest tras el arreglo (pipeline de auditar). Cada
+hallazgo con prerrequisitos reales; severidad por impacto demostrado,
+no por la tecnica. Lo encontrado fuera de alcance se reporta y no se
+persigue. Nivel profundo por defecto; expres nunca.
+
+## Modo DATOS / ML (breve)
+
+Entregable: un numero honesto, no un modelo bonito. Definir metrica y
+decision que habilita -> baseline trivial (regla/media/modelo simple)
+antes que nada -> split que respeta el futuro (tiempo/grupo, sin fuga:
+nada de estadisticas calculadas con el test) -> un cambio por iteracion
+medido contra el baseline, como optimizar -> error analizado por
+segmentos, no solo media -> deriva y caducidad del dato/modelo con
+fecha de revision. Datos personales: minimo necesario, fuera de
+servicios externos sin autorizacion (ver privacidad). Sin baseline ni
+split honesto, cualquier mejora es sospechada, no verificada.
+
 ## Pizarra: uso y comandos
 
 Solo si hay >=2 frentes. Hechos, no pensamientos; severidad disciplinada
 (critical interrumpe, important cambia trabajo ajeno, resto info).
 Publicar al descubrir, antes de seguir. Un archivo, un dueno; archivo
 caliente (lockfile, migraciones, tipos compartidos) con dueno unico u
-oleada previa. Conflicto semantico no lo caza git: contratos previos,
-tests de contrato y tests sobre arbol fusionado tras cada integracion.
+oleada previa. Conflicto semantico no lo caza git (dos ramas verdes por separado pueden
+romperse juntas: misma funcion con supuestos distintos, migraciones que
+chocan, flags incompatibles). Puerta obligatoria tras cada integracion:
+tests de contrato + suite dirigida sobre el **arbol fusionado exacto**,
+registrando el **SHA del arbol fusionado** que paso (no el de cada rama)
+en la pizarra como `test-result` con evidencia; si el SHA cambia, la
+puerta se repite. Sin ese registro no se integra la siguiente zona.
 `check_branches.py` antes de integrar; integracion serial aunque CI
 corra en paralelo. Agentes planificados/terminados no reciben entregas;
 lider no se suscribe a todo. Namespaces por problema; tema comun solo
@@ -301,7 +511,10 @@ para solapes reales (leccion triple: 191 -> 13 entregas).
 
 | Comando | Cuando |
 |---|---|
-| `init/agent/task/claim/task-status` | montar trabajo y repartir |
+| `init --mode --level` / `close --outcome` | registrar enrutado y cierre |
+| `agent/task/claim/task-status` | montar trabajo y repartir |
+| `publish mode-change --meta {from,to,reason}` | reclasificacion registrada |
+| `publish finding --meta {...}` / `verdict` | pipeline de auditoria |
 | `publish` (`--namespace`, `--expect-version`, `--supersedes`) | hechos, decisiones, contratos |
 | `reject` / `answer` | hallazgo falso fuera; responder pregunta enlazada |
 | `inbox [--digest]` / `ack` / `ack-all` / `wait` | buzon; ack solo important/critical |
@@ -312,10 +525,9 @@ para solapes reales (leccion triple: 191 -> 13 entregas).
 | `serve --socket` / `--socket` / `batch` | muchos agentes sin arranque por comando |
 | `remember` | leccion a memoria del proyecto |
 
-Contexto por agente: tarea y contrato, salida de `B context`, limites,
-regla de publicacion instantanea. Rutas y lineas, nunca volcados.
-Retorno con tope 1.000-2.000 tokens. Briefs con plantilla fija y orden
-canonico (estable primero, volatil al final) para cache de contexto.
+Contexto por agente: brief completo (plantilla de arriba) + salida de
+`B context`. Rutas y lineas, nunca volcados. Retorno con tope
+1.000-2.000 tokens salvo que el brief diga otro.
 
 ## Verificacion y herramientas adoptadas
 
@@ -329,8 +541,35 @@ canonico (estable primero, volatil al final) para cache de contexto.
   sin emulador ni telefono. Roborazzi para screenshots (estable sobre
   Robolectric, AGP 9); Paparazzi descartado (solo alpha). No anadir
   dependencias a PR upstream solo para verificar.
-- Greptile como segundo revisor donde este instalado; no sustituye al
-  revisor independiente (no conoce requisitos ni no-objetivos).
+- **Privacidad y `--public`**: `--public` es una atestacion del llamador
+  de que el codigo puede salir a servicios externos (Google/Z.ai), no un
+  interruptor de conveniencia. Solo se pasa si el repo es publico de
+  verdad o el dueno autorizo esa salida para ese codigo; ante la duda,
+  no se pasa y se usa revision propia. Nunca salen credenciales, datos
+  personales ni codigo privado, aunque el diff los toque de pasada: si
+  el paquete los incluye, se para y se avisa. La misma regla aplica a
+  Gemini y a cualquier revisor externo, con o sin flag.
+- Revision pre-PR gratuita (replica de Greptile, cuya CLI local es de
+  pago: el plan gratis no la incluye): `scripts/pr_review.py --repo R
+  --base REF --head REF --public`. Paquete determinista (diff + unidad
+  envolvente + llamadores a 1 salto + checklist de bordes), dos
+  revisores gratuitos independientes (Gemini + GLM) con hallazgos JSON
+  falsables, deduplicacion y refutacion cruzada; exit 2 si quedan
+  P1/P2 confirmados/inciertos. SOLO repos publicos (el codigo sale a
+  Google/Z.ai); privado = revision Muse/Gemini prohibida, solo
+  revisor independiente propio. Ningun PR nuevo sin pasar este
+  pipeline y corregir/refutar sus P1/P2 (orden de Alain 2026-12-17).
+  Greptile en el PR queda como segunda red donde este instalado:
+  esperar su revision antes de dar el PR por terminado.
+  Leccion 2026-12-17: Greptile cazo P1 que la revision propia no vio
+  (recreacion de actividad, landscape sin scroll, shuffle que saltaba
+  el filtro, fuente grande); ese checklist vive en pr_review.py.
+  Backtest ciego 2026-12-17 (PR #355-361, 11 hallazgos Greptile):
+  5/11 por corrida, union de dos corridas 6/11, falsos positivos
+  por encima de 3; GLM gratuito caido (429/timeout en las 7) y
+  Gemini 3 Flash Preview con cuota RPM/TPM que degrada a modelo
+  debil (exit 3, nunca "limpio"). NO cumple aun >=8/11: es red
+  adicional, no sustituye revision independiente ni Greptile en PR.
 - Property-based solo donde hay ley enunciable; mutation acotado a diff
   o nocturno, nunca por commit; cobertura como puerta global nunca.
 - Imports nuevos contrastados con patrones del repo antes de CI.
@@ -338,6 +577,13 @@ canonico (estable primero, volatil al final) para cache de contexto.
   un frente rojo no para a los demas.
 - Tecnologias del nucleo: SQLite/Python/socket unix/worktrees/GitHub
   Actions/ripgrep; cambiar solo con agentes en varias maquinas.
+- LangGraph/CrewAI y similares: **robar patrones, no adoptar**. Valen
+  sus ideas (grafo de estados explicito, checkpoints, roles con tarea y
+  salida tipadas, reintentos acotados) y ya viven aqui como modos,
+  pizarra y briefs; no vale pagar su runtime, sus dependencias ni su
+  modelo de estado opaco para lo que SQLite + procesos ya resuelven.
+  Reconsiderar solo si los agentes corren en varias maquinas o el grafo
+  deja de caber en los modos.
 
 ## Gemini como segundo par de ojos
 
@@ -375,3 +621,9 @@ cuando la segunda clave sea valida.
   credenciales fuera de alcance, aprobacion solo en irreversible/externo.
 - Tras entregar PR: vigilancia post-entrega, avisar solo si respuesta,
   conflicto, CI rojo, merge o cierre.
+- Ambiguedad nunca baja a expres: default estandar; mal-enrutado se
+  registra con su evidencia, no se disimula.
+- "No existe" exige busqueda negativa registrada; mitigado no es
+  corregido; datos corrompidos se reparan aparte o no esta cerrado.
+- Integracion sin puerta sobre arbol fusionado con SHA registrado no
+  cuenta como integrada. `--public` solo con codigo realmente publico.

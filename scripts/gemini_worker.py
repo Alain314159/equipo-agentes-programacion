@@ -32,12 +32,24 @@ Modos:
 
 Limites: timeout por llamada, entrada truncada, reintento unico ante
 429/503 (free tier con rate limits).
+
+PRIVACIDAD (puerta real, hallazgo #20): TODOS los modos envian codigo
+o datos de proyecto a Google, asi que todos exigen --public explicito
+(antes o despues del modo). Antes de enviar, el prompt se escanea en
+busca de secretos/PII (claves API, tokens, passwords, claves
+privadas, emails/telefonos en contexto sensible) y un hallazgo
+bloquea sin imprimir el valor. En project-map/-team, si el repo es
+GitHub identificable y hay gh, la visibilidad se verifica con
+gh repo view: privado bloquea siempre; no verificable bloquea salvo
+--allow-unverified explicito. Las imagenes de visual-review no se
+pueden escanear: las cubre la atestacion --public, revisalas antes.
 """
 import argparse
 import datetime
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -51,15 +63,268 @@ MAX_INPUT = 100_000      # caracteres; el contexto de Gemini es grande,
                          # pero no mandamos el repo entero por defecto
 MAX_PUBLISH = 1_500      # resumen que entra en la pizarra
 
+# --- Puerta de privacidad (hallazgos #20/#28) -------------------------
+# El material sale a un tercero (Google/Z.ai). Reglas: --public
+# explicito, escaneo de secretos/PII ANTES de enviar y, si el repo
+# GitHub es identificable y hay gh, verificacion real de visibilidad
+# (la atestacion --public sola no basta cuando se puede comprobar).
+# Los hallazgos del escaneo NUNCA incluyen el valor: solo tipo/linea.
+
+
+class PrivacyBlocked(Exception):
+    """Bloqueo de privacidad: nada salio a ningun modelo."""
+
+
+_SECRET_PATTERNS = [
+    ("clave-privada", re.compile(
+        r"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----.*?"
+        r"-----END (?:[A-Z ]+ )?PRIVATE KEY-----", re.S)),
+    ("clave-privada", re.compile(
+        r"-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----")),
+    ("token-github", re.compile(
+        r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"
+        r"|\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+    ("token-gitlab", re.compile(r"\bglpat-[A-Za-z0-9_-]{15,}\b")),
+    ("clave-api", re.compile(
+        r"\bsk-(?:proj-|ant-|live-)?[A-Za-z0-9_-]{20,}\b")),
+    ("clave-api-google", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("clave-aws", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("token-slack", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
+    ("jwt", re.compile(
+        r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\."
+        r"[A-Za-z0-9_-]{5,}\b")),
+    ("bearer", re.compile(r"(?i)\bBearer\s+([A-Za-z0-9._~+/=-]{20,})")),
+    ("autorizacion", re.compile(
+        r"(?i)\bauthorization\s*:\s*(?:bearer|token|basic)\s+"
+        r"([A-Za-z0-9._~+/=-]{12,})")),
+    ("credencial-url", re.compile(
+        r"\b[a-z][a-z0-9+.-]*://[^\s/:@]+:([^\s/@]{3,})@")),
+]
+_ASSIGN_RE = re.compile(
+    r"(?i)\b[\w-]*(api[_-]?key|apikey|api[_-]?secret|"
+    r"client[_-]?secret|secret[_-]?key|secret|access[_-]?key|"
+    r"access[_-]?token|auth[_-]?token|refresh[_-]?token|token|"
+    r"password|passwd|pwd|contrasena|private[_-]?key)"
+    r"\b[\"']?\s*[:=]\s*"
+    r"(?:\"([^\"]{6,})\"|'([^']{6,})'|([A-Za-z0-9._~+/=-]{12,}))")
+_PLACEHOLDER = ("example", "placeholder", "changeme", "your-", "your_",
+                "xxxx", "fake", "dummy", "sample", "redacted",
+                "insert", "replace", "${", "{{", "<", "***", "todo",
+                "bearer")
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_PHONE_RE = re.compile(r"(?<![\w.])\+?\d(?:[\s().-]*\d){8,14}(?![\w.])")
+_PERSON_WORDS = ("cliente", "customer", "usuario", "user", "paciente",
+                 "patient", "alumno", "dni", "pasaporte", "passport",
+                 "credencial", "contrase", "password", "privad",
+                 "personal")
+_PHONE_LABELS = ("telefono", "teléfono", "phone", "movil", "móvil",
+                 "celular", "whatsapp")
+
+
+def _is_placeholder(value):
+    low = value.lower()
+    return (any(p in low for p in _PLACEHOLDER)
+            or len(set(value)) <= 2)
+
+
+def _scan_spans(text):
+    """[(inicio, fin, tipo, linea)] sin solapes; nunca el valor."""
+    spans = []
+    for kind, pat in _SECRET_PATTERNS:
+        for m in pat.finditer(text):
+            # Bearer/credencial-url: el secreto es el grupo 1.
+            start, end = m.span(1) if m.groups() else m.span()
+            spans.append((start, end, kind))
+    for m in _ASSIGN_RE.finditer(text):
+        value = next(g for g in m.groups()[1:] if g is not None)
+        if _is_placeholder(value):
+            continue
+        if m.group(4) is not None and not (
+                any(c.isdigit() for c in value)
+                and any(c.isalpha() for c in value)):
+            continue  # identificador de codigo, no literal secreto
+        start, end = m.span(m.lastindex)
+        spans.append((start, end, "secreto-asignado"))
+    for lineno, line in enumerate(text.splitlines(), 1):
+        low = line.lower()
+        offset = None  # se calcula solo si hay PII en la linea
+        person = any(w in low for w in _PERSON_WORDS)
+        if person:
+            for m in _EMAIL_RE.finditer(line):
+                if "@example." in m.group(0) or \
+                        m.group(0).endswith(("@example.com",
+                                              "@test.com")):
+                    continue
+                if offset is None:
+                    offset = sum(len(x) + 1
+                                 for x in text.splitlines()[:lineno - 1])
+                spans.append((offset + m.start(), offset + m.end(),
+                              "email-sensible"))
+        if person or any(w in low for w in _PHONE_LABELS):
+            for m in _PHONE_RE.finditer(line):
+                digits = sum(c.isdigit() for c in m.group(0))
+                if not 9 <= digits <= 15:
+                    continue
+                if offset is None:
+                    offset = sum(len(x) + 1
+                                 for x in text.splitlines()[:lineno - 1])
+                spans.append((offset + m.start(), offset + m.end(),
+                              "telefono-sensible"))
+    spans.sort(key=lambda s: (s[0], -(s[1] - s[0])))
+    kept, last_end = [], -1
+    for start, end, kind in spans:
+        if start < last_end:
+            continue
+        line = text.count("\n", 0, start) + 1
+        kept.append((start, end, kind, line))
+        last_end = end
+    return kept
+
+
+def scan_secrets(text):
+    """[{'tipo','linea'}] de posibles secretos/PII. Sin valores."""
+    return [{"tipo": kind, "linea": line}
+            for _s, _e, kind, line in _scan_spans(text or "")]
+
+
+def redact_secrets(text):
+    """(texto redactado, hallazgos). El secreto no sale ni se imprime."""
+    spans = _scan_spans(text or "")
+    out, prev = [], 0
+    for start, end, kind, _line in spans:
+        out.append(text[prev:start])
+        out.append(f"[REDACTADO:{kind}]")
+        prev = end
+    out.append(text[prev:])
+    findings = [{"tipo": k, "linea": ln} for _s, _e, k, ln in spans]
+    return "".join(out), findings
+
+
+def _privacy_message(findings, origen):
+    detalle = ", ".join(f"{f['tipo']} (linea {f['linea']})"
+                        for f in findings[:10])
+    extra = (f" y {len(findings) - 10} mas"
+             if len(findings) > 10 else "")
+    return (f"privacidad: bloqueado antes de enviar ({origen}): "
+            f"{len(findings)} posible(s) secreto/PII: {detalle}{extra}. "
+            "Retira o redacta el valor y reintenta; el valor no se "
+            "imprime ni ha salido a ningun modelo.")
+
+
+_GITHUB_REMOTE_RE = re.compile(
+    r"github\.com[:/]([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$")
+
+
+def parse_github_remote(url):
+    """'owner/repo' si la URL remota es de GitHub; si no, None."""
+    m = _GITHUB_REMOTE_RE.search((url or "").strip())
+    if not m:
+        return None
+    return f"{m.group(1)}/{m.group(2)}"
+
+
+def _git_remote_urls(repo):
+    try:
+        r = subprocess.run(["git", "-C", repo, "remote"],
+                           capture_output=True, text=True, timeout=30)
+        names = r.stdout.split()
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    names.sort(key=lambda n: n != "origin")  # origin primero
+    urls = []
+    for name in names:
+        try:
+            r = subprocess.run(["git", "-C", repo, "remote", "get-url",
+                                name], capture_output=True, text=True,
+                               timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if r.returncode == 0 and r.stdout.strip():
+            urls.append(r.stdout.strip())
+    return urls
+
+
+def verify_visibility(repo, allow_unverified=False, runner=None,
+                      which=None, remotes=None):
+    """Verifica que el repo sea publico cuando se puede comprobar.
+
+    - GitHub identificable + gh + PUBLICO: verificado.
+    - PRIVADO/INTERNO segun gh: bloquea siempre; --allow-unverified
+      NO lo autoriza (solo cubre lo no verificable).
+    - GitHub identificable + gh pero la comprobacion falla: bloquea
+      salvo --allow-unverified explicito.
+    - Sin remoto GitHub o sin gh: no se puede comprobar; manda la
+      atestacion --public y el estado lo dice (no finge verificado).
+    Devuelve dict de estado o lanza PrivacyBlocked. Nada ha salido
+    a ningun modelo cuando bloquea.
+    """
+    runner = runner or subprocess.run
+    which = which or shutil.which
+    urls = remotes if remotes is not None else _git_remote_urls(repo)
+    slug = next((s for s in map(parse_github_remote, urls) if s), None)
+    if not slug:
+        return {"estado": "atestada-sin-verificar", "repo_github": None,
+                "detalle": "sin remoto GitHub identificable; manda la "
+                           "atestacion --public"}
+    if not which("gh"):
+        return {"estado": "atestada-sin-verificar", "repo_github": slug,
+                "detalle": "gh no disponible; manda la atestacion "
+                           "--public"}
+    data = None
+    try:
+        r = runner(["gh", "repo", "view", slug, "--json",
+                    "visibility,isPrivate"], capture_output=True,
+                   text=True, timeout=30)
+        if r.returncode == 0:
+            data = json.loads(r.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        data = None
+    if isinstance(data, dict) and data.get("visibility"):
+        vis = str(data["visibility"]).upper()
+        if vis == "PUBLIC" and not data.get("isPrivate"):
+            return {"estado": "verificada-publica", "repo_github": slug,
+                    "detalle": "gh repo view: PUBLIC"}
+        raise PrivacyBlocked(
+            f"privacidad: {slug} es {vis} segun gh repo view; "
+            "bloqueado aunque se pase --public o --allow-unverified. "
+            "Nada ha salido a ningun modelo.")
+    if allow_unverified:
+        return {"estado": "permitida-sin-verificar",
+                "repo_github": slug,
+                "detalle": "gh no pudo verificar la visibilidad y se "
+                           "paso --allow-unverified explicito"}
+    raise PrivacyBlocked(
+        f"privacidad: no se pudo verificar la visibilidad de {slug} "
+        "con gh repo view; bloqueado. Reintenta con gh funcionando o "
+        "pasa --allow-unverified explicito si aceptas enviar sin "
+        "verificar. Nada ha salido a ningun modelo.")
+
+
+def require_public(public, mode=""):
+    """Sin --public explicito no sale nada, en ningun modo."""
+    if not public:
+        raise PrivacyBlocked(
+            "privacidad: falta --public explicito"
+            + (f" para el modo {mode}" if mode else "")
+            + "; el material saldria a Google. Solo codigo/datos de "
+              "proyectos publicos. Nada ha salido.")
+
+
 
 def call_gemini(prompt, timeout=120, model=None, images=None,
-                connector=None):
+                connector=None, public=False):
     """Devuelve (texto, segundos). Reintenta una vez ante 429/503.
 
     connector="gemini2" usa la segunda clave si el conector existe;
     tambien via env GEMINI_WORKER_CONNECTOR. Alternar claves reparte
     la cuota gratuita entre proyectos.
     """
+    # Puerta de privacidad en el unico punto de salida: ningun modo
+    # (presente o futuro) puede saltarsela llamando aqui directamente.
+    require_public(public)
+    findings = scan_secrets(prompt)
+    if findings:
+        raise PrivacyBlocked(_privacy_message(findings, "prompt"))
     prompt = prompt[:MAX_INPUT]
     connector = connector or os.environ.get("GEMINI_WORKER_CONNECTOR")
     script = GEMINI2 if connector == "gemini2" and \
@@ -107,7 +372,7 @@ def cmd_review(a):
         "[critico|importante|menor] archivo:linea - problema - por que\n"
         "Si no hay hallazgos, responde exactamente: SIN HALLAZGOS\n"
         "No inventes lineas que no esten en el diff.\n\n" + diff)
-    text, secs = call_gemini(prompt, a.timeout, a.model)
+    text, secs = call_gemini(prompt, a.timeout, a.model, public=a.public)
     print(json.dumps({"verificado": False, "fuente": "gemini",
                       "segundos": round(secs, 1), "hallazgos": text},
                      ensure_ascii=False, indent=1))
@@ -115,7 +380,7 @@ def cmd_review(a):
 
 def cmd_ask(a):
     prompt = open(a.prompt_file, encoding="utf-8", errors="replace").read()
-    text, secs = call_gemini(prompt, a.timeout, a.model)
+    text, secs = call_gemini(prompt, a.timeout, a.model, public=a.public)
     print(json.dumps({"verificado": False, "fuente": "gemini",
                       "segundos": round(secs, 1), "respuesta": text},
                      ensure_ascii=False, indent=1))
@@ -134,7 +399,8 @@ def cmd_visual_review(a):
         "desalineados, iconos erroneos, estados vacios sin explicar. "
         "Si no hay hallazgos, responde exactamente: SIN HALLAZGOS\n"
         "No inventes elementos que no se vean.\n\n" + extra)
-    text, secs = call_gemini(prompt, a.timeout, a.model, images=a.image)
+    text, secs = call_gemini(prompt, a.timeout, a.model, images=a.image,
+                        public=a.public)
     print(json.dumps({"verificado": False, "fuente": "gemini",
                       "segundos": round(secs, 1), "imagenes": a.image,
                       "hallazgos": text}, ensure_ascii=False, indent=1))
@@ -154,7 +420,7 @@ def cmd_board_task(a):
         "2) casos borde no cubiertos, 3) una sugerencia concreta. "
         "Se breve y no inventes datos que no esten en el contexto.\n\n"
         + context)
-    text, secs = call_gemini(prompt, a.timeout, a.model)
+    text, secs = call_gemini(prompt, a.timeout, a.model, public=a.public)
     summary = ("[Gemini, NO verificado] " + " ".join(text.split()))[:MAX_PUBLISH]
     out = board(a.db, "publish", a.agent, "discovery", summary,
                 "--severity", "info", "--confidence", "suspected",
@@ -383,6 +649,10 @@ def cmd_project_map(a):
     root = os.path.abspath(os.path.expanduser(a.repo))
     if not os.path.isdir(root):
         raise SystemExit(f"no es un directorio: {root}")
+    visibilidad = verify_visibility(root, a.allow_unverified)
+    if visibilidad["estado"] != "verificada-publica":
+        print(f"aviso privacidad: visibilidad {visibilidad['estado']} "
+              f"({visibilidad['detalle']})", file=sys.stderr)
     budget = max(4000, min(a.budget, 60000))
     smap = syntactic_map(root, budget)
     tree = repo_tree(root)
@@ -444,7 +714,7 @@ def cmd_project_map(a):
         f"## Arbol de directorios\n```\n{tree}\n```\n\n"
         f"## Archivos clave\n{keys}\n\n"
         f"## Mapa sintactico (simbolos por importancia)\n{smap}")
-    text, secs = call_gemini(prompt, a.timeout, a.model)
+    text, secs = call_gemini(prompt, a.timeout, a.model, public=a.public)
     ok, only_base, missing = verify_cited(text, root, rels, by_base)
     if a.verify:
         fix_prompt = (
@@ -458,7 +728,7 @@ def cmd_project_map(a):
             "Rutas citadas NO encontradas en el repo: "
             + (", ".join(missing) if missing else "ninguna")
             + "\n\n## Mapa a corregir\n" + text)
-        text2, secs2 = call_gemini(fix_prompt, a.timeout, a.model)
+        text2, secs2 = call_gemini(fix_prompt, a.timeout, a.model, public=a.public)
         secs += secs2
         # Guarda: una correccion que encoge el mapa a la mitad o pierde
         # secciones es una respuesta truncada, no una correccion.
@@ -472,7 +742,8 @@ def cmd_project_map(a):
         ok, only_base, missing = verify_cited(text, root, rels, by_base)
     fecha = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
     doc = (f"> Generado por Gemini, NO verificado — {fecha}. "
-           f"Repo: `{root}`. [hecho] = deducido de los datos con ruta; "
+           f"Repo: `{root}`. Visibilidad: {visibilidad['estado']}. "
+           f"[hecho] = deducido de los datos con ruta; "
            f"[inferencia] = interpretacion a comprobar. Los exploradores "
            f"deben verificarlo contra el codigo antes de usarlo.\n\n"
            f"{text}\n" + verification_section(ok, only_base, missing))
@@ -488,6 +759,7 @@ def cmd_project_map(a):
                           "rutas_ok": len(ok),
                           "rutas_solo_nombre": len(only_base),
                           "rutas_no_encontradas": missing,
+                          "visibilidad": visibilidad,
                           "segunda_pasada": bool(a.verify)},
                          ensure_ascii=False, indent=1))
     else:
@@ -504,6 +776,10 @@ def cmd_project_map_team(a):
     root = os.path.abspath(os.path.expanduser(a.repo))
     if not os.path.isdir(root):
         raise SystemExit(f"no es un directorio: {root}")
+    visibilidad = verify_visibility(root, a.allow_unverified)
+    if visibilidad["estado"] != "verificada-publica":
+        print(f"aviso privacidad: visibilidad {visibilidad['estado']} "
+              f"({visibilidad['detalle']})", file=sys.stderr)
     budget = max(4000, min(a.budget, 60000))
     times = {}
     # 1) Mapeador (clave 1): reutiliza project-map en subproceso.
@@ -514,8 +790,10 @@ def cmd_project_map_team(a):
     t0 = time.time()
     r = subprocess.run(
         [sys.executable, os.path.abspath(__file__),
-         "--timeout", str(a.timeout), "project-map", "--repo", root,
-         "--out", tmp_map, "--budget", str(budget)],
+         "--timeout", str(a.timeout), "--public"]
+        + (["--allow-unverified"] if a.allow_unverified else [])
+        + ["project-map", "--repo", root,
+           "--out", tmp_map, "--budget", str(budget)],
         capture_output=True, text=True, timeout=a.timeout * 3, env=env)
     times["mapeador"] = round(time.time() - t0, 1)
     if r.returncode != 0:
@@ -551,7 +829,7 @@ def cmd_project_map_team(a):
         f"## Arbol\n```\n{tree}\n```\n\n## Archivos clave\n{keys}\n\n"
         f"## Mapa sintetico\n{smap}\n\n## Mapa a revisar\n{mapa}")
     review, secs = call_gemini(review_prompt, a.timeout, a.model,
-                               connector="gemini2")
+                               connector="gemini2", public=a.public)
     times["revisor"] = round(secs, 1)
     errores = [ln.strip() for ln in review.splitlines()
                if ln.strip().startswith("- [error]")]
@@ -573,7 +851,7 @@ def cmd_project_map_team(a):
             "## Errores del revisor\n" + "\n".join(errores) +
             "\n\n## Mapa a corregir\n" + body)
         fixed, secs = call_gemini(fix_prompt, a.timeout, a.model,
-                                  connector="gemini")
+                                  connector="gemini", public=a.public)
         times["corrector"] = round(secs, 1)
         if len(fixed) >= 0.5 * len(body) and "## Que es" in fixed \
                 and "## Checklist" in fixed:
@@ -598,6 +876,7 @@ def cmd_project_map_team(a):
         print(json.dumps({"verificado": False, "fuente": "gemini-team",
                           "tiempos": times, "out": out,
                           "bytes": len(doc.encode("utf-8")),
+                          "visibilidad": visibilidad,
                           "errores_cazados": errores,
                           "rutas_ok": len(ok),
                           "rutas_no_encontradas": missing},
@@ -647,7 +926,7 @@ def cmd_edge_cases(a):
         "## Autoauditoria\n"
         "Maximo 10 casos, ordenados por gravedad. Un EARS por caso "
         "critico/importante.\n\n## Contrato\n" + contract)
-    text, secs = call_gemini(prompt, a.timeout, a.model)
+    text, secs = call_gemini(prompt, a.timeout, a.model, public=a.public)
     _emit("edge-cases", text, secs)
 
 
@@ -671,7 +950,7 @@ def cmd_ci_classify(a):
         "- causa probable: una frase\n"
         "- siguiente paso: una accion concreta de comprobacion\n"
         "## Autoauditoria\n\n## Log\n" + log)
-    text, secs = call_gemini(prompt, a.timeout, a.model)
+    text, secs = call_gemini(prompt, a.timeout, a.model, public=a.public)
     _emit("ci-classify", text, secs)
 
 
@@ -696,14 +975,28 @@ def cmd_issue_triage(a):
         "breve del titulo/mapa\n"
         "## Autoauditoria\n\n## Mapa del proyecto\n" + pmap +
         "\n\n## Issues\n" + issues)
-    text, secs = call_gemini(prompt, a.timeout, a.model)
+    text, secs = call_gemini(prompt, a.timeout, a.model, public=a.public)
     _emit("issue-triage", text, secs)
 
 
-def main():
+def _add_privacy_args(parser, suppress=False):
+    kw = {"action": "store_true"}
+    if suppress:  # no pisar el valor global si no se repite tras el modo
+        kw["default"] = argparse.SUPPRESS
+    parser.add_argument(
+        "--public", help="atestacion explicita: solo codigo/datos de "
+        "proyecto publico (obligatorio en todos los modos)", **kw)
+    parser.add_argument(
+        "--allow-unverified", help="solo project-map/-team: enviar "
+        "aunque gh no pueda verificar la visibilidad; NUNCA autoriza "
+        "un repo privado confirmado", **kw)
+
+
+def build_parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--timeout", type=int, default=120)
     p.add_argument("--model", default=None)
+    _add_privacy_args(p)
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("review"); r.add_argument("--diff-file", required=True)
     r.set_defaults(fn=cmd_review)
@@ -741,8 +1034,19 @@ def main():
     mt.add_argument("--out", default=None)
     mt.add_argument("--budget", type=int, default=30000)
     mt.set_defaults(fn=cmd_project_map_team)
-    a = p.parse_args()
-    a.fn(a)
+    for sub_parser in (r, k, v, b, e, c, t, m, mt):
+        _add_privacy_args(sub_parser, suppress=True)
+    return p
+
+
+def main():
+    a = build_parser().parse_args()
+    try:
+        require_public(a.public, a.cmd)
+        a.fn(a)
+    except PrivacyBlocked as exc:
+        print(f"ERROR {exc}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

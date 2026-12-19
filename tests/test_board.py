@@ -8,30 +8,89 @@ import unittest
 
 BOARD = os.path.join(os.path.dirname(__file__), "..", "scripts", "board.py")
 
+SHA = "0123456789abcdef0123456789abcdef01234567"
 
-class BoardTest(unittest.TestCase):
-    def setUp(self):
-        self.dir = tempfile.mkdtemp()
-        self.db = os.path.join(self.dir, "board.db")
-        self.board("init", "--objective", "probar", "--acceptance", "tests verdes")
-        self.board("agent", "lider", "--role", "lead", "--topics", "todo")
-        self.board("agent", "ana", "--role", "impl", "--topics", "ui",
-                 "--files", "src/ui/*")
-        self.board("agent", "beto", "--role", "impl", "--topics", "db",
-                 "--files", "src/db/*")
 
-    def board(self, *args, expect_ok=True):
-        r = subprocess.run([sys.executable, BOARD, "--db", self.db, *args],
-                           capture_output=True, text=True)
+class BoardHarness:
+    """Aporta el contrato nuevo (dueno+fencing+test-result) a los tests
+    historicos; los tests estrictos usan raw() sin inyeccion."""
+
+    def _raw(self, *args, stdin=None):
+        return subprocess.run([sys.executable, BOARD, "--db", self.db, *args],
+                              capture_output=True, text=True, input=stdin)
+
+    def _prepare(self, args):
+        args = list(args)
+        self._leases = getattr(self, "_leases", {})
+        if args[:1] in (["task-status"], ("task-status",)) and len(args) >= 3:
+            task, status = args[1], args[2]
+            owner_token = self._leases.get(task)
+            if owner_token:
+                owner, token = owner_token
+                if status == "done" and "--evidence" in args:
+                    ev = args[args.index("--evidence") + 1]
+                    if len(ev.strip()) >= 2:
+                        self._raw("publish", owner, "test-result",
+                                  "suite verde", "--task", task,
+                                  "--confidence", "verified", "--meta",
+                                  json.dumps({"command": "pytest -q",
+                                              "exit_code": 0, "sha": SHA}))
+                if "--by" not in args:
+                    args += ["--by", owner]
+                if "--lease-token" not in args and token:
+                    args += ["--lease-token", token]
+        if args[:1] in (["heartbeat"], ("heartbeat",)) and "--token" not in args:
+            for owner, token in self._leases.values():
+                if owner == args[1] and token:
+                    args += ["--token", token]
+                    break
+        return args
+
+    def _remember(self, args, result):
+        self._leases = getattr(self, "_leases", {})
+        if not isinstance(result, dict):
+            return
+        if args[:1] in (["claim"], ("claim",)) and result.get("lease_token"):
+            self._leases[args[1]] = (args[2], result["lease_token"])
+        if args[:1] in (["reclaim"], ("reclaim",)):
+            for task, token in (result.get("lease_tokens") or {}).items():
+                self._leases[task] = (result.get("claimed_by"), token)
+        if args[:1] in (["task-status"], ("task-status",)) and result.get("lease_token"):
+            owner = self._leases.get(args[1], (result.get("by"), None))[0]
+            self._leases[args[1]] = (owner, result["lease_token"])
+
+    def board(self, *args, expect_ok=True, stdin=None, inject=True):
+        run_args = self._prepare(args) if inject else list(args)
+        r = self._raw(*run_args, stdin=stdin)
         if expect_ok and r.returncode != 0:
             self.fail(f"{args} fallo: {r.stderr}{r.stdout}")
         if not expect_ok:
             self.assertNotEqual(r.returncode, 0, f"{args} debio fallar")
             return r
         try:
-            return json.loads(r.stdout)
+            result = json.loads(r.stdout)
         except json.JSONDecodeError:
             return r.stdout
+        self._remember(args, result)
+        return result
+
+    def raw(self, *args, expect_ok=True, stdin=None):
+        return self.board(*args, expect_ok=expect_ok, stdin=stdin,
+                          inject=False)
+
+
+
+class BoardTest(BoardHarness, unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.db = os.path.join(self.dir, "board.db")
+        self.board("init", "--objective", "probar", "--acceptance", "tests verdes", "--mode", "arreglar")
+        self.board("agent", "lider", "--role", "lead", "--topics", "todo")
+        self.board("agent", "ana", "--role", "impl", "--topics", "ui",
+                 "--files", "src/ui/*")
+        self.board("agent", "beto", "--role", "impl", "--topics", "db",
+                 "--files", "src/db/*")
+
 
     def test_routing_only_relevant(self):
         ev = self.board("publish", "ana", "discovery", "la UI usa X",
@@ -40,7 +99,9 @@ class BoardTest(unittest.TestCase):
         self.assertNotIn("ana", ev["delivered_to"])
         ev2 = self.board("publish", "ana", "interface-change", "cambia la API db",
                        "--files", "src/db/api.kt", "--severity", "critical",
-                       "--confidence", "verified", "--evidence", "test 1")
+                       "--confidence", "verified", "--evidence", "test 1",
+                       "--meta", json.dumps({"interface": "db.api",
+                                             "breaking": True}))
         self.assertIn("beto", ev2["delivered_to"])
         inbox = self.board("inbox", "beto")
         self.assertEqual([i["event_seq"] for i in inbox], [ev2["seq"]])
@@ -89,7 +150,8 @@ class BoardTest(unittest.TestCase):
         self.assertEqual(rep["events"], 1)
 
     def test_watch_sees_new_event(self):
-        self.board("publish", "ana", "note", "hola", "--topics", "db")
+        self.board("publish", "ana", "note", "hola", "--topics", "db",
+                      "--severity", "important")
         r = subprocess.run([sys.executable, BOARD, "--db", self.db,
                             "watch", "--since", "0", "--seconds", "1"],
                            capture_output=True, text=True)
@@ -97,8 +159,6 @@ class BoardTest(unittest.TestCase):
         self.assertIn("beto", r.stdout)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class BoardV2Test(BoardTest):
@@ -133,24 +193,26 @@ class BoardV2Test(BoardTest):
                    "--severity", "important")
         self.board("publish", "lider", "note", "dos", "--topics", "ui",
                    "--severity", "important")
-        r = self.board("ack-all", "ana", "ajusto")
+        r = self.board("ack-all", "ana", "ajusto", "--include-important")
         self.assertEqual(r["acked"], 2)
         self.assertEqual(self.board("inbox", "ana"), [])
 
 
 class BoardReviewDepTest(BoardTest):
-    def test_review_status_unblocks_dependent(self):
+    def test_review_no_desbloquea_solo_done(self):
         self.board("task", "impl", "--title", "implementar")
         self.board("task", "rev", "--title", "revisar", "--depends", "impl")
         self.board("claim", "impl", "ana")
         self.board("task-status", "impl", "review", "--evidence", "commit x")
+        self.board("claim", "rev", "beto", expect_ok=False)
+        self.board("task-status", "impl", "done", "--evidence", "commit x")
         self.board("claim", "rev", "beto")
 
 
 class BoardV3Test(BoardTest):
     def test_memory_between_jobs(self):
         mem = os.path.join(self.dir, "memoria.md")
-        self.board("init", "--objective", "otro", "--memory", mem)
+        self.board("init", "--objective", "otro", "--memory", mem, "--mode", "arreglar")
         self.board("remember", "La ordenacion de carpeta vive en FolderSongSort")
         ctx = self.board("context", "ana")
         self.assertIn("FolderSongSort", ctx)
@@ -184,30 +246,18 @@ class TestAgentDoneStopsDeliveries(BoardTest):
         self.assertNotIn("a1", out["delivered_to"])
 
 
-class BoardMejorasTest(unittest.TestCase):
+class BoardMejorasTest(BoardHarness, unittest.TestCase):
     """Mejoras 2026-12-17: estados, CAS, preguntas, lease, namespaces,
     delta, digest, next-actions, metricas y batch (contrato pizarra #1)."""
 
     def setUp(self):
         self.dir = tempfile.mkdtemp()
         self.db = os.path.join(self.dir, "board.db")
-        self.board("init", "--objective", "mejoras")
+        self.board("init", "--objective", "mejoras", "--mode", "arreglar")
         self.board("agent", "lider", "--role", "lead", "--topics", "todo")
         self.board("agent", "ana", "--role", "impl", "--topics", "ui")
         self.board("agent", "beto", "--role", "impl", "--topics", "db")
 
-    def board(self, *args, expect_ok=True, stdin=None):
-        r = subprocess.run([sys.executable, BOARD, "--db", self.db, *args],
-                           capture_output=True, text=True, input=stdin)
-        if expect_ok and r.returncode != 0:
-            self.fail(f"{args} fallo: {r.stderr}{r.stdout}")
-        if not expect_ok:
-            self.assertNotEqual(r.returncode, 0, f"{args} debio fallar")
-            return r
-        try:
-            return json.loads(r.stdout)
-        except json.JSONDecodeError:
-            return r.stdout
 
     def test_reject_excludes_from_context(self):
         ev = self.board("publish", "ana", "discovery", "hallazgo falso",
@@ -300,7 +350,7 @@ class BoardMejorasTest(unittest.TestCase):
         self.board("claim", "t1", "ana")
         self.board("publish", "ana", "discovery", "algo", "--topics", "db",
                    "--severity", "important")
-        self.board("ack-all", "beto", "ajusto")
+        self.board("ack-all", "beto", "ajusto", "--include-important")
         self.board("task-status", "t1", "done", "--evidence", "ok")
         rep = self.board("report")
         dump = json.dumps(rep, ensure_ascii=False)
@@ -310,7 +360,8 @@ class BoardMejorasTest(unittest.TestCase):
 
     def test_batch_runs_many_commands_one_process(self):
         lines = "\n".join(json.dumps({"argv": a}) for a in [
-            ["publish", "lider", "note", "desde batch", "--topics", "ui"],
+            ["publish", "lider", "note", "desde batch", "--topics", "ui",
+              "--severity", "important"],
             ["inbox", "ana"],
         ]) + "\n"
         out = self.board("batch", stdin=lines)
@@ -318,29 +369,17 @@ class BoardMejorasTest(unittest.TestCase):
         self.assertIn("desde batch", dump)
 
 
-class BoardFixCoreTest(unittest.TestCase):
+class BoardFixCoreTest(BoardHarness, unittest.TestCase):
     """Regresiones de los 5 hallazgos de revision (pizarra mejoras #5-#9)."""
 
     def setUp(self):
         self.dir = tempfile.mkdtemp()
         self.db = os.path.join(self.dir, "board.db")
-        self.board("init", "--objective", "fixes")
+        self.board("init", "--objective", "fixes", "--mode", "arreglar")
         self.board("agent", "lider", "--role", "lead", "--topics", "todo")
         self.board("agent", "ana", "--role", "impl", "--topics", "ui")
         self.board("agent", "beto", "--role", "impl", "--topics", "db")
 
-    def board(self, *args, expect_ok=True, stdin=None):
-        r = subprocess.run([sys.executable, BOARD, "--db", self.db, *args],
-                           capture_output=True, text=True, input=stdin)
-        if expect_ok and r.returncode != 0:
-            self.fail(f"{args} fallo: {r.stderr}{r.stdout}")
-        if not expect_ok:
-            self.assertNotEqual(r.returncode, 0, f"{args} debio fallar")
-            return r
-        try:
-            return json.loads(r.stdout)
-        except json.JSONDecodeError:
-            return r.stdout
 
     def test_delta_namespace_does_not_lose_other_namespace(self):
         self.board("publish", "lider", "decision", "del315",
@@ -413,7 +452,10 @@ class BoardFixCoreTest(unittest.TestCase):
         con.execute("UPDATE tasks SET lease_expires_at="
                     "'2000-01-01T00:00:00+00:00' WHERE id='t1'")
         con.commit(); con.close()
-        self.board("heartbeat", "ana")  # renueva: ya no esta caducada
+        hb = self.board("heartbeat", "ana")  # caducada: NO resucita
+        self.assertEqual(hb["leases_renewed"], 0)
+        self.assertEqual(hb["expired_tasks"], ["t1"])
+        self.board("claim", "t1", "ana")  # reclamar de nuevo si renueva
         r = self.board("reclaim", "--by", "beto")
         self.assertEqual(r["claimed"], [])
         con = sqlite3.connect(self.db)
@@ -489,6 +531,8 @@ class BoardFixCoreTest(unittest.TestCase):
         """)
         con.commit(); con.close()
         self.db = legacy
+        self.board("init", "--objective", "legado", "--mode", "arreglar")
+        self.board("agent", "lider", "--role", "lead", "--topics", "todo")
         ev = self.board("publish", "lider", "discovery", "hola",
                         "--topics", "ui", "--severity", "important")
         self.assertIn("viejo", ev["delivered_to"])  # backfill de topics
@@ -719,7 +763,8 @@ class BoardMaxTest(BoardTest):
                 if x["action"] == "parity-viejo-restante"]
         self.assertEqual(len(acts), 1)
         self.board("publish", "ana", "parity-result", "paridad a ok",
-                   "--meta", self.meta(zone="a", green=True, old_remaining=0))
+                   "--meta", self.meta(zone="a", green=True, old_remaining=0,
+                             command="pytest -q"))
         snap = self.board("snapshot", "--zones", "--json")
         self.assertEqual((snap["zones"]["migrated"], snap["zones"]["total"]),
                          (1, 1))
@@ -793,6 +838,10 @@ class BoardMaxTest(BoardTest):
 
     def test_usage_proveedores_y_coste_por_exito(self):
         self.board("init", "--objective", "x", "--mode", "crear")
+        self.board("agent", "gemini", "--role", "externo")
+        self.board("publish", "lider", "phase0", "fase 0", "--meta",
+                   self.meta(scope="x", decision="propio", kind="hibrido",
+                             options=["propio", "comprar"], reuse=["base"]))
         self.board("task", "t1", "--title", "x")
         self.board("claim", "t1", "ana")
         self.board("cost", "t1", "--input-tokens", "1000",
@@ -828,3 +877,453 @@ class BoardMaxTest(BoardTest):
                 if x["action"] == "impuesto-coordinacion"]
         self.assertEqual(len(acts), 1)
         self.assertGreater(acts[0]["deliveries_per_task"], 10)
+
+
+
+
+class BoardAtaqueTest(BoardHarness, unittest.TestCase):
+    """Regresiones ataque-enjambre: hallazgos pizarra
+    #1,5,6,7,8,13,16,18,19,22,23,24,25,26,27,28,29,32,33 + P0."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.db = os.path.join(self.dir, "board.db")
+        self._leases = {}
+        self.board("init", "--objective", "ataque", "--mode", "arreglar")
+        self.board("agent", "lider", "--role", "lead", "--topics", "todo")
+        self.board("agent", "ana", "--role", "impl", "--topics", "ui",
+                   "--files", "src/ui/*")
+        self.board("agent", "beto", "--role", "impl", "--topics", "db",
+                   "--files", "src/db/*")
+
+    def meta(self, **kw):
+        return json.dumps(kw)
+
+    def finding(self, author="ana", summary="fallo grave", **extra):
+        m = dict(location="a.py:1", scenario="s", evidence="e", fix="f",
+                 check="c")
+        m.update(extra)
+        return self.board("publish", author, "finding", summary,
+                          "--severity", "important", "--topics", "ui",
+                          "--meta", self.meta(**m))
+
+    # #1 referencias validadas
+    def test_referencias_fantasma_rechazadas(self):
+        self.board("publish", "fantasma", "note", "x", expect_ok=False)
+        self.board("publish", "ana", "note", "x", "--task", "nope",
+                   expect_ok=False)
+        self.board("publish", "ana", "note", "x", "--reply-to", "999",
+                   expect_ok=False)
+        self.board("publish", "ana", "note", "x", "--supersedes", "999",
+                   expect_ok=False)
+        self.board("publish", "ana", "note", "x", "--to", "fantasma",
+                   expect_ok=False)
+        self.board("claim", "nope", "ana", expect_ok=False)
+        self.board("task", "t1", "--title", "x")
+        self.board("claim", "t1", "fantasma", expect_ok=False)
+        self.board("task", "t2", "--title", "x", "--depends", "futura",
+                   expect_ok=False)
+        self.board("task", "t2", "--title", "x", "--depends", "t1")
+        self.board("task", "t1", "--title", "x", "--depends", "t2",
+                   expect_ok=False)  # ciclo
+        self.board("reserve", "fantasma", "--files", "src/*",
+                   expect_ok=False)
+        self.board("heartbeat", "fantasma", expect_ok=False)
+        self.board("inbox", "fantasma", expect_ok=False)
+
+    # #5/#7/#29 info, broadcast, suscriptor tardio, ack-all discriminado
+    def test_info_solo_explicito_y_broadcast_important(self):
+        ev = self.board("publish", "lider", "note", "info ui",
+                        "--topics", "ui")
+        self.assertEqual(ev["delivered_to"], [])
+        ev = self.board("publish", "lider", "note", "info directa",
+                        "--to", "ana")
+        self.assertEqual(ev["delivered_to"], ["ana"])
+        ev = self.board("publish", "lider", "discovery", "broadcast",
+                        "--severity", "critical")
+        self.assertEqual(set(ev["delivered_to"]), {"ana", "beto"})
+        r = self.board("ack-all", "ana", "ajusto")
+        self.assertEqual(r["acked"], 1)  # solo la info
+        self.assertEqual(r["pending_by_severity"].get("critical"), 1)
+        rep = self.board("report")
+        self.assertEqual(rep["coordination"]["info_deliveries"], 1)
+        self.assertIn("ack_rate", rep["coordination"])
+
+    def test_suscriptor_tardio_recibe_previos(self):
+        ev = self.board("publish", "lider", "discovery", "antes",
+                        "--topics", "ui", "--severity", "important")
+        self.board("publish", "lider", "note", "info antes",
+                   "--topics", "ui")
+        out = self.board("agent", "tardio", "--role", "impl",
+                         "--topics", "ui")
+        self.assertEqual(out["backfilled"], 1)
+        inbox = self.board("inbox", "tardio")
+        self.assertEqual([i["event_seq"] for i in inbox], [ev["seq"]])
+        r = self.board("wait", "tardio", "--seconds", "1")
+        self.assertEqual(r["avisos"][0]["event_seq"], ev["seq"])
+
+    # #7 normalizacion y glob correcto, no simetrico
+    def test_suscripciones_normalizadas(self):
+        self.board("agent", "dir", "--role", "impl", "--files", "./SRC/UI/")
+        ev = self.board("publish", "lider", "discovery", "en ui",
+                        "--files", "src/ui/nested/main.kt",
+                        "--severity", "important")
+        self.assertIn("dir", ev["delivered_to"])  # directorio + ./ + caso
+        self.board("agent", "directo", "--role", "impl",
+                   "--files", "src/db/*")
+        ev = self.board("publish", "lider", "discovery", "anidado db",
+                        "--files", "src/db/sub/api.kt",
+                        "--severity", "important")
+        self.assertNotIn("directo", ev["delivered_to"])  # * no cruza /
+        ev = self.board("publish", "lider", "discovery", "directo db",
+                        "--files", "./src/db/api.kt",
+                        "--severity", "important")
+        self.assertIn("directo", ev["delivered_to"])
+        # No simetrico: suscrito a tema concreto no recibe tema glob literal
+        ev = self.board("publish", "lider", "discovery", "glob literal",
+                        "--topics", "ui*", "--severity", "important")
+        self.assertNotIn("ana", ev["delivered_to"])
+        ctx = self.board("context", "dir")
+        self.assertIn("en ui", ctx)
+
+    # #18/#22 verdict independencia, meta reservada, historial, pipeline
+    def test_verdict_registrado_meta_reservada_e_historial(self):
+        ev = self.board("publish", "ana", "finding", "con meta trucada",
+                        "--meta", self.meta(
+                            location="a.py:1", scenario="s", evidence="e",
+                            fix="f", check="c", verdict="confirmed",
+                            verifier="ana", final_severity="critica"))
+        self.assertEqual(ev["status"], "proposed")
+        self.assertNotIn("verdict", ev["meta"])
+        self.board("verdict", str(ev["seq"]), "--by", "fantasma",
+                   "--status", "confirmed", "--final-severity", "alta",
+                   "--reason", "ok", expect_ok=False)
+        self.board("verdict", str(ev["seq"]), "--by", "ana",
+                   "--status", "confirmed", "--final-severity", "alta",
+                   "--reason", "yo", expect_ok=False)
+        out = self.board("verdict", str(ev["seq"]), "--by", "lider",
+                         "--status", "rejected", "--final-severity", "baja",
+                         "--reason", "no reproduce")
+        self.assertEqual(len(out["verdict_history"]), 1)
+        # Resucitar sin evidencia nueva: no. Con evidencia y otro: si.
+        self.board("verdict", str(ev["seq"]), "--by", "beto",
+                   "--status", "confirmed", "--final-severity", "alta",
+                   "--reason", "si era", expect_ok=False)
+        self.board("verdict", str(ev["seq"]), "--by", "lider",
+                   "--status", "confirmed", "--final-severity", "alta",
+                   "--reason", "si era", "--evidence", "repro 3/3",
+                   expect_ok=False)  # mismo verificador terminal
+        out = self.board("verdict", str(ev["seq"]), "--by", "beto",
+                         "--status", "confirmed", "--final-severity", "alta",
+                         "--reason", "si era", "--evidence", "repro 3/3")
+        self.assertEqual(len(out["verdict_history"]), 2)
+        snap = self.board("snapshot", "--audit", "--json")
+        self.assertEqual(snap["audit"]["pipeline"]["confirmed"], 1)
+        self.assertEqual(snap["audit"]["verdict_coverage"], 1.0)
+        self.assertEqual(snap["audit"]["confirmed_by_final_severity"],
+                         {"alta": 1})
+
+    # #26/#28 done con dueno, token y test-result estructurado
+    def test_done_exige_by_token_y_test_result(self):
+        self.board("task", "t1", "--title", "x")
+        claim = self.board("claim", "t1", "ana")
+        self.raw("task-status", "t1", "done", "--evidence", "tests ok",
+                 expect_ok=False)  # sin --by
+        self.raw("task-status", "t1", "done", "--by", "beto",
+                 "--lease-token", claim["lease_token"],
+                 "--evidence", "tests ok", expect_ok=False)  # no dueno
+        self.raw("task-status", "t1", "done", "--by", "ana",
+                 "--lease-token", "viejo", "--evidence", "tests ok",
+                 expect_ok=False)  # fencing
+        self.raw("task-status", "t1", "done", "--by", "ana",
+                 "--lease-token", claim["lease_token"],
+                 "--evidence", "tests ok", expect_ok=False)  # sin test-result
+        self.raw("task-status", "t1", "done", "--by", "ana",
+                 "--lease-token", claim["lease_token"],
+                 "--evidence", "tests FALLARON", expect_ok=False)
+        self.board("publish", "ana", "test-result", "rojo", "--task", "t1",
+                   "--confidence", "verified", "--meta", self.meta(
+                       command="pytest", exit_code=1, sha=SHA))
+        snap = self.board("snapshot", "--json")
+        rojo = [e for e in snap["recent_events"]
+                if e["type"] == "test-result"][0]
+        self.assertEqual(rojo["status"], "proposed")  # no nace verified
+        self.raw("task-status", "t1", "done", "--by", "ana",
+                 "--lease-token", claim["lease_token"],
+                 "--evidence", "tests ok", expect_ok=False)  # exit != 0
+        self.board("publish", "ana", "test-result", "incompleto",
+                   "--task", "t1", "--meta", self.meta(command="pytest"),
+                   expect_ok=False)
+        self.board("publish", "ana", "test-result", "verde", "--task", "t1",
+                   "--confidence", "verified", "--meta", self.meta(
+                       command="pytest", exit_code=0, sha=SHA))
+        out = self.raw("task-status", "t1", "done", "--by", "ana",
+                       "--lease-token", claim["lease_token"],
+                       "--evidence", "tests ok")
+        self.assertEqual(out["status"], "done")
+
+    # #13 zombie tras reclaim, heartbeat caducada, reservas liberadas
+    def test_zombie_no_cierra_tras_reclaim(self):
+        import sqlite3
+        self.board("task", "t1", "--title", "x", "--files", "src/ui/*")
+        claim = self.board("claim", "t1", "ana")
+        self.board("reserve", "ana", "--files", "src/ui/*", "--task", "t1")
+        con = sqlite3.connect(self.db)
+        con.execute("UPDATE tasks SET lease_expires_at="
+                    "'2000-01-01T00:00:00+00:00' WHERE id='t1'")
+        con.commit(); con.close()
+        hb = self.raw("heartbeat", "ana", "--token", claim["lease_token"])
+        self.assertEqual(hb["leases_renewed"], 0)
+        self.assertEqual(hb["expired_tasks"], ["t1"])
+        r = self.board("reclaim", "--by", "beto")
+        self.assertEqual(r["claimed"], ["t1"])
+        self.assertEqual(r["released_reservations"], 1)
+        # La reserva del muerto ya no bloquea al nuevo dueno.
+        self.board("reserve", "beto", "--files", "src/ui/main.kt",
+                   "--task", "t1")
+        self.board("publish", "beto", "test-result", "verde", "--task", "t1",
+                   "--meta", self.meta(command="pytest", exit_code=0,
+                                       sha=SHA))
+        self.raw("task-status", "t1", "done", "--by", "ana",
+                 "--lease-token", claim["lease_token"],
+                 "--evidence", "yo lo hice", expect_ok=False)  # zombie
+        out = self.raw("task-status", "t1", "done", "--by", "beto",
+                       "--lease-token", r["lease_tokens"]["t1"],
+                       "--evidence", "hecho")
+        self.assertEqual(out["status"], "done")
+
+    # #6 paridad no evadible
+    def test_paridad_refactorizar_no_evadible(self):
+        self.board("init", "--objective", "refactor",
+                   "--mode", "refactorizar")
+        self.board("task", "sinzona", "--title", "x")
+        self.board("claim", "sinzona", "ana")
+        self.board("task-status", "sinzona", "done", "--evidence", "ok",
+                   expect_ok=False)
+        self.board("task", "z1", "--title", "x", "--meta",
+                   self.meta(zone="a"))
+        self.board("claim", "z1", "ana")
+        self.board("task-status", "z1", "done", "--evidence", "ok",
+                   expect_ok=False)  # sin parity-result
+        self.board("publish", "ana", "parity-result", "roja", "--meta",
+                   self.meta(zone="a", green=False, old_remaining=0))
+        self.board("task-status", "z1", "done", "--evidence", "ok",
+                   expect_ok=False)  # en rojo aunque old=0
+        self.board("publish", "ana", "parity-result", "verde", "--meta",
+                   self.meta(zone="a", green=True, old_remaining=0,
+                             command="pytest -q"))
+        self.board("task-status", "z1", "done", "--evidence", "ok")
+        acts = [x["action"] for x in self.board("next-actions")["actions"]]
+        self.assertIn("tarea-sin-zona-paridad", acts)
+
+    # #9/#15/#22 tipos nuevos y puertas crear/auditar
+    def test_phase0_contract_integration_y_puertas(self):
+        self.board("init", "--objective", "nuevo", "--mode", "crear")
+        self.board("task", "t1", "--title", "implementar")
+        self.board("claim", "t1", "ana", expect_ok=False)  # sin phase0
+        self.board("publish", "ana", "phase0", "mal", "--meta",
+                   self.meta(scope="x"), expect_ok=False)
+        self.board("publish", "ana", "phase0", "fase 0", "--meta",
+                   self.meta(scope="x", decision="propio", kind="hibrido",
+                             options=["propio", "fork"], reuse=["lib"]))
+        self.board("claim", "t1", "ana")
+        self.board("publish", "ana", "contract", "api v1", "--meta",
+                   self.meta(interface="api", version="1",
+                             parties=["ana", "beto"], breaking=False))
+        self.board("publish", "ana", "contract", "mal", "--meta",
+                   self.meta(interface="api"), expect_ok=False)
+        self.board("publish", "ana", "integration", "merge", "--meta",
+                   self.meta(branch="feat", sha=SHA, state="merged"),
+                   expect_ok=False)  # merged exige merged_sha
+        self.board("publish", "ana", "integration", "merge", "--meta",
+                   self.meta(branch="feat", sha=SHA, state="merged",
+                             merged_sha=SHA))
+
+    def test_close_auditar_con_pending_bloquea_success(self):
+        self.board("init", "--objective", "auditar", "--mode", "auditar")
+        self.finding()
+        self.board("close", "--outcome", "success", expect_ok=False)
+        out = self.board("close", "--outcome", "abandoned",
+                         "--reason", "sin tiempo")
+        self.assertEqual(out["outcome"], "abandoned")
+        self.board("close", "--outcome", "success",
+                   expect_ok=False)  # re-cerrar sin --force
+
+    # #19 reservas solape/TTL/renovacion/visibilidad
+    def test_reservas_solape_ttl_y_heartbeat(self):
+        self.board("task", "t1", "--title", "x")
+        claim = self.board("claim", "t1", "ana")
+        r = self.board("reserve", "ana", "--files", "src/ui/*",
+                       "--task", "t1")
+        self.assertIsNotNone(r["expires_at"])  # TTL por defecto
+        self.board("reserve", "beto", "--files", "src/ui/*.kt",
+                   expect_ok=False)  # glob-glob
+        self.board("reserve", "beto", "--files", "./src/ui",
+                   expect_ok=False)  # directorio equivalente
+        self.board("reserve", "beto", "--files", "src/db/*.py")
+        self.board("reserve", "ana", "--files", "src/db/*.kt")  # no solapa
+        snap = self.board("snapshot")
+        self.assertIn("Reservas activas", snap)
+        self.assertIn("src/ui/*", snap)
+        import sqlite3
+        con = sqlite3.connect(self.db)
+        con.execute("UPDATE reservations SET expires_at="
+                    "'2999-01-01T00:00:00+00:00' WHERE owner='ana'")
+        con.commit(); con.close()
+        hb = self.raw("heartbeat", "ana", "--token", claim["lease_token"])
+        self.assertEqual(hb["leases_renewed"], 1)
+        self.assertGreaterEqual(hb["reservations_renewed"], 1)
+
+    # #8/#33 coste desconocido, precision denominador completo
+    def test_report_coste_desconocido_y_precision_total(self):
+        rep = self.board("report")
+        self.assertFalse(rep["cost_known"])
+        self.assertIsNone(rep["cost_totals"])
+        self.assertIsNone(rep["tokens_by_provider"])
+        self.assertIsNone(rep["cost_per_success"])
+        a = self.finding(summary="confirmado")
+        self.finding(summary="pendiente", location="b.py:2")
+        self.board("verdict", str(a["seq"]), "--by", "lider",
+                   "--status", "confirmed", "--final-severity", "alta",
+                   "--reason", "ok")
+        rep = self.board("report")
+        self.assertEqual(rep["audit_precision"]["total"], 2)
+        self.assertEqual(rep["audit_precision"]["precision"], 0.5)
+        self.assertEqual(rep["audit_precision"]["precision_decided"], 1.0)
+        self.assertEqual(rep["audit_precision"]["verdict_coverage"], 0.5)
+        self.assertGreaterEqual(rep["important_findings"], 2)
+        acts = [x["action"] for x in self.board("next-actions")["actions"]]
+        self.assertIn("coste-sin-registrar", acts)
+        self.assertIn("finding-sin-verdict", acts)
+
+    # P0 init/close auto-registro
+    def test_init_exige_modo_y_registra_nivel(self):
+        self.raw("init", "--objective", "sin modo", expect_ok=False)
+        out = self.board("init", "--objective", "con modo",
+                         "--mode", "investigar")
+        self.assertEqual(out["level"], "estandar")
+        self.assertTrue(out["run_id"])
+        self.board("close", "--outcome", "success",
+                   expect_ok=False)  # investigar sin claims con fuentes
+        out = self.board("close", "--outcome", "dissolved",
+                         "--reason", "no hacia falta equipo")
+        self.assertFalse(out["cost_known"])
+
+    # #23/#24/#25 migracion reconciliada, jlist seguro, downgrade
+    def test_migracion_reconcilia_mezcla_y_dato_corrupto(self):
+        import sqlite3
+        # Version mezclada: JSON dice db, normalizadas no; entrega critica
+        # perdida; last_seen sin heredar.
+        ev = self.board("publish", "lider", "discovery", "critica db",
+                        "--topics", "db", "--severity", "critical")
+        self.board("ack", "beto", str(ev["seq"]), "ajusto")
+        con = sqlite3.connect(self.db)
+        con.execute("UPDATE agents SET topics='[\"db\",\"ui\"]',"
+                    " last_seen_seq=7 WHERE name='ana'")
+        con.execute("DELETE FROM deliveries WHERE recipient='ana'")
+        con.commit(); con.close()
+        inbox = self.board("inbox", "ana")  # connect reconcilia
+        self.assertIn(ev["seq"], [i["event_seq"] for i in inbox])
+        con = sqlite3.connect(self.db)
+        seen = con.execute("SELECT last_seen_seq FROM agent_seen"
+                           " WHERE agent='ana' AND namespace=''").fetchone()
+        topics = {r[0] for r in con.execute(
+            "SELECT topic FROM agent_topics WHERE agent='ana'")}
+        version = con.execute("PRAGMA user_version").fetchone()[0]
+        con.close()
+        self.assertEqual(seen[0], 7)
+        self.assertEqual(topics, {"db", "ui"})
+        self.assertEqual(version, 2)
+        # topics string JSON no se trocea; invalido no brickea
+        con = sqlite3.connect(self.db)
+        con.execute("UPDATE agents SET topics='\"ui\"' WHERE name='ana'")
+        con.execute("UPDATE agents SET topics='no-json' WHERE name='beto'")
+        con.commit(); con.close()
+        self.board("snapshot", "--json")
+        con = sqlite3.connect(self.db)
+        ana_topics = con.execute("SELECT topics FROM agents"
+                                 " WHERE name='ana'").fetchone()[0]
+        con.execute("PRAGMA user_version=99")
+        con.commit(); con.close()
+        # Union reconciliada: el string "ui" no se trocea ni borra lo demas
+        self.assertEqual(json.loads(ana_topics), ["db", "ui"])
+        r = self.raw("snapshot", expect_ok=False)
+        self.assertIn("version futura", r.stdout + r.stderr)
+
+    # #27 backup/restore/integrity, vaciada no renace, corrupta limpia
+    def test_backup_restore_integrity_y_vaciada(self):
+        self.board("publish", "lider", "decision", "antes",
+                   "--confidence", "verified")
+        backup = os.path.join(self.dir, "backup.db")
+        out = self.board("backup", backup)
+        self.assertTrue(out["sha256"])
+        self.board("backup", backup, expect_ok=False)  # ya existe
+        integ = self.board("integrity")
+        self.assertTrue(integ["ok"])
+        self.assertEqual(integ["user_version"], 2)
+        self.board("publish", "lider", "decision", "despues",
+                   "--confidence", "verified")
+        self.board("restore", backup, expect_ok=False)  # exige --yes
+        mal = os.path.join(self.dir, "mal.db")
+        with open(mal, "wb") as f:
+            f.write(b"esto no es sqlite" * 10)
+        self.board("restore", mal, "--yes", expect_ok=False)
+        self.assertEqual(self.board("snapshot", "--json")["version"], 2)
+        out = self.board("restore", backup, "--yes")
+        self.assertTrue(out["integrity"]["ok"])
+        self.assertEqual(self.board("snapshot", "--json")["version"], 1)
+        # Borrada con marcador: no renace en silencio
+        for suffix in ("", "-wal", "-shm"):
+            if os.path.exists(self.db + suffix):
+                os.unlink(self.db + suffix)
+        r = self.raw("snapshot", expect_ok=False)
+        self.assertIn("no se recrea en silencio", r.stdout + r.stderr)
+        out = self.board("init", "--objective", "nueva", "--mode", "crear")
+        self.assertTrue(out["recreated"])
+
+    def test_db_corrupta_error_limpio_sin_traceback(self):
+        otra = os.path.join(self.dir, "corrupta.db")
+        with open(otra, "wb") as f:
+            f.write(os.urandom(2048))
+        r = subprocess.run([sys.executable, BOARD, "--db", otra, "snapshot"],
+                           capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
+
+    # #16/#32 busy: publish espera/reintenta y no pierde el evento
+    def test_publish_con_lock_ocupado_no_pierde_evento(self):
+        import sqlite3
+        import threading
+        con = sqlite3.connect(self.db, isolation_level=None,
+                              check_same_thread=False)
+        con.execute("BEGIN IMMEDIATE")
+        con.execute("UPDATE run SET repo='x' WHERE id=1")
+
+        def release():
+            import time
+            time.sleep(0.6)
+            con.execute("COMMIT")
+            con.close()
+        t = threading.Thread(target=release)
+        t.start()
+        ev = self.board("publish", "lider", "discovery", "bajo lock",
+                        "--topics", "ui", "--severity", "important")
+        t.join()
+        self.assertIn("ana", ev["delivered_to"])
+
+    def test_matching_directo_modulo(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("boardmod2", BOARD)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        self.assertTrue(mod.patterns_overlap("src/ui/*", "src/ui/*.kt"))
+        self.assertFalse(mod.patterns_overlap("src/ui/*", "src/db/*"))
+        self.assertFalse(mod.patterns_overlap("src/*.kt", "src/*.py"))
+        self.assertTrue(mod.patterns_overlap("src/**", "src/a/b.kt"))
+        self.assertTrue(mod.patterns_overlap("./src/ui", "src/ui/main.kt"))
+        self.assertFalse(mod.pattern_match("src/ui/main.kt", "src/ui/*"))
+        self.assertEqual(mod.jlist('"ui"'), ["ui"])
+        self.assertEqual(mod.jlist("basura"), [])
+
+if __name__ == "__main__":
+    unittest.main()

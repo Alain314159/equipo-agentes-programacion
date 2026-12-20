@@ -220,20 +220,17 @@ class SoloLecturaTest(unittest.TestCase):
                     ["true"], escribibles=[malo], red=True)
 
     def test_contencion_raiz_permitida(self):
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory() as d, \
+                tempfile.TemporaryDirectory() as otro:
             lab = os.path.join(d, "lab"); os.makedirs(lab)
-            otro = tempfile.mkdtemp()
-            try:
-                with self.assertRaises(SystemExit):
-                    enjambre.comando_solo_lectura(
-                        ["true"], escribibles=[otro], red=True,
-                        raiz_permitida=d)
-                cmd = enjambre.comando_solo_lectura(
-                    ["true"], escribibles=[lab], red=True,
+            with self.assertRaises(SystemExit):
+                enjambre.comando_solo_lectura(
+                    ["true"], escribibles=[otro], red=True,
                     raiz_permitida=d)
-                self.assertIn(lab, cmd)
-            finally:
-                shutil.rmtree(otro, ignore_errors=True)
+            cmd = enjambre.comando_solo_lectura(
+                ["true"], escribibles=[lab], red=True,
+                raiz_permitida=d)
+            self.assertIn(lab, cmd)
 
     def test_argv_texto_rechazado(self):
         with self.assertRaises(SystemExit):

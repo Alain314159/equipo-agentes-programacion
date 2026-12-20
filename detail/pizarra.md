@@ -21,7 +21,11 @@ sigue igual. Rotacion solo lider —un coordinador no-lider no rota
 ni ingiere—: `agent <nombre> --role <rol> --rotate-token --by
 <lider> --by-token <token-lider>` (si el lider tiene hash, sin
 `--by-token` falla); auto-rotacion solo lider con su token vigente.
-Residual: mismo uid puede leer briefs ajenos o la db; integridad de
+Camino manual sin launch: el coordinador se registra con
+`--mint-token` y registra a cada agente con `--by <lider>
+--by-token <token>` (acuña y entrega una vez, solo para su
+prompt); agente sin token sale en `next-actions` como
+`agente-sin-token`. Residual: mismo uid puede leer briefs ajenos o la db; integridad de
 proceso, no frontera OS. Re-registro/promocion quedan avisados
 (`warning`); cambiar a otro exige `--by` lider autenticado. El
 `lease_token` nunca se revela por nombre ni `token_hash` en salidas.

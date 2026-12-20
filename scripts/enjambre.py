@@ -2052,17 +2052,21 @@ def _brief(p, a_, info, db_abs, coord, agent_token=None):
                              es_coordinador=es_coord,
                              equipo=len(p.get("agents") or []) >= 2)
     cierre = (
+        # 632: sin --by (auto-reactivacion; --by uno mismo con
+        # status done era circular y fallaba). Comandos entre
+        # backticks, ejecutables literales tras definir B.
         f"Cierre (solo tu, coordinador): si quedaste done, "
-        f"$B agent-status {coord} active --by {coord} y luego "
-        "$B close "
+        f"`$B agent-status {coord} active` y luego "
+        "`$B close "
         "--outcome success "
         "--report-resultado hecho --report-evidencia tests "
         f"--report-pendiente ninguno --agent {coord} "
         "--input-tokens <total-del-run> --output-tokens "
-        "<total-del-run> (o --cost-unknown-reason motivo si no "
-        "hay coste registrado; el total sale de $B report; "
-        "en auditar/seguridad sin findings anade "
-        "--report-coverage '<zonas revisadas>'). "
+        "<total-del-run>` (o sustituye los tokens por "
+        "--cost-unknown-reason motivo si no hay coste "
+        "registrado; el total sale de $B report; en "
+        "auditar/seguridad sin findings anade al comando "
+        "`--report-coverage '<zonas revisadas>'`). "
         "Sin informe/ack/coste no hay success.\n"
         if es_coord else
         f"Cierre: lo hace solo el coordinador {coord}; tu no "
@@ -2099,6 +2103,14 @@ def _brief(p, a_, info, db_abs, coord, agent_token=None):
            "o bloquean y ack-all para el resto. Sin ack el cierre "
            "success queda bloqueado en codigo.\n"
            f"SUPUESTOS: {supuestos}\n"
+           "LIVENESS: reclama al empezar; publish y ack/ack-all "
+           "renuevan tu heartbeat y el lease de tu tarea viva "
+           "(15 min) sin comando extra. Si trabajas sin publicar "
+           "mas de ~10 min, `$B heartbeat <tu-nombre> --token "
+           "<lease_token>`; si el lease caduca no resucita con "
+           "heartbeat: recupera con `$B claim <tarea> <tu-nombre>` "
+           "(o el coordinador `$B reclaim --task <tarea> --by "
+           "<agente>`) y guarda el lease_token nuevo.\n"
            f'Comandos (bash literal): B="python3 {shlex.quote(BOARD)} '
            f'--db {shlex.quote(db_abs)}"; reclama '
            f"$B claim <tarea> {a_['name']} (guarda lease_token); reserva "
@@ -2482,12 +2494,34 @@ def launch(p, db, out, plan_dir=None):
             os.unlink(lock_ruta)
         except OSError:
             pass
+    # 575: backup automatico de la pizarra recien lanzada
+    # (<db>.bak-auto-launch-*, rotacion 3). Un fallo se
+    # declara en el retorno, no deshace el launch.
+    backup_info = {}
+    try:
+        import datetime as _dt
+        stamp = _dt.datetime.now(_dt.timezone.utc).strftime(
+            "%Y%m%dT%H%M%S")
+        dest = (f"{db_abs}.bak-auto-launch-{stamp}-"
+                f"{secrets.token_hex(3)}")
+        board(db_abs, "backup", dest)
+        backup_info["backup"] = dest
+        import glob as _glob
+        autos = sorted(_glob.glob(db_abs + ".bak-auto-*"),
+                       key=lambda f: os.path.getmtime(f)
+                       if os.path.exists(f) else 0)
+        for old in autos[:-3]:
+            with contextlib.suppress(OSError):
+                os.unlink(old)
+    except Exception as e:  # noqa: BLE001 - declarado
+        backup_info["backup_error"] = str(e)[:500]
     return {"db": db_abs,
             "briefs": destinos,
             "agents": len(p["agents"]), "tasks": len(p["tasks"]),
             "arranque_bytes": arranque,
             "presupuesto_bytes": presupuesto,
-            "avisos_presupuesto": avisos_presupuesto}
+            "avisos_presupuesto": avisos_presupuesto,
+            **backup_info}
 
 
 
@@ -2497,7 +2531,13 @@ def ingest_usage(db, path, by, by_token=None):
     idempotente por session (reingerir el mismo fichero no duplica;
     misma session con otros valores = error de esa fila). El agente
     no conoce sus tokens: esto lo alimenta el runtime/coordinador,
-    nunca se inventa un numero."""
+    nunca se inventa un numero. Limite de fuente (570): el
+    conector Gemini externo imprime solo texto y descarta
+    usageMetadata (fuera de este repo); gemini_worker ya parsea
+    usageMetadata si recibe el JSON completo, y para agentes
+    Muse no hay exportador de usage del runtime: hasta que la
+    fuente emita JSONL, el coste se declara desconocido con
+    motivo, no se fabrica."""
     inserted = duplicates = 0
     errors = []
     with open(path, encoding="utf-8") as fh:
@@ -2527,9 +2567,12 @@ def ingest_usage(db, path, by, by_token=None):
             tin = _tok("input", "input_tokens", "prompt_tokens")
             tout = _tok("output", "output_tokens", "completion_tokens")
             usd = row.get("usd", row.get("cost_usd", 0)) or 0
-            if isinstance(usd, bool) or not isinstance(usd, (int, float)) \
+            if isinstance(usd, bool) \
+                    or not isinstance(usd, (int, float)) \
+                    or usd != usd or usd in (float("inf"),
+                                             float("-inf")) \
                     or usd < 0:
-                raise ValueError("usd numero >=0")
+                raise ValueError("usd numero finito >=0")
             session = row.get("session") or row.get("idempotency_key")
             if not _es_str(session) or not session.strip():
                 raise ValueError("session (o idempotency_key)"
@@ -2545,6 +2588,9 @@ def ingest_usage(db, path, by, by_token=None):
             for campo, flag in (("provider", "--provider"),
                                 ("model", "--model"),
                                 ("phase", "--phase")):
+                if campo in row and row[campo] is not None \
+                        and not _es_str(row[campo]):
+                    raise ValueError(f"{campo} debe ser texto")
                 if _es_str(row.get(campo)) and row[campo].strip():
                     args.append(f"{flag}={row[campo].strip()}")
             res = board(db, *args)
@@ -2552,7 +2598,11 @@ def ingest_usage(db, path, by, by_token=None):
                 duplicates += 1
             else:
                 inserted += 1
-        except Exception as e:  # fila mala no tumba el resto
+        except (Exception, SystemExit) as e:
+            # 630: fila mala (incluida la que board rechaza con
+            # SystemExit: conflicto de session, coste cero,
+            # agente/tarea inexistente, --by no lider) no tumba
+            # el resto: se recoge por linea y se sigue.
             errors.append({"line": n, "error": str(e)[:500]})
     return {"ok": not errors, "inserted": inserted,
             "duplicates": duplicates, "errors": errors}
@@ -2561,7 +2611,8 @@ def ingest_usage(db, path, by, by_token=None):
 # Avisos legítimos: no bloquean un success ya cerrado con informe.
 ADVISORY = {"impuesto-coordinacion", "placement-caducado",
             "reserva-caducada", "stuck-repeated", "stuck-many-events",
-            "coste-cobertura-parcial"}
+            "coste-cobertura-parcial", "agente-sin-tarea",
+            "agente-sin-token"}
 ADVISORY_TRAS_SUCCESS = {"approval-caducada", "finding-uncertain",
                          "stuck-no-heartbeat"}
 
@@ -2578,13 +2629,21 @@ def verify(db):
         rep = {}
     success = rep.get("outcome") == "success"
     cov = rep.get("cost_coverage") or {}
-    if cov.get("tasks_without_cost_or_reason"):
+    if cov.get("tasks_without_cost_or_reason") or (
+            cov.get("tasks_done")
+            and (cov.get("tasks_pct") or 0) < 100):
+        # 633: advisory visible aunque todo este declarado o el
+        # total de close cubra el run: tasks_pct manda.
         advisories.append({
             "action": "coste-cobertura-parcial",
             "tasks_pct": cov.get("tasks_pct"),
             "agents_pct": cov.get("agents_pct"),
-            "detail": "cobertura de coste <100%: tareas done sin"
-                      " usage ni motivo declarado"})
+            "tasks_cost_unknown_declared":
+                cov.get("tasks_cost_unknown_declared"),
+            "detail": "cobertura de coste por tarea <100%: usage"
+                      " no atribuido a todas las tareas done"
+                      " (declarado desconocido o total de close"
+                      " sin atribucion)"})
     if not isinstance(na, dict) or not isinstance(na.get("actions"), list):
         blockers.append({"action": "next-actions-no-json",
                          "detail": "next-actions no es JSON con actions"})

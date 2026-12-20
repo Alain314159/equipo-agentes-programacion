@@ -68,6 +68,21 @@ atribuye al dueno en silencio. `B report`: `cost_coverage` y aviso
 `coste-cobertura-parcial`; Gemini sin `usageMetadata` ->
 `usage=null`, no se inventa. Rotacion (solo lider, con su token):
 `B agent <nombre> --role <rol> --rotate-token --by <lider> --by-token <token-lider>`.
+Camino manual sin launch: el coordinador se registra con
+`--mint-token` y registra a cada agente con
+`B agent <nombre> --role <rol> --by <lider> --by-token <token>`
+(la pizarra acuña el token del agente y lo entrega una sola vez
+en esa salida: pasarlo solo en su prompt); agente nuevo sin
+token avisa al registrar y sale en `next-actions`
+(`agente-sin-token`). Fuente de coste: el conector Gemini
+externo imprime solo texto y descarta `usageMetadata` (fuera
+del repo; `gemini_worker` ya lo parsea si recibe el JSON) y
+Muse no expone exportador de usage al coordinador: sin
+JSONL de la fuente el coste es desconocido declarado con
+motivo, nunca inventado. Liveness: publish/ack renuevan
+heartbeat y lease de la tarea viva; agente nuevo no hereda
+important historicos ya ack-eados (solo critical o important
+sin ack de nadie).
 Tras `close` no se muta la pizarra
 (publish/task/agent/cost/claim/ack... rechazados): run nuevo solo con
 `init --force-new` explicito (init nunca pisa un run activo/cerrado;

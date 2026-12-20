@@ -202,7 +202,7 @@ class SoloLecturaTest(unittest.TestCase):
                 "    print('proc bloqueado', e.errno)\n")
             cmd = enjambre.comando_solo_lectura(
                 ["python3", "-c", codigo], escribibles=[lab],
-                permitir_red_sin_aislar=True)
+                raiz_permitida=d, permitir_red_sin_aislar=True)
             r = subprocess.run(cmd, capture_output=True, text=True,
                                timeout=30)
             self.assertEqual(r.returncode, 0, r.stderr)

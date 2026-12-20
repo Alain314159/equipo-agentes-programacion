@@ -530,8 +530,9 @@ class ValidacionDeterministaTest(unittest.TestCase):
 
     def test_board_task_secciones(self):
         self.assertTrue(gw.validate_board_task(
-            "1) riesgos: x\n2) casos borde: y\n"
-            "3) sugerencia: z")["valido"])
+            "1) riesgos: pierde estado\n"
+            "2) casos borde: entrada vacia\n"
+            "3) sugerencia: guardar estado")["valido"])
         self.assertFalse(gw.validate_board_task("riesgos: x")["valido"])
 
     def test_edge_cases_conteos(self):
@@ -589,11 +590,13 @@ class ValidacionDeterministaTest(unittest.TestCase):
         rels = {"src/app.py"}
         texto = ("# Mapa del proyecto: x\n## Que es\n"
                  "- [hecho] es una app — evidencia: `src/app.py`\n"
-                 "## Modulos y responsabilidades\n"
-                 "## Puntos de entrada\n## Flujos principales\n"
-                 "## Donde tocar para cambios tipicos\n"
-                 "## Riesgos y zonas fragiles\n## Autoauditoria\n"
-                 "## Checklist de completitud\n")
+                 "## Modulos y responsabilidades\nmodulo principal\n"
+                 "## Puntos de entrada\nentrada principal\n"
+                 "## Flujos principales\nflujo de arranque\n"
+                 "## Donde tocar para cambios tipicos\nmodulo\n"
+                 "## Riesgos y zonas fragiles\nzona fragil\n"
+                 "## Autoauditoria\nsin correcciones\n"
+                 "## Checklist de completitud\ncubierto\n")
         self.assertTrue(gw.validate_project_map(texto, rels)["valido"])
         sin_ev = texto.replace(" — evidencia: `src/app.py`", "")
         self.assertFalse(gw.validate_project_map(sin_ev, rels)["valido"])

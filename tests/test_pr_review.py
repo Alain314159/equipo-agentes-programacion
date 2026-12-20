@@ -48,8 +48,12 @@ class ValidTest(unittest.TestCase):
         self.assertIsNone(pr.valid_finding(finding(file="Z.kt"), ["A.kt"]))
 
     def test_accepts_basename(self):
-        v = pr.valid_finding(finding(file="x/A.kt"), ["src/A.kt"])
+        # Basename pelado inequivoco si; prefijo ajeno no (583).
+        v = pr.valid_finding(finding(file="A.kt"), ["src/A.kt"])
         self.assertEqual(v["line"], 10)
+        self.assertEqual(v["file"], "src/A.kt")
+        self.assertIsNone(
+            pr.valid_finding(finding(file="x/A.kt"), ["src/A.kt"]))
 
 
 class EnclosingTest(unittest.TestCase):

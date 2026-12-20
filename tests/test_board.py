@@ -897,8 +897,9 @@ class BoardMaxTest(BoardBase, unittest.TestCase):
         self.board("init", "--objective", "x", "--mode", "crear", "--force-new")
         self.board("agent", "gemini", "--role", "externo")
         self.board("publish", "lider", "phase0", "fase 0", "--meta",
-                   self.meta(scope="x", decision="propio", kind="hibrido",
-                             options=["propio", "comprar"], reuse=["base"]))
+                   self.meta(scope="crear cosa nueva", decision="propio",
+                             kind="hibrido", options=["propio", "comprar"],
+                             reuse=["base"]))
         self.board("task", "t1", "--title", "x")
         self.board("claim", "t1", "ana")
         self.board("cost", "t1", "--input-tokens", "1000",
@@ -1180,8 +1181,9 @@ class BoardAtaqueTest(BoardHarness, unittest.TestCase):
         self.board("publish", "ana", "phase0", "mal", "--meta",
                    self.meta(scope="x"), expect_ok=False)
         self.board("publish", "ana", "phase0", "fase 0", "--meta",
-                   self.meta(scope="x", decision="propio", kind="hibrido",
-                             options=["propio", "fork"], reuse=["lib"]))
+                   self.meta(scope="crear cosa nueva", decision="propio",
+                             kind="hibrido", options=["propio", "fork"],
+                             reuse=["lib"]))
         self.board("claim", "t1", "ana")
         self.board("publish", "ana", "contract", "api v1", "--meta",
                    self.meta(interface="api", version="1",

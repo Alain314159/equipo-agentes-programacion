@@ -519,24 +519,37 @@ def _norm_word(s):
     return _skeleton(s)
 
 
+# Leet/lookalike solo-identidad (539): no se aplica al esqueleto
+# general (roles/evidencia), solo al nombre de agente.
+_AGENT_LEET = {"4": "a", "@": "a", "3": "e", "0": "o", "1": "l",
+               "5": "s", "$": "s", "7": "t", "8": "b", "|": "l",
+               "!": "l", "ł": "l", "ᶏ": "a", "ʌ": "a",
+               "ꮁ": "l", "Ꮁ": "l"}
+
+
 def norm_agent(name):
     """Identidad de agente: esqueleto confundeable completo. ' ANA ',
     'ána', 'аna' (cirilica), small-cap, cherokee, armenio y 'ana'
     con invisibles (ZW/VS/hangul/braille/CGJ) son el mismo agente.
     Un nombre legitimo con acento funciona igual siempre: se
     registra una vez y se encuentra con o sin tilde.
-    I/l/1 (468): plegar i<->l en todo el nombre fusionaria agentes
-    legitimos distintos ('lia'/'iia' ya fusionan por la inicial,
-    pero 'alia'/'aiia' no); se pliega solo la inicial i/l/1->l
-    ('Iider'/'1ider' = 'lider', 'ivan' = 'lvan': colision aceptada
-    y documentada) y los digitos lookalike en cualquier posicion
-    1->i, 0->o, |->i ('l1der' = 'lider', 'bet0' = 'beto'; 'ana1' =
-    'anai'). Residual: i/l intercambiados en posicion interna."""
-    t = _skeleton(name, keep_enye=True)
-    t = t.replace("1", "i").replace("0", "o").replace("|", "i")
-    if t[:1] in ("i", "l"):
-        t = "l" + t[1:]
-    return t
+    Default-deny (539): los separadores/puntuacion no distinguen
+    ('ana.'='a-na'='ana', 'ana-maria'='anamaria'), el leet se pliega
+    (4/@->a, 3->e, 0->o, 1->l, 5/$->s, 7->t, 8->b, ł->l) y e/i/l se
+    pliegan en TODA posicion ('llder'='l3der'='lid3r'='lider',
+    'aiicia'='alicia': con 3->e, l3der y lid3r solo fusionan ambos
+    si e/i/l son un mismo esqueleto).
+    Colision aceptada fail-closed y documentada: dos agentes cuyos
+    nombres solo difieran en e/i/l, separadores o leet son el mismo
+    agente ('alia'='aiia', 'beto'='bito'); los nombres deben diferir
+    en esqueleto. La ñ sigue siendo letra propia (niño != nino)."""
+    # Pre-mapeo: el esqueleto general pliega ʌ->v y cherokee a su
+    # mayuscula; en identidad esos glifos se leen a/l (539).
+    raw = "".join(_AGENT_LEET.get(c, c) for c in str(name or ""))
+    t = _skeleton(raw, keep_enye=True)
+    t = "".join(_AGENT_LEET.get(c, c) for c in t)
+    t = t.replace("i", "l").replace("e", "l")
+    return "".join(c for c in t if c.isalnum())
 
 
 def _visible_text(s):
@@ -614,6 +627,50 @@ def _clean_text(v, minimum=2):
         return False
     if len(core) >= 2 and len(set(core)) == 1:
         return False
+    # Placeholder semantico autorreferente (543): el relleno que se
+    # declara relleno ('texto de relleno aqui', 'esto es una prueba',
+    # 'sin contenido real', 'filler text'). Solo bloquea si las
+    # frases de relleno cubren >= mitad de los tokens: un texto real
+    # largo que las menciona una vez ('prueba de concepto en VM',
+    # 'ejemplo de uso del canal') no se bloquea.
+    filler_phrases = (
+        ("texto", "de", "relleno"), ("esto", "es", "relleno"),
+        ("es", "relleno"), ("relleno", "total"),
+        ("relleno", "para", "completar"), ("sin", "contenido"),
+        ("sin", "texto"), ("nada", "que", "decir"),
+        ("esto", "es", "una", "prueba"), ("esto", "es", "un", "ejemplo"),
+        ("esto", "es", "una", "ejemplo"), ("esto", "es", "un", "prueba"),
+        ("contenido", "de", "prueba"), ("texto", "de", "prueba"),
+        ("texto", "de", "ejemplo"), ("palabras", "sin", "sentido"),
+        ("texto", "sin", "sentido"), ("contenido", "sin", "sentido"),
+        ("cualquier", "cosa"), ("completar", "el", "campo"),
+        ("no", "hay", "contenido"), ("texto", "aqui"),
+        ("contenido", "aqui"), ("escribe", "aqui"),
+        ("escribir", "aqui"), ("filler", "text"),
+        ("placeholder", "text"), ("dummy", "text"),
+        ("this", "is", "filler"), ("this", "is", "a", "test"),
+        ("this", "is", "an", "example"), ("nothing", "to", "say"),
+        ("no", "real", "content"), ("insert", "text"),
+        ("your", "text", "here"), ("text", "here"))
+    covered = set()
+    for phrase in filler_phrases:
+        n = len(phrase)
+        for i in range(len(bare) - n + 1):
+            if tuple(bare[i:i + n]) == phrase:
+                covered.update(range(i, i + n))
+    # Token suelto de relleno tambien cubre ('relleno' a secas).
+    covered.update(i for i, tok in enumerate(bare)
+                   if tok in ("relleno", "filler", "placeholder"))
+    if covered and len(covered) * 2 >= len(bare):
+        return False
+    # Secuencia alfabetica ('abcd efgh ijkl', 'abc def ghi'): la
+    # concatenacion de tokens alfa es tramo del alfabeto (o inverso).
+    if all(tok.isalpha() for tok in bare):
+        joined = "".join(bare)
+        alphabet = "abcdefghijklmnopqrstuvwxyz"
+        if len(joined) >= 4 and (joined in alphabet
+                                 or joined in alphabet[::-1]):
+            return False
     if minimum >= 10:
         letter_tokens = {tok for tok in tokens
                          if any(c.isalpha() for c in tok)}
@@ -624,25 +681,53 @@ def _clean_text(v, minimum=2):
     return True
 
 
-_TRACKING_PARAMS = {"fbclid", "gclid", "dclid", "msclkid", "mc_cid",
-                    "mc_eid", "igshid", "ref", "ref_src", "referrer",
-                    "spm", "_ga", "amp", "output", "cache", "_"}
-# Parametros de version: solo se ignoran con valor numerico/de
-# version ('?v=2'); '?v=abc123' puede ser el id del recurso
-# (video) y distingue fuentes.
+# Query default-deny (542): solo sobreviven parametros
+# identificadores del recurso; presentacion/sesion/cache/tracking/
+# idioma/formato (format=amp, lang, sessionid, token, cachebust...)
+# se descartan por defecto, no por lista. 'v'/'version' solo
+# identifican con valor no numerico ('?v=abc123' video; '?v=2' es
+# version de presentacion).
+_ID_PARAMS = {"id", "page", "pag", "p", "doi", "pmid", "pmcid",
+              "arxiv", "isbn", "issn", "slug", "article", "post",
+              "doc", "document", "paper", "item", "product", "sku",
+              "name", "title", "key", "refid", "objectid"}
 _VERSION_PARAMS = {"v", "version", "ver", "_v", "rev"}
+# Subdominios de presentacion/idioma/cdn/api (542): no son otra raiz.
+_PRESENTATION_SUBDOMAINS = {"www", "m", "amp", "mobile", "cdn",
+                            "api", "static", "assets", "media",
+                            "img", "images"}
+# Extension de documento/formato del mismo recurso (542).
+_DOC_EXTENSIONS = (".html", ".htm", ".shtml", ".xhtml", ".php",
+                   ".asp", ".aspx", ".jsp", ".jspx", ".cfm", ".pdf",
+                   ".amp", ".xml", ".json", ".txt", ".md")
+
+
+def _is_identifier_param(key, value):
+    lk = key.casefold().replace("-", "_")
+    compact = lk.replace("_", "")
+    if lk in _VERSION_PARAMS:
+        return not re.fullmatch(r"\d+(\.\d+)*", value.strip())
+    # *_id identifica el recurso, salvo ids de sesion/cache/tracking
+    # ('session_id', 'click_id' no son el paper).
+    if any(w in compact for w in ("session", "token", "cache",
+                                  "track", "click", "visitor",
+                                  "device", "auth", "csrf", "nonce")):
+        return False
+    return lk in _ID_PARAMS or lk.endswith("_id")
 
 
 def norm_url(url):
     """URL normalizada para identidad de placement/source (raiz):
-    http=https, subdominios www/m/amp/mobile fuera, host y path en
+    http=https, userinfo fuera, subdominios de presentacion/idioma
+    (www/m/amp/mobile/cdn/api/es/en/locale) fuera, host y path en
     minusculas (paths que solo difieren en caso cuentan como la
     misma raiz: direccion conservadora para independencia, aunque
     un servidor case-sensitive podria servir dos cosas), puerto por
     defecto y fragmento fuera, dot-segments y barras dobles
-    resueltos, sufijos .html/.htm/index y segmento /amp final
-    fuera, query ordenada sin tracking (utm_*, fbclid, ref...) ni
-    version numerica (?v=2). Dos papers distintos del mismo
+    resueltos, ;params de path (;jsessionid) fuera, segmento amp
+    fuera, extension de documento (.php/.aspx/.jsp/.pdf/.html...)
+    e index fuera, query default-deny salvo identificadores
+    (id/page/v no numerica...). Dos papers distintos del mismo
     dominio (/paper-a, /paper-b, ?id=1/?id=2) siguen siendo 2."""
     if not isinstance(url, str):
         return ""
@@ -656,35 +741,37 @@ def norm_url(url):
     host = (parts.hostname or "").casefold().rstrip(".")
     if not scheme or not host:
         return u.casefold()
-    changed = True
-    while changed:
-        changed = False
-        for prefix in ("www.", "m.", "amp.", "mobile."):
-            if host.startswith(prefix) and "." in host[len(prefix):]:
-                host = host[len(prefix):]
-                changed = True
+    while "." in host:
+        label, rest = host.split(".", 1)
+        if "." not in rest:
+            break
+        if (label in _PRESENTATION_SUBDOMAINS
+                or re.fullmatch(r"(?:cdn|api|www|static|assets|media)\d+",
+                                label)
+                or re.fullmatch(r"[a-z]{2}(?:-[a-z]{2})?", label)):
+            host = rest
+        else:
+            break
     if scheme in ("http", "https"):
         scheme = "https"
         if port in (80, 443):
             port = None
+    # userinfo nunca distingue la raiz (542).
     netloc = host + (f":{port}" if port else "")
-    if parts.username:
-        netloc = parts.username + "@" + netloc
     raw_path = urllib.parse.unquote(parts.path or "/").casefold()
     segments = []
     for seg in raw_path.split("/"):
-        if seg in ("", "."):
+        seg = seg.split(";", 1)[0]
+        if seg in ("", ".", "amp"):
             continue
         if seg == "..":
             if segments:
                 segments.pop()
             continue
         segments.append(seg)
-    if segments and segments[-1] == "amp":
-        segments.pop()
     if segments:
         last = segments[-1]
-        for suffix in (".html", ".htm", ".shtml", ".xhtml"):
+        for suffix in _DOC_EXTENSIONS:
             if last.endswith(suffix) and len(last) > len(suffix):
                 last = last[:-len(suffix)]
                 break
@@ -693,17 +780,10 @@ def norm_url(url):
         else:
             segments[-1] = last
     path = "/" + "/".join(segments) if segments else "/"
-    kept = []
-    for k, v in urllib.parse.parse_qsl(parts.query,
-                                       keep_blank_values=True):
-        lk = k.casefold()
-        if lk == "utm" or lk.startswith("utm_") \
-                or lk in _TRACKING_PARAMS:
-            continue
-        if lk in _VERSION_PARAMS and re.fullmatch(
-                r"\d+(\.\d+)*", v.strip()):
-            continue
-        kept.append((lk, v))
+    kept = [(k.casefold(), v)
+            for k, v in urllib.parse.parse_qsl(
+                parts.query, keep_blank_values=True)
+            if _is_identifier_param(k, v)]
     query = urllib.parse.urlencode(sorted(kept))
     return urllib.parse.urlunsplit((scheme, netloc, path, query, ""))
 
@@ -1065,8 +1145,18 @@ def patterns_overlap(p1, p2):
         b = b + "/**"
     ta, tb = _glob_tokens(a), _glob_tokens(b)
     # Patron legado enorme ya guardado: conservador (conflicto) en
-    # vez de explotar; los nuevos se acotan al validar.
-    if len(ta) > 512 or len(tb) > 512:
+    # vez de explotar (527); los nuevos se acotan al validar
+    # (8 estrellas/256 chars), asi que fuera de cotas no se exige
+    # exactitud: >32 estrellas, o >8 estrellas con >160 tokens, o
+    # >512 tokens = True conservador, nunca falso negativo.
+    def _stars(toks):
+        return sum(1 for tok in toks if tok[0] in (
+            "star", "globstar", "globstar_slash", "slash_globstar",
+            "globstar_slash_mid", "slash_globstar_mid"))
+    if (_stars(ta) > 32 or _stars(tb) > 32
+            or (_stars(ta) > 8 and len(ta) > 160)
+            or (_stars(tb) > 8 and len(tb) > 160)
+            or len(ta) > 512 or len(tb) > 512):
         return True
     reps = {"/"}
     for tok in ta + tb:
@@ -1127,7 +1217,7 @@ def patterns_overlap(p1, p2):
     start = (closure(1, ea[0], ea[1]), closure(1, eb[0], eb[1]))
     accept_a, accept_b = 1 << len(ta), 1 << len(tb)
     seen, stack = {start}, [start]
-    budget = 60000
+    budget = 12000
     while stack:
         sa, sb = stack.pop()
         if sa & accept_a and sb & accept_b:
@@ -1548,38 +1638,56 @@ def _migrate(db):
         _assign_legacy_run(db, run["run_id"], run["created_at"])
         if not jlist(run["modes_visited"]):
             # Legado 791e8f0 sin modes_visited: reconstruir desde
-            # los mode-change historicos (from del primero + to de
-            # cada uno + vigente), no solo el modo final. Un
-            # mode-change sin nivel conserva el vigente (478): se
-            # resuelve hacia atras desde el nivel final del run,
-            # no se asume estandar perdiendo el tramo profundo.
+            # los mode-change DEL RUN VIGENTE (525: filtrar run_id,
+            # un run anterior no contamina), no solo el modo final.
+            # Niveles: nodos from/to en cadena; 'to' sin nivel =
+            # nivel sin cambio (igualdad entre nodos), niveles
+            # explicitos y el final del run fijan su componente, y
+            # un componente desconocido (from sin nivel + to con
+            # nivel) es profundo conservador, nunca estandar
+            # inventado perdiendo el tramo profundo (478/525).
             changes = []
             for e in db.execute(
                     "SELECT meta FROM events WHERE type='mode-change'"
-                    " AND status<>'rejected' ORDER BY seq"):
+                    " AND status<>'rejected' AND run_id=?"
+                    " ORDER BY seq", (run["run_id"],)):
                 mm = meta_of(e)
                 try:
                     frm = _parse_mode_level(mm.get("from"), "from")
                     to = _parse_mode_level(mm.get("to"), "to")
                 except SystemExit:
                     continue
-                changes.append([frm, to])
-            known = run["level"] or None
-            for change in reversed(changes):
-                (fm, fl), (tm, tl) = change
-                to_level = tl or known
-                # Sin nivel en 'to' el nivel no cambio en ese paso:
-                # from hereda el de to. Con nivel en 'to', el de
-                # from solo se sabe si venia escrito.
-                from_level = fl or (to_level if tl is None else None)
-                change[0] = (fm, from_level)
-                change[1] = (tm, to_level)
-                known = from_level
-            visited = []
-            entries = []
+                changes.append((frm, to))
+            # Nodos: from del primero + to de cada cambio.
+            nodes = []
             if changes:
-                entries.append(changes[0][0])
-                entries.extend(c[1] for c in changes)
+                nodes.append([changes[0][0][0], changes[0][0][1]])
+                nodes.extend([to[0], to[1]] for _frm, to in changes)
+            parent = list(range(len(nodes)))
+
+            def find(x):
+                while parent[x] != x:
+                    parent[x] = parent[parent[x]]; x = parent[x]
+                return x
+            for i, (_frm, to) in enumerate(changes):
+                if to[1] is None:
+                    parent[find(i)] = find(i + 1)
+            for i, (frm, _to) in enumerate(changes):
+                if frm[1] and nodes[i][1] is None:
+                    nodes[i][1] = frm[1]
+            if nodes and run["mode"] and nodes[-1][0] == run["mode"] \
+                    and run["level"]:
+                nodes[-1][1] = run["level"]
+            comp_level = {}
+            for i, (_mo, le) in enumerate(nodes):
+                if le:
+                    r = find(i)
+                    if r not in comp_level or LEVEL_ORDER[le] > \
+                            LEVEL_ORDER[comp_level[r]]:
+                        comp_level[r] = le
+            visited = []
+            entries = [(mo, comp_level.get(find(i), "profundo"))
+                       for i, (mo, _le) in enumerate(nodes)]
             if run["mode"]:
                 entries.append((run["mode"], run["level"]))
             for mo, le in entries:
@@ -1851,8 +1959,9 @@ def is_lead(row):
     'sin liderazgo' o 'principalmente verificador' no lideran."""
     if row is None:
         return False
-    return (norm_agent(row["name"]) in (
-                "lider", "coordinador", "coordinadora")
+    return (norm_agent(row["name"]) in {
+                norm_agent(n) for n in
+                ("lider", "coordinador", "coordinadora")}
             or _norm_word(row["role"] or "") in LEAD_ROLES)
 
 
@@ -1913,20 +2022,29 @@ def board_version(db):
     return seq + state
 
 
-def _req_str(meta, type_, *keys):
+def _req_str(meta, type_, *keys, clean=0):
+    """clean>0: texto real _clean_text(clean), no placeholder (557:
+    phase0 scope/decision TODO/x no publican)."""
     for k in keys:
-        if not isinstance(meta.get(k), str) or not meta[k].strip():
+        if not isinstance(meta.get(k), str) or not meta[k].strip() \
+                or (clean and not _clean_text(meta[k], clean)):
             raise SystemExit(
-                f"evento {type_}: meta.{k} obligatorio (texto no vacio)")
+                f"evento {type_}: meta.{k} obligatorio (texto real"
+                " no vacio ni placeholder)")
 
 
-def _req_list(meta, type_, key, minimum=1):
+def _req_list(meta, type_, key, minimum=1, clean=0):
+    """clean>0: cada elemento texto real _clean_text(clean) (557:
+    options/reuse de phase0 y queries/inclusion/exclusion de
+    protocol con TODO/a/b no publican)."""
     v = meta.get(key)
     if not isinstance(v, list) or len(v) < minimum or not all(
-            isinstance(x, str) and _visible_text(x) for x in v):
+            isinstance(x, str) and _visible_text(x)
+            and (not clean or _clean_text(x, clean)) for x in v):
         raise SystemExit(
             f"evento {type_}: meta.{key} lista de >={minimum} textos"
-            " obligatoria (todos los elementos texto no vacio)")
+            " reales obligatoria (todos los elementos texto no"
+            " vacio ni placeholder)")
 
 
 def _valid_sha(meta, type_, key="sha"):
@@ -2088,13 +2206,16 @@ def validate_event(type_, meta, reply_to):
             raise SystemExit("evento final-report: meta.coverage texto"
                              " de cobertura real si viene")
     elif type_ == "phase0":
-        _req_str(meta, type_, "scope", "decision")
-        _req_list(meta, type_, "options", minimum=2)
+        _req_str(meta, type_, "scope", "decision", clean=3)
+        _req_list(meta, type_, "options", minimum=2, clean=3)
+        if len({_skeleton(x) for x in meta["options"]}) < 2:
+            raise SystemExit("evento phase0: meta.options exige >=2"
+                             " opciones distintas de verdad")
         if meta.get("kind") not in {"existente", "desde-cero", "hibrido"}:
             raise SystemExit("evento phase0: meta.kind debe ser "
                              "existente|desde-cero|hibrido")
         if "reuse" in meta:
-            _req_list(meta, type_, "reuse", minimum=0)
+            _req_list(meta, type_, "reuse", minimum=0, clean=3)
     elif type_ == "contract":
         _req_str(meta, type_, "interface", "version")
         _req_list(meta, type_, "parties", minimum=1)
@@ -2252,7 +2373,7 @@ def validate_event(type_, meta, reply_to):
             raise SystemExit("evento protocol: meta.threshold obligatorio"
                              " (texto no vacio o numero finito)")
         for key in ("queries", "inclusion", "exclusion"):
-            _req_list(meta, type_, key, minimum=1)
+            _req_list(meta, type_, key, minimum=1, clean=3)
 
 
 def _norm_summary(text):
@@ -2271,93 +2392,57 @@ REPLY_TYPES = {
 }
 
 
-def _meta_key(meta):
-    """Meta sustantiva comparable: todo salvo reservada/enmienda,
-    con strings por esqueleto y numeros como float."""
+def _meta_key(meta, type_=None):
+    """Meta sustantiva comparable (538/544): exclusiones SOLO en el
+    nivel superior (reservadas de la pizarra y amendment_reason/
+    date); anidadas, esas claves son sustantivas ('limits.status'
+    no se lava). Excepcion: 'status' en placement/disclosure y
+    'verdict' en attempt son del usuario, no de la pizarra, y
+    cuentan aunque sean reservadas en otros tipos. Strings por
+    esqueleto, numeros como float, bool distinto de int (True != 1)
+    y tipos etiquetados para que 1 != '1' != True."""
+    keep = set()
+    if type_ in ("placement", "disclosure"):
+        keep.add("status")
+    if type_ == "attempt":
+        keep.add("verdict")
+
     def norm(v):
         if isinstance(v, dict):
-            return tuple(sorted(
-                (k, norm(x)) for k, x in v.items()
-                if k not in RESERVED_META
-                and k not in ("amendment_reason", "amendment_date")))
+            return ("dict", tuple(sorted(
+                (str(k), norm(x)) for k, x in v.items())))
         if isinstance(v, list):
-            return tuple(norm(x) for x in v)
-        if isinstance(v, bool) or v is None:
-            return v
+            return ("list", tuple(norm(x) for x in v))
+        if isinstance(v, bool):
+            return ("bool", v)
+        if v is None:
+            return ("none",)
         if isinstance(v, (int, float)):
-            return float(v)
-        return _skeleton(str(v))
-    return norm(meta or {})
+            return ("num", float(v))
+        return ("str", _skeleton(str(v)))
+
+    top = {k: v for k, v in (meta or {}).items()
+           if k in keep or (k not in RESERVED_META
+                            and k not in ("amendment_reason",
+                                          "amendment_date"))}
+    return norm(top)
 
 
-def _supersede_key(type_, meta, summary, reply_to):
-    """Lo sustantivo de un evento puerta (473): un tercero solo
-    puede supersederlo si esto no cambia (correccion de forma);
-    cambiarlo exige autor original o lider. None = sin restriccion
-    (question: la autoria de cadena ya impide auto-respuesta;
-    note sin reply: coordinacion). Finding con la misma location
-    ajeno sigue valiendo (382): lo que no puede es moverlo."""
-    m = meta or {}
-    if type_ == "question":
-        return None
-    if type_ == "note":
-        return (_norm_summary(summary), reply_to) if reply_to else None
-    if type_ == "finding":
-        return (norm_location(m.get("location")), reply_to)
-    if type_ == "claim":
-        return (_norm_summary(summary), reply_to)
-    if type_ == "source":
-        return (norm_url(m.get("url")),
-                _norm_group(m.get("independence_group")),
-                m.get("primary") is True, reply_to)
-    if type_ == "placement":
-        return (norm_url(m.get("url")), m.get("status"),
-                _skeleton(str(m.get("channel") or "")), reply_to)
-    if type_ == "disclosure":
-        return (m.get("status"),
-                _skeleton(str(m.get("channel") or "")),
-                tuple(m.get("findings") or ()), m.get("cve"),
-                reply_to)
-    if type_ == "poc":
-        return (m.get("result"), m.get("safe_poc") is True, reply_to)
-    if type_ == "test-result":
-        return (m.get("exit_code"),
-                str(m.get("sha") or "").casefold(),
-                m.get("retest_of"), reply_to)
-    if type_ == "measurement":
-        return (_skeleton(str(m.get("metric") or "")), m.get("phase"),
-                float(m["value"]) if _finite_number(m.get("value"))
-                else None,
-                _skeleton(str(m.get("unit") or "")),
-                m.get("direction"), reply_to)
-    if type_ == "parity-result":
-        return (m.get("zone"), m.get("green") is True,
-                m.get("old_remaining"), reply_to)
-    if type_ == "incident":
-        ident = m.get("incident_id") or m.get("id") \
-            or _norm_summary(summary)
-        return (m.get("state"), str(ident), reply_to)
-    if type_ == "redemption":
-        return (m.get("count"), m.get("delta"), m.get("wave"),
-                reply_to)
-    if type_ == "hypothesis":
-        return (_skeleton(str(m.get("prediction") or "")),
-                _skeleton(str(m.get("experiment") or "")), reply_to)
-    if type_ == "experiment":
-        return (_norm_summary(summary), reply_to)
-    if type_ == "reproduction":
-        return (_skeleton(str(m.get("command") or "")),
-                _skeleton(str(m.get("rate") or "")), reply_to)
-    if type_ == "attempt":
-        return (m.get("verdict"),
-                _skeleton(str(m.get("change") or "")), reply_to)
-    if type_ == "integration":
-        return (_skeleton(str(m.get("branch") or "")), m.get("state"),
-                str(m.get("merged_sha") or "").casefold(), reply_to)
-    # Resto de tipos puerta (contract, delivery, interface-change,
-    # decision, discovery, blocker, approval-request y gobierno):
-    # toda la meta y el resumen son sustantivos para un tercero.
-    return (_meta_key(m), _norm_summary(summary), reply_to)
+def _supersede_key(type_, meta, summary, reply_to, detail="",
+                   evidence="", task_id=None, severity="info",
+                   confidence="suspected", topics=(), files=()):
+    """Comparacion total (544, default-deny): un tercero (ni autor
+    original ni lider) solo puede superseder si el contenido
+    sustantivo es IDENTICO para TODO tipo de evento: summary/
+    detail/evidence por esqueleto SIN borrar digitos, toda la meta
+    (_meta_key), reply_to, tarea, severidad, confianza, topics y
+    files. La lista cerrada por tipo dejaba cambiar el resto
+    (scenario trivializado, expires quitado, coverage anadida,
+    digitos del summary...). Autor original o lider si cambian."""
+    return (_skeleton(summary or ""), _skeleton(detail or ""),
+            _skeleton(evidence or ""), _meta_key(meta, type_),
+            reply_to, task_id, severity, confidence,
+            tuple(topics or ()), tuple(files or ()))
 
 
 def publish(db, author, type_, summary, severity="info",
@@ -2483,29 +2568,45 @@ def publish(db, author, type_, summary, severity="info",
                 f" superseder {old['type']} #{supersedes}")
         if norm_topic(old["namespace"] or "") != (namespace or ""):
             raise SystemExit("supersedes exige mismo namespace")
-        if norm_agent(author) != norm_agent(old["author"]) \
-                and not is_lead(author_row) and (
-                    type_ in GOVERNANCE_TYPES
-                    or (type_ in VERDICT_TYPES
-                        and old["status"] == "verified")):
+        # Autor ORIGINAL de la cadena (544): un duplicado identico
+        # ajeno no concede derecho a cambiar despues, y la autora
+        # original sigue pudiendo corregir su evento aunque el
+        # vigente lo firmara un tercero identico.
+        original_author = _event_chain(db, old)[0]["author"]
+        es_original = norm_agent(author) == norm_agent(original_author)
+        if not es_original and not is_lead(author_row) and (
+                type_ in GOVERNANCE_TYPES
+                or (type_ in VERDICT_TYPES
+                    and old["status"] == "verified")):
             raise SystemExit(
                 f"supersedes de {type_} #{supersedes} ajeno: solo su"
-                f" autor ({old['author']}) o lider/coordinador")
-        # Tipos puerta no-gobierno (473): un tercero no puede
-        # superseder cambiando lo sustantivo (location, grupo de
-        # independencia, estado, valor...); eso lava/sabotea el
-        # cierre sin evaluar el original. Autor o lider si pueden.
-        if norm_agent(author) != norm_agent(old["author"]) \
-                and not is_lead(author_row):
-            new_key = _supersede_key(type_, meta, summary, reply_to)
-            old_key = _supersede_key(type_, meta_of(old),
-                                     old["summary"],
-                                     old["reply_to"])
-            if old_key is not None and new_key != old_key:
+                f" autor original ({original_author}) o"
+                " lider/coordinador")
+        # Default-deny (544): tercero ni original ni lider solo
+        # supersede con contenido sustantivo IDENTICO (comparacion
+        # total, todo tipo); cambiar cualquier cosa lava/sabotea el
+        # cierre sin evaluar el original.
+        if not es_original and not is_lead(author_row):
+            eff_conf = confidence
+            if type_ in ("finding", "claim") or (
+                    type_ == "test-result"
+                    and meta.get("exit_code") != 0):
+                eff_conf = "suspected"
+            new_key = _supersede_key(
+                type_, meta, summary, reply_to, detail or "",
+                evidence or "", task_id, severity, eff_conf,
+                topics, files)
+            old_key = _supersede_key(
+                type_, meta_of(old), old["summary"], old["reply_to"],
+                old["detail"] or "", old["evidence"] or "",
+                old["task_id"], old["severity"], old["confidence"],
+                jlist(old["topics"]), jlist(old["files"]))
+            if new_key != old_key:
                 raise SystemExit(
                     f"supersedes de {type_} #{supersedes} ajeno"
-                    " cambiando lo sustantivo: solo su autor"
-                    f" ({old['author']}) o lider/coordinador")
+                    " cambiando lo sustantivo: solo su autor original"
+                    f" ({original_author}) o lider/coordinador;"
+                    " un tercero solo puede duplicarlo identico")
         if SEVERITY_ORDER[severity] < SEVERITY_ORDER[old["severity"]]:
             raise SystemExit(
                 "supersedes no puede bajar la severidad del original"
@@ -2990,8 +3091,12 @@ def _visited_modes(run):
 
 
 def _approval_for(db, scope, exclude_author=None, lead_or=None):
-    """Approval vigente (scope exacto, sin caducar) de otro agente.
-    lead_or: conjunto de autores tambien validos ademas de lider.
+    """Approval vigente (scope exacto, sin caducar). Default-deny
+    (540): TODA approval exige lider (sello author_lead al publicar;
+    legado sin sello, rol actual), salvo la excepcion disenada de
+    retest_exception por el verificador independiente, que pasa
+    lead_or={verifier}. lead_or=None/vacio = solo lider; ningun
+    caller puede olvidar el filtro y abrirla a terceros.
     Si el scope referencia un objeto (retest_exception/parity_exempt)
     la approval debe ser POSTERIOR al objeto, llevar la huella del
     objeto registrada por la pizarra al publicarse y casar con el
@@ -3008,9 +3113,12 @@ def _approval_for(db, scope, exclude_author=None, lead_or=None):
         if exclude_author and norm_agent(exclude_author) in \
                 _chain_authors(db, e):
             continue
-        if lead_or is not None and not is_lead(find_agent(db, e["author"])) \
-                and norm_agent(e["author"]) not in {
-                    norm_agent(x) for x in lead_or if x}:
+        lead_stamp = (m.get("_board") or {}).get("author_lead")
+        es_lider = lead_stamp is True or (
+            lead_stamp is None
+            and is_lead(find_agent(db, e["author"])))
+        if not es_lider and norm_agent(e["author"]) not in {
+                norm_agent(x) for x in (lead_or or ()) if x}:
             continue
         if obj is not None:
             kind, ident, extra = obj
@@ -3063,7 +3171,7 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
                 def _retest_ok(e, d=d, m=m, chain_authors=chain_authors):
                     if meta_of(e).get("retest_of") != d["seq"]:
                         return False
-                    if norm_agent(e["author"]) in chain_authors:
+                    if _chain_authors(db, e) & chain_authors:
                         return False
                     after = m.get("verdict_after_seq")
                     if isinstance(after, int):
@@ -3089,7 +3197,7 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
         exempt_tasks = [t for t in all_tasks if _parity_exempt_reason(t)]
         exempt = [t for t in exempt_tasks if _approval_for(
             db, f"parity_exempt:{t['id']}",
-            exclude_author=t["owner"]) is not None]
+            exclude_author=t["owner"], lead_or=set()) is not None]
         # Zonas declaradas alguna vez (historial en meta reservada):
         # redefinir meta.zone a otra zona o borrarla no lava la
         # paridad de la original. Solo la retira una approval de
@@ -3138,7 +3246,11 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
         checks["evidencia_test_o_errores"] = bool(ok_test or errors_ok)
     elif mode == "investigar":
         rv = research_view(db)
-        if not hard_only or rv["claims"] or level == "profundo":
+        # Artefactos pendientes de un modo visitado bloquean (556):
+        # pregunta abierta en estandar tambien, no solo claims o
+        # profundo. En hard_only cada puerta solo si su artefacto
+        # existe; sin preguntas ni claims reclasificar sigue libre.
+        if not hard_only or rv["claims"]:
             confirmed = [c for c in rv["claims"]
                          if c["state"] == "confirmed"]
             checks["claims_con_2_fuentes"] = bool(confirmed) and all(
@@ -3146,15 +3258,18 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
                 for c in confirmed) and all(
                 c["state"] in ("confirmed", "rejected")
                 for c in rv["claims"])
+        if not hard_only or rv["questions_total"]:
             checks["preguntas_respondidas"] = \
                 rv["questions_total"] > 0 and \
                 rv["questions_answered"] == rv["questions_total"]
-            if level == "profundo":
-                checks["protocol"] = bool(rv["protocols"]) and \
-                    rv["protocol_pre_registered"]
+        if level == "profundo" and (not hard_only or rv["claims"]
+                                    or rv["questions_total"]
+                                    or rv["protocols"]):
+            checks["protocol"] = bool(rv["protocols"]) and \
+                rv["protocol_pre_registered"]
     elif mode == "campana":
         cv = campaign_view(db)
-        if not hard_only or cv["placements"]:
+        if not hard_only or cv["placements"] or cv["redemptions"]:
             checks["placements_con_disclosure"] = \
                 bool(cv["placements"]) and not cv["without_disclosure"]
             checks["placements_publicados"] = cv["published_ever"]
@@ -3164,7 +3279,8 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
     elif mode == "seguridad":
         sv = security_view(db)
         if not hard_only or sv["scope"] or sv["confirmed"] \
-                or sv["pending"] or sv["disclosures"]:
+                or sv["pending"] or sv["uncertain"] \
+                or sv["disclosures"]:
             checks["alcance_autorizado"] = sv["scope"]
             checks["alcance_previo"] = sv["scope_before_findings"]
             checks["findings_con_verdict"] = \
@@ -3202,19 +3318,49 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
                     stamp is None
                     and is_lead(find_agent(db, e["author"]))):
                 return False
-            tokens = set(re.split(r"[^0-9a-zñ]+",
-                                  _skeleton(str(m.get("scope") or ""))))
-            return bool(tokens & {"prod", "production", "produccion",
-                                  "deploy", "deployment", "despliegue",
-                                  "desplegar", "release", "publicacion",
-                                  "publicar", "lanzamiento"})
+            # Scope negado no aprueba (541/558): un token de
+            # despliegue con negacion/denegacion en su ventana
+            # (4 antes, 3 despues; ES/EN) no cuenta: 'no-prod',
+            # 'sin aprobacion para deploy', 'deploy denegado',
+            # 'not approved for deploy'...
+            tokens = [tok for tok in re.split(
+                r"[^0-9a-zñ]+", _skeleton(str(m.get("scope") or "")))
+                if tok]
+            deploy = {"prod", "production", "produccion", "deploy",
+                      "deployment", "despliegue", "desplegar",
+                      "release", "publicacion", "publicar",
+                      "lanzamiento"}
+            neg = {"no", "sin", "not", "never", "nunca", "jamas",
+                   "anti", "vetado", "vetada", "blocked", "denied",
+                   "forbidden", "banned"}
+            stems = ("deneg", "rechaz", "cancel", "prohib", "negad",
+                     "bloque", "reject")
+            for i, tok in enumerate(tokens):
+                if tok not in deploy:
+                    continue
+                ventana = tokens[max(0, i - 4):i] + tokens[i + 1:i + 4]
+                if any(w in neg or w.startswith(stems)
+                       for w in ventana):
+                    continue
+                return True
+            return False
         approvals = [e for e in _vigente_events(db, "approval")
                      if _deploy_approval(e)]
-        if not hard_only or incidents or approvals or \
-                _vigente_events(db, "approval"):
+        # Approval-request pendiente (556): sin approval del mismo
+        # scope, mode-change no lo lava.
+        approval_scopes = {meta_of(e).get("scope")
+                           for e in _vigente_events(db, "approval")}
+        pending_requests = [
+            e for e in _vigente_events(db, "approval-request")
+            if meta_of(e).get("scope") not in approval_scopes]
+        if not hard_only or incidents or approvals \
+                or pending_requests \
+                or _vigente_events(db, "approval"):
             checks["sin_incidentes_abiertos"] = all(
                 s != "open" for s in incidents.values())
             checks["aprobacion_vigente"] = bool(approvals)
+            checks["sin_solicitudes_pendientes"] = \
+                not pending_requests
     elif mode == "datos":
         pair = _measurement_pair(db, None)
         split = any(_clean_text(meta_of(e).get("split"), 5)
@@ -3248,7 +3394,8 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
                       if meta_of(e).get("state") == "merged"
                       and str(meta_of(e).get("merged_sha", ""))
                       .casefold() in test_shas
-                      and norm_agent(e["author"]) not in overlap_owners]
+                      and not (_chain_authors(db, e)
+                               & overlap_owners)]
             checks["integracion_profunda"] = bool(merged)
     return checks
 
@@ -4088,7 +4235,8 @@ def done_gates(db, task):
         if zone == tm.get("zone") and _parity_exempt_reason(task) \
                 and _approval_for(
                     db, f"parity_exempt:{task['id']}",
-                    exclude_author=task["owner"]) is not None:
+                    exclude_author=task["owner"],
+                    lead_or=set()) is not None:
             continue
         if any(_approval_for(
                 db, f"zone_change:{task['id']}:{zone}->{nueva}",
@@ -4168,21 +4316,28 @@ def _evidence_declares_failure(evidence):
     t = _skeleton(evidence).replace("-", " ").replace("_", " ")
     t = " " + re.sub(r"[^0-9a-zñ ]+", " ", t) + " "
     t = re.sub(r"\s+", " ", t)
+    # Negaciones ES/EN simetricas (526): 'no failures', 'zero
+    # errors', 'without errors or failures', 'never failed',
+    # 'not failing', 'failure-free' no bloquean; el resto de la
+    # frase sigue contando ('no failures but failed' bloquea).
     neg = (r"(?:sin|ningun|ninguna|ninguno|cero|0|no hay|no hubo|"
            r"no se detectaron|no se encontraron|no se observo|"
-           r"no se observaron|nunca hubo|jamas hubo)")
+           r"no se observaron|nunca hubo|jamas hubo|libre de|"
+           r"no|zero|without|never|not|none|free of)")
     t = re.sub(r"\b" + neg + r"\s+"
                r"(?:fallos?|failures?|errores|errors?|failing|failed)\b",
                " ", t)
-    t = re.sub(r"\bni\s+(?:fallos?|failures?|errores|errors?)\b",
-               " ", t)
-    t = re.sub(r"\b(?:no|nunca|jamas|tampoco)\s+"
+    t = re.sub(r"\b(?:ni|or|nor)\s+"
+               r"(?:fallos?|failures?|errores|errors?)\b", " ", t)
+    t = re.sub(r"\b(?:no|nunca|jamas|tampoco|never|not)\s+"
                r"(?:fallaron|fallo|failed|failing)\b", " ", t)
-    # Negacion postpuesta (497): 'fallos: ninguno', 'errores cero',
-    # 'failing: 0', '0 failing' (la puntuacion ya es espacio).
-    t = re.sub(r"\b(?:fallos?|failures?|errores|errors?|failing|"
-               r"failed)\s+(?:ninguno|ninguna|ningun|cero|0)\b",
+    t = re.sub(r"\b(?:fallos?|failures?|errores|errors?)\s+free\b",
                " ", t)
+    # Negacion postpuesta (497/526): 'fallos: ninguno', 'errores
+    # cero', 'failures: none', 'failing: 0' (puntuacion = espacio).
+    t = re.sub(r"\b(?:fallos?|failures?|errores|errors?|failing|"
+               r"failed)\s+(?:ninguno|ninguna|ningun|cero|0|none|"
+               r"zero)\b", " ", t)
     # Palabra completa, no substring: 'roto' dentro de 'protocolo'
     # y 'rota' dentro de 'rotacion' no declaran fallo (497).
     return any(re.search(r"\b" + re.escape(w) + r"\b", t)
@@ -4781,19 +4936,45 @@ def audit_view(db):
 
 
 # Lo sustantivo de protocol/security-scope es TODA su meta salvo
-# amendment_reason/date y reservada (466/467): una lista cerrada
-# dejaba lavar sample_size/alpha/dataset o allowed_techniques/
-# max_targets tras ver resultados. Comparacion via _meta_key.
-# Trabajo sustantivo previo al protocol: exploracion con
-# hypothesis/experiment/note/discovery/measurement tambien cuenta
-# como primer trabajo, no solo question/claim/source.
-FIRST_WORK_TYPES = ("question", "claim", "source", "hypothesis",
-                    "experiment", "note", "discovery", "measurement",
-                    "reproduction", "attempt", "finding",
-                    "test-result", "poc", "disclosure", "placement",
-                    "redemption", "incident", "parity-result",
-                    "delivery", "integration", "contract",
-                    "interface-change", "decision", "final-report")
+# amendment_reason/date y reservada de nivel superior (466/467/538):
+# una lista cerrada dejaba lavar sample_size/alpha/dataset o
+# allowed_techniques/max_targets tras ver resultados. Comparacion
+# via _meta_key.
+# Primer trabajo default-deny (538): CUALQUIER evento sustantivo
+# cuenta (note/blocker/phase0/approval/finding/tarea creada...),
+# con exenciones minimas explicitas: el propio protocol/scope
+# (artefactos de pre-registro) y mode-change (reclasificacion).
+# El registro de agentes no crea evento y no cuenta.
+_FIRST_WORK_EXEMPT = ("protocol", "security-scope", "mode-change")
+
+
+def _pre_registered(db, vigente, type_):
+    """La version sustantiva vigente ya existia antes del primer
+    trabajo historico del run (eventos no exentos, rechazados y
+    superados incluidos, y tareas creadas). Enmienda tras el
+    trabajo que cambia cualquier campo pierde el pre-registro;
+    aclarar solo amendment_reason/date superior, o enmendar antes
+    del trabajo, lo conserva."""
+    run = current_run(db)
+    first_seq = min(
+        [e["seq"] for e in _current_events(
+            db, "type NOT IN (?,?,?)", _FIRST_WORK_EXEMPT)],
+        default=None)
+    task_time = None
+    if run:
+        row = db.execute(
+            "SELECT MIN(created_at) t FROM tasks WHERE run_id=?",
+            (run["run_id"],)).fetchone()
+        task_time = row["t"] if row else None
+    vigente_sub = _meta_key(meta_of(vigente), type_)
+    for e in _event_chain(db, vigente):
+        if first_seq is not None and e["seq"] >= first_seq:
+            continue
+        if task_time is not None and not e["ts"] < task_time:
+            continue
+        if _meta_key(meta_of(e), type_) == vigente_sub:
+            return True
+    return False
 
 
 def research_view(db):
@@ -4807,7 +4988,7 @@ def research_view(db):
         # sea autor de la cadena de la pregunta ('ok' no responde).
         d["answered"] = any(
             r["seq"] not in superseded
-            and norm_agent(r["author"]) not in chain_authors
+            and not (_chain_authors(db, r) & chain_authors)
             and _clean_text(r["summary"], 2)
             for r in db.execute(
                 "SELECT * FROM events WHERE reply_to=? AND type='note'"
@@ -4870,24 +5051,11 @@ def research_view(db):
     # cambia cualquier campo de la meta pierde el pre-registro;
     # aclarar solo amendment_reason/date, o enmendar antes del
     # trabajo, lo conserva.
-    placeholders = ",".join("?" * len(FIRST_WORK_TYPES))
-    first_work = min(
-        [e["seq"] for e in _current_events(
-            db, f"type IN ({placeholders})", FIRST_WORK_TYPES)],
-        default=None)
     pre = False
     if protocols:
         vigente = db.execute("SELECT * FROM events WHERE seq=?",
                              (protocols[-1]["seq"],)).fetchone()
-        chain = _event_chain(db, vigente)
-        if first_work is None or vigente["seq"] < first_work:
-            pre = True
-        else:
-            before = [e for e in chain if e["seq"] < first_work]
-            if before:
-                vigente_sub = _meta_key(meta_of(vigente))
-                pre = any(_meta_key(meta_of(e)) == vigente_sub
-                          for e in before)
+        pre = _pre_registered(db, vigente, "protocol")
     return {"questions": questions,
             "questions_answered": sum(1 for q in questions if q["answered"]),
             "questions_total": len(questions),
@@ -5005,9 +5173,15 @@ def security_view(db):
                            (f["seq"],)).fetchone()
         f_authors = _chain_authors(db, f_row) if f_row else \
             {norm_agent(f["author"])}
+        def _poc_independiente(p, f_authors=f_authors):
+            row = db.execute("SELECT * FROM events WHERE seq=?",
+                             (p["seq"],)).fetchone()
+            autores = _chain_authors(db, row) if row else {
+                norm_agent(p["author"])}
+            return not (autores & f_authors)
         ok = [p for p in pocs
               if p["reply_to"] == f["seq"]
-              and norm_agent(p["author"]) not in f_authors
+              and _poc_independiente(p)
               and p["meta"].get("result") == "reproduced"
               and p["meta"].get("safe_poc") is True]
         if ok:
@@ -5056,26 +5230,15 @@ def security_view(db):
         if fr and scope_seq is not None and fr["seq"] > scope_seq \
                 and _clean_text(meta_of(fr).get("coverage"), 10):
             coverage = True
-    # Primer finding HISTORICO (superseded/rechazado incluido):
-    # superseder un finding pre-scope no lava el alcance previo.
-    first_finding = min(
-        [e["seq"] for e in _current_events(db, "type='finding'")],
-        default=None)
-    # Alcance previo del scope VIGENTE: cambiar cualquier campo de
-    # la meta tras el primer finding no hereda el seq del scope
-    # original; enmendar antes del finding si vale.
+    # Alcance previo del scope VIGENTE (538): la version sustantiva
+    # ya existia antes del primer trabajo historico (finding
+    # superseded/rechazado, blocker, tarea...); cambiar cualquier
+    # campo tras el trabajo no hereda el seq del scope original.
     scope_before = False
     if scopes:
         vigente = db.execute("SELECT * FROM events WHERE seq=?",
                              (scopes[-1]["seq"],)).fetchone()
-        chain = _event_chain(db, vigente)
-        if first_finding is None or vigente["seq"] < first_finding:
-            scope_before = True
-        else:
-            before = [e for e in chain if e["seq"] < first_finding]
-            vigente_sub = _meta_key(meta_of(vigente))
-            scope_before = any(_meta_key(meta_of(e)) == vigente_sub
-                               for e in before)
+        scope_before = _pre_registered(db, vigente, "security-scope")
     return {"scopes": scopes, "scope": bool(scopes),
             "scope_before_findings": scope_before,
             "confirmed": [f["seq"] for f in confirmed],

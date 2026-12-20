@@ -32,7 +32,14 @@ def readline_timeout(stream, seconds=15):
     import time as _time
     fd = stream.fileno() if hasattr(stream, "fileno") else stream
     deadline = _time.time() + seconds
-    buf = _READLINE_BUFFERS.setdefault(fd, bytearray())
+    # Clave (fd, dev, ino) (528): un pipe nuevo que reutiliza el fd
+    # no hereda el resto en buffer del pipe cerrado anterior.
+    try:
+        st = os.fstat(fd)
+        key = (fd, st.st_dev, st.st_ino)
+    except OSError:
+        key = (fd, None, None)
+    buf = _READLINE_BUFFERS.setdefault(key, bytearray())
     while b"\n" not in buf:
         remaining = deadline - _time.time()
         if remaining <= 0:
@@ -52,7 +59,7 @@ def readline_timeout(stream, seconds=15):
         line = bytes(buf)
         buf.clear()
     if not buf:
-        _READLINE_BUFFERS.pop(fd, None)
+        _READLINE_BUFFERS.pop(key, None)
     return line.decode("utf-8", "replace")
 
 
@@ -523,8 +530,6 @@ class ValidacionModosTest(H):
 
     def test_seguridad_disclosure_cobertura(self):  # 50,51,53,56
         self.init("seguridad", "profundo"); self.agents()
-        self.ok("publish", "lider", "disclosure", "d", "--meta",
-                self.meta(channel="x", status="no-finding"))
         self.ok("publish", "lider", "security-scope", "alcance",
                 "--meta", self.meta(
                     target="polkit", version="124",
@@ -532,6 +537,8 @@ class ValidacionModosTest(H):
                     lab="VM local desechable", out_of_scope="red real",
                     disclosure_contact="security@example.invalid",
                     stop_rules="parar ante dano"))
+        self.ok("publish", "lider", "disclosure", "d", "--meta",
+                self.meta(channel="x", status="no-finding"))
         self.bad("publish", "lider", "disclosure", "d", "--meta",
                  self.meta(channel="x", status="published",
                             cve="CVE-0000-0000",
@@ -1314,14 +1321,15 @@ class Ronda2BoardTest(H):
                  "--report-resultado", "hecho de verdad",
                  "--report-evidencia", "tests en verde",
                  "--report-pendiente", "ninguno", "--agent", "lider")
-        # coverage solo en draft previo al scope no certifica
+        # coverage solo en draft no certifica el no-finding vigente
+        # (538: alcance antes que cualquier trabajo sustantivo)
         self.ok("init", "--objective", "otra", "--mode", "seguridad",
                 "--level", "profundo", "--force-new")
+        self.ok("publish", "lider", "security-scope", "alcance",
+                "--meta", self.meta(**scope))
         self.ok("publish", "lider", "disclosure", "borrador", "--meta",
                 self.meta(channel="interno", status="draft",
                            coverage="superficies revisadas a fondo aqui"))
-        self.ok("publish", "lider", "security-scope", "alcance",
-                "--meta", self.meta(**scope))
         nf = self.ok("publish", "lider", "disclosure", "sin hallazgo",
                      "--meta", self.meta(channel="interno",
                                          status="no-finding"))
@@ -1555,7 +1563,7 @@ class Ronda3BoardTest(H):
         self.init("auditar", "profundo"); self.agents()
         self.ok("agent", "carla", "--role", "impl")
         ev = self.finding()
-        ev2 = self.ok("publish", "beto", "finding", "fallo x copia",
+        ev2 = self.ok("publish", "beto", "finding", "fallo x",
                       "--supersedes", str(ev["seq"]), "--meta",
                       self.meta(location="src/x.py:10", scenario="s",
                                 evidence="e", fix="f", check="c"))
@@ -1572,7 +1580,7 @@ class Ronda3BoardTest(H):
         self.ok("init", "--objective", "inv", "--mode", "investigar",
                 "--force-new")
         q = self.ok("publish", "ana", "question", "pregunta?")
-        q2 = self.ok("publish", "beto", "question", "pregunta corregida?",
+        q2 = self.ok("publish", "beto", "question", "pregunta?",
                      "--supersedes", str(q["seq"]))
         self.bad("answer", str(q2["seq"]), "ana", "me respondo yo")
         self.ok("answer", str(q2["seq"]), "lider", "respuesta real")
@@ -2275,8 +2283,8 @@ class Ronda4BoardTest(H):
                  "--supersedes", str(ev["seq"]), "--meta",
                  self.meta(location="src/otro.py:1", scenario="s",
                            evidence="e", fix="f", check="c"))
-        # misma location ajena sigue valiendo (382)
-        ev2 = self.ok("publish", "beto", "finding", "fallo x copia",
+        # duplicado identico ajeno sigue valiendo (382/544)
+        ev2 = self.ok("publish", "beto", "finding", "fallo x",
                       "--supersedes", str(ev["seq"]), "--meta",
                       self.meta(location="src/x.py:10", scenario="s",
                                 evidence="e", fix="f", check="c"))
@@ -2491,9 +2499,9 @@ class Ronda4BoardTest(H):
     def test_498_499_overlap_y_clase_negada(self):
         import time as _t
         t0 = _t.time()
-        # exacto (False) en <2s; conservador True tambien valdria,
-        # falso negativo no. Antes: 24,1s.
-        self.assertFalse(board.patterns_overlap(
+        # legado fuera de cotas: conservador True en <2s, falso
+        # negativo no (527). Antes: 24,1s exacto.
+        self.assertTrue(board.patterns_overlap(
             "src/" + "*a" * 100 + ".py", "src/" + "*b" * 100 + ".py"))
         self.assertLess(_t.time() - t0, 2)
         self.assertFalse(board.pattern_match("*a" * 20 + "*b",
@@ -2549,6 +2557,614 @@ class Ronda4BoardTest(H):
                              "parcial completa\n")
         finally:
             os.close(rfd); os.close(wfd)
+
+
+class Ronda5BoardTest(H):
+    """Regresiones ronda 5 (525-528,538-544,556-558): default-deny."""
+
+    def verdict_ok(self, seq, by="lider", sev="alta"):
+        return self.ok("verdict", str(seq), "--by", by, "--status",
+                       "confirmed", "--final-severity", sev,
+                       "--reason", "reproducido", "--evidence", "repro 3/3")
+
+    def close_bad(self, *extra):
+        return self.bad("close", "--outcome", "success",
+                        "--cost-unknown-reason", "test",
+                        "--report-resultado", "hecho de verdad",
+                        "--report-evidencia", "tests en verde",
+                        "--report-pendiente", "ninguno",
+                        "--agent", "lider", *extra)
+
+    def protocol_meta(self, **extra):
+        m = dict(question="conviene X?", threshold="mejora >=10%",
+                 decision="adoptar si se cumple",
+                 queries=["x beneficios"], inclusion=["primarias"],
+                 exclusion=["blogs"], cutoff="2026-12-20",
+                 stop_rule="parar al saturar")
+        m.update(extra)
+        return m
+
+    def scope_meta(self, **extra):
+        m = dict(target="polkit", version="1.0",
+                 authorization="programa publico de divulgacion",
+                 lab="VM local desechable", out_of_scope="produccion",
+                 disclosure_contact="security@ejemplo.invalid",
+                 stop_rules="parar ante dano")
+        m.update(extra)
+        return m
+
+    def research_work(self):
+        q = self.ok("publish", "lider", "question", "pregunta?")
+        ans = self.ok("answer", str(q["seq"]), "ana", "respuesta real")
+        self.ok("ack", "lider", str(ans["seq"]), "ajusto")
+        c = self.ok("publish", "ana", "claim", "afirmo", "--reply-to",
+                    str(q["seq"]))
+        for grupo in ("g1", "g2"):
+            self.ok("publish", "ana", "source", "fuente", "--reply-to",
+                    str(c["seq"]), "--meta", self.meta(
+                        url=f"https://{grupo}.example/x",
+                        date="2026-12-01", primary=True,
+                        independence_group=grupo))
+        self.verdict_ok(c["seq"], sev="media")
+        return q, c
+
+    # 538 claves reservadas anidadas + primer trabajo sustantivo
+    def test_538_protocol_scope_anidado_y_primer_trabajo(self):
+        # enmienda anidada limits.status tras resultados: no pre-registrado
+        self.init("investigar", "profundo"); self.agents()
+        proto = self.ok("publish", "lider", "protocol", "protocolo",
+                        "--meta", self.meta(**self.protocol_meta(
+                            limits={"status": "sample 1000 alpha 0.01",
+                                    "verdict": "estricto",
+                                    "amendment_reason": "fijo",
+                                    "_board": {"x": 1},
+                                    "flag": True})))
+        self.research_work()
+        self.ok("publish", "lider", "protocol", "protocolo lavado",
+                "--supersedes", str(proto["seq"]), "--meta", self.meta(
+                    **self.protocol_meta(
+                        limits={"status": "sample 1 alpha 0.90",
+                                "verdict": "laxo",
+                                "amendment_reason": "cambiado",
+                                "_board": {"x": 2}, "flag": 1},
+                        amendment_reason="ajuste tras resultados",
+                        amendment_date="2026-12-20")))
+        snap = self.ok("snapshot", "--research", "--json")["research"]
+        self.assertFalse(snap["protocol_pre_registered"])
+        self.close_bad()
+        # scope anidado igual
+        self.ok("init", "--objective", "seg", "--mode", "seguridad",
+                "--level", "profundo", "--force-new")
+        scope = self.ok("publish", "lider", "security-scope", "alcance",
+                        "--meta", self.meta(**self.scope_meta(
+                            limits={"status": "solo lectura max 1"})))
+        ev = self.finding()
+        self.verdict_ok(ev["seq"])
+        self.ok("publish", "beto", "poc", "poc", "--reply-to",
+                str(ev["seq"]), "--meta", self.meta(
+                    command="./poc", environment="VM local",
+                    impact="root local", result="reproduced",
+                    safe_poc=True))
+        self.ok("publish", "lider", "disclosure", "reporte", "--meta",
+                self.meta(channel="security@ejemplo.invalid",
+                           status="sent", findings=[ev["seq"]]))
+        self.ok("publish", "lider", "security-scope", "alcance lavado",
+                "--supersedes", str(scope["seq"]), "--meta",
+                self.meta(**self.scope_meta(
+                    limits={"status": "explotacion activa max 99"})))
+        snap = self.ok("snapshot", "--security", "--json")["security"]
+        self.assertFalse(snap["scope_before_findings"])
+        self.close_bad()
+        # primer trabajo: blocker / phase0 / tarea done antes del protocol
+        for previo in ("blocker", "phase0", "tarea"):
+            self.ok("init", "--objective", previo, "--mode",
+                    "investigar", "--level", "profundo", "--force-new")
+            if previo == "blocker":
+                self.ok("publish", "ana", "blocker",
+                        "resultados previos: 0% de mejora")
+            elif previo == "phase0":
+                self.ok("publish", "ana", "phase0", "fase previa",
+                        "--meta", self.meta(
+                            scope="explorar resultados previos",
+                            decision="medir antes de registrar",
+                            kind="hibrido",
+                            options=["medir primero", "registrar antes"],
+                            reuse=["datos previos"]))
+            else:
+                self.ok("task", "t1", "--title", "explorar")
+                c = self.ok("claim", "t1", "ana")
+                self.ok("task-status", "t1", "done", "--by", "ana",
+                        "--lease-token", c["lease_token"],
+                        "--evidence", "resultados previos medidos")
+                self.ok("agent-status", "ana", "active")
+            self.ok("publish", "lider", "protocol", "protocolo a medida",
+                    "--meta", self.meta(**self.protocol_meta()))
+            self.research_work()
+            snap = self.ok("snapshot", "--research", "--json")["research"]
+            self.assertFalse(snap["protocol_pre_registered"], previo)
+            self.close_bad()
+        # legitimo: protocol primero, enmienda solo amendment_* superior
+        self.ok("init", "--objective", "ok", "--mode", "investigar",
+                "--level", "profundo", "--force-new")
+        proto = self.ok("publish", "lider", "protocol", "protocolo",
+                        "--meta", self.meta(**self.protocol_meta(
+                            limits={"status": "sample 1000"})))
+        self.research_work()
+        self.ok("publish", "lider", "protocol", "aclaracion",
+                "--supersedes", str(proto["seq"]), "--meta", self.meta(
+                    **self.protocol_meta(
+                        limits={"status": "sample 1000"},
+                        amendment_reason="aclaro sin cambiar lo sustantivo",
+                        amendment_date="2026-12-20")))
+        snap = self.ok("snapshot", "--research", "--json")["research"]
+        self.assertTrue(snap["protocol_pre_registered"])
+        self.close_ok()
+
+    # 544 supersedes ajeno solo identico total; cadena no concede
+    def test_544_supersedes_ajeno_solo_identico(self):
+        self.init("auditar", "profundo"); self.agents()
+        self.ok("agent", "carla", "--role", "impl")
+        meta = dict(location="src/x.py:10", scenario="grave de verdad",
+                    evidence="repro 3/3", fix="arreglo completo",
+                    check="test de regresion")
+        ev = self.ok("publish", "ana", "finding", "fallo 10 veces",
+                     "--detail", "detalle real", "--meta",
+                     self.meta(**meta))
+        for summary, m, extra in (
+                ("fallo 1 vez", meta, ()),
+                ("fallo 10 veces", {**meta, "scenario": "trivial"}, ()),
+                ("fallo 10 veces", {**meta, "fix": "nada"}, ()),
+                ("fallo 10 veces", {**meta, "extra": "nuevo"}, ()),
+                ("fallo 10 veces", meta, ("--detail", "otro detalle")),
+                ("fallo 10 veces", meta, ("--severity", "important"))):
+            self.bad("publish", "beto", "finding", summary, *extra,
+                     "--supersedes", str(ev["seq"]), "--meta",
+                     self.meta(**m))
+        # duplicado identico ajeno vale, pero no concede cambiar despues
+        ev2 = self.ok("publish", "beto", "finding", "fallo 10 veces",
+                      "--detail", "detalle real",
+                      "--supersedes", str(ev["seq"]), "--meta",
+                      self.meta(**meta))
+        self.bad("publish", "beto", "finding", "fallo 10 veces",
+                 "--detail", "detalle real",
+                 "--supersedes", str(ev2["seq"]), "--meta",
+                 self.meta(**{**meta, "scenario": "trivial"}))
+        # autora original y lider si corrigen
+        ev3 = self.ok("publish", "ana", "finding", "fallo corregido",
+                      "--supersedes", str(ev2["seq"]), "--meta",
+                      self.meta(**{**meta, "scenario": "corregido"}))
+        self.ok("publish", "lider", "finding", "fallo del lider",
+                "--supersedes", str(ev3["seq"]), "--meta",
+                self.meta(**{**meta, "scenario": "del lider"}))
+        # question entera ajena no; identica si
+        self.ok("init", "--objective", "inv", "--mode", "investigar",
+                "--force-new")
+        q = self.ok("publish", "ana", "question", "pregunta original?")
+        self.bad("publish", "beto", "question", "otra pregunta?",
+                 "--supersedes", str(q["seq"]))
+        self.ok("publish", "beto", "question", "pregunta original?",
+                "--supersedes", str(q["seq"]))
+        # placement sin expires / measurement con excepcion ajenos no
+        self.ok("init", "--objective", "cam", "--mode", "campana",
+                "--force-new")
+        pl = self.ok("publish", "ana", "placement", "p", "--meta",
+                     self.meta(url="https://foro.example/x",
+                               channel="foro", disclosure=DISC,
+                               status="published", expires="2020-01-01"))
+        self.bad("publish", "beto", "placement", "p",
+                 "--supersedes", str(pl["seq"]), "--meta",
+                 self.meta(url="https://foro.example/x", channel="foro",
+                           disclosure=DISC, status="published"))
+        self.ok("init", "--objective", "opt", "--mode", "optimizar",
+                "--force-new")
+        me = self.ok("publish", "ana", "measurement", "after", "--meta",
+                     self.meta(metric="ms", value=999, unit="ms",
+                               phase="after", direction="lower"))
+        self.bad("publish", "beto", "measurement", "after",
+                 "--supersedes", str(me["seq"]), "--meta",
+                 self.meta(metric="ms", value=999, unit="ms",
+                           phase="after", direction="lower",
+                           baseline_exception="excepcion inventada aqui"))
+        # poc identica ajena no lava independencia (cadena de autores)
+        self.ok("init", "--objective", "seg", "--mode", "seguridad",
+                "--level", "profundo", "--force-new")
+        self.ok("publish", "lider", "security-scope", "alcance",
+                "--meta", self.meta(**self.scope_meta()))
+        ev = self.finding()
+        self.verdict_ok(ev["seq"])
+        poc_meta = dict(command="./poc", environment="VM local",
+                        impact="root local", result="reproduced",
+                        safe_poc=True)
+        poc = self.ok("publish", "ana", "poc", "poc propia",
+                      "--reply-to", str(ev["seq"]), "--meta",
+                      self.meta(**poc_meta))
+        self.ok("publish", "beto", "poc", "poc propia",
+                "--reply-to", str(ev["seq"]),
+                "--supersedes", str(poc["seq"]), "--meta",
+                self.meta(**poc_meta))
+        self.ok("publish", "lider", "disclosure", "reporte", "--meta",
+                self.meta(channel="security@ejemplo.invalid",
+                           status="sent", findings=[ev["seq"]]))
+        self.close_bad()
+        self.ok("publish", "carla", "poc", "poc independiente",
+                "--reply-to", str(ev["seq"]), "--meta",
+                self.meta(**poc_meta))
+        self.ok("publish", "lider", "disclosure", "reporte final",
+                "--meta", self.meta(
+                    channel="security@ejemplo.invalid", status="sent",
+                    findings=[ev["seq"]]))
+        self.close_ok()
+        # retest identico ajeno tampoco lava autoria
+        self.ok("init", "--objective", "aud", "--mode", "auditar",
+                "--level", "profundo", "--force-new")
+        ev = self.finding()
+        self.verdict_ok(ev["seq"])
+        tr_meta = dict(command="pytest -q", exit_code=0, sha=SHA,
+                       retest_of=ev["seq"])
+        tr = self.ok("publish", "ana", "test-result", "retest propio",
+                     "--meta", self.meta(**tr_meta))
+        self.ok("publish", "beto", "test-result", "retest propio",
+                "--supersedes", str(tr["seq"]), "--meta",
+                self.meta(**tr_meta))
+        self.close_bad()
+        self.ok("publish", "carla", "test-result", "retest tercero",
+                "--meta", self.meta(**tr_meta))
+        self.close_ok()
+
+    # 539 identidad: separadores, leet, i/l en toda posicion
+    def test_539_identidad_esqueleto(self):
+        for alias in ("ana.", "ana-", "ana_", "a-na", "a.na", "a_na",
+                      "4na", "@na", "an4", "ᶏna", "ʌna"):
+            self.assertEqual(board.norm_agent(alias),
+                             board.norm_agent("ana"), alias)
+        for alias in ("llder", "lider.", "li-der", "l.ider", "łider",
+                      "ꮁider", "l3der", "lid3r", "1ider", "Iider"):
+            self.assertEqual(board.norm_agent(alias),
+                             board.norm_agent("lider"), alias)
+        for alias in ("aiicia", "alicla", "a1icia", "alicia."):
+            self.assertEqual(board.norm_agent(alias),
+                             board.norm_agent("alicia"), alias)
+        # colision i/l aceptada fail-closed y documentada
+        self.assertEqual(board.norm_agent("alia"),
+                         board.norm_agent("aiia"))
+        self.assertNotEqual(board.norm_agent("niño"),
+                            board.norm_agent("nino"))
+        self.assertNotEqual(board.norm_agent("ivan"),
+                            board.norm_agent("ivana"))
+        self.init("auditar"); self.agents()
+        ev = self.finding()
+        for alias in ("ana.", "a-na", "4na"):
+            r = self.ok("agent", alias, "--role", "impl")
+            self.assertEqual(r["agent"], "ana", alias)
+            self.bad("verdict", str(ev["seq"]), "--by", alias,
+                     "--status", "confirmed", "--final-severity",
+                     "alta", "--reason", "reproducido",
+                     "--evidence", "repro")
+        for alias in ("llder", "łider", "l3der"):
+            r = self.ok("agent", alias, "--role", "lead")
+            self.assertEqual(r["agent"], "lider", alias)
+        self.ok("agent", "alicia", "--role", "impl")
+        ev2 = self.ok("publish", "alicia", "finding", "fallo alicia",
+                      "--meta", self.meta(
+                          location="src/y.py:3", scenario="grave",
+                          evidence="repro", fix="arreglo",
+                          check="test"))
+        r = self.ok("agent", "aiicia", "--role", "impl")
+        self.assertEqual(r["agent"], "alicia")
+        self.bad("verdict", str(ev2["seq"]), "--by", "aiicia",
+                 "--status", "confirmed", "--final-severity", "alta",
+                 "--reason", "reproducido", "--evidence", "repro")
+
+    # 540 approval parity_exempt solo lider (cierre y done)
+    def test_540_approval_parity_solo_lider(self):
+        self.init("refactorizar", "profundo"); self.agents()
+        self.ok("task", "t9", "--title", "x", "--meta", self.meta(
+            zone="a", parity_exempt="motivo real suficientemente largo"))
+        c = self.ok("claim", "t9", "ana")
+        self.ok("publish", "ana", "test-result", "verde", "--task",
+                "t9", "--meta", self.meta(command="pytest -q",
+                                          exit_code=0, sha=SHA))
+        self.ok("publish", "beto", "approval", "exenta por beto",
+                "--meta", self.meta(scope="parity_exempt:t9", hash=SHA,
+                                    expires="2099-01-01"))
+        self.bad("task-status", "t9", "done", "--by", "ana",
+                 "--lease-token", c["lease_token"],
+                 "--evidence", "tests en verde")
+        self.ok("publish", "lider", "approval", "exenta aprobada",
+                "--meta", self.meta(scope="parity_exempt:t9", hash=SHA,
+                                    expires="2099-01-01"))
+        self.ok("task-status", "t9", "done", "--by", "ana",
+                "--lease-token", c["lease_token"],
+                "--evidence", "tests en verde")
+        self.close_ok()
+
+    # 541+558 approval desplegar con scope negado no cuenta
+    def test_541_558_approval_desplegar_negada(self):
+        self.init("desplegar", "profundo"); self.agents()
+        for scope in ("no-prod", "sin despliegue", "prod-denegado",
+                      "no publicar", "release-cancelado",
+                      "despliegue prohibido", "anti-prod",
+                      "prod rechazado", "no desplegar a produccion",
+                      "publicacion denegada", "deploy denegado",
+                      "no desplegar todavia",
+                      "sin aprobacion para deploy",
+                      "despliegue rechazado", "not approved for deploy",
+                      "deploy no aprobado",
+                      "aprobacion denegada para deploy",
+                      "prod vetado", "release blocked"):
+            self.ok("publish", "lider", "approval", "negada",
+                    "--meta", self.meta(scope=scope, hash=SHA,
+                                        expires="2099-01-01"))
+        self.close_bad()
+        self.ok("publish", "lider", "approval", "aprobado",
+                "--meta", self.meta(scope="despliegue a produccion",
+                                    hash=SHA, expires="2099-01-01"))
+        self.close_ok()
+
+    # 542 misma fuente: variantes URL de presentacion/sesion
+    def test_542_url_variantes(self):
+        base = "https://estudio.example/paper"
+        for variante in (
+                "https://estudio.example/paper.php",
+                "https://estudio.example/paper.aspx",
+                "https://estudio.example/paper.jsp",
+                "https://estudio.example/paper.pdf",
+                "https://estudio.example/paper?format=amp",
+                "https://estudio.example/paper?outputType=amp",
+                "https://estudio.example/paper?mobile=1",
+                "https://estudio.example/paper?lang=es",
+                "https://estudio.example/paper?hl=es",
+                "https://es.estudio.example/paper",
+                "https://en.estudio.example/paper",
+                "https://cdn.estudio.example/paper",
+                "https://api.estudio.example/paper",
+                "https://estudio.example/amp/paper",
+                "https://estudio.example/paper;jsessionid=abc",
+                "https://user@estudio.example/paper",
+                "https://user:clave@estudio.example/paper",
+                "https://estudio.example/paper?sessionid=abc",
+                "https://estudio.example/paper?sid=abc",
+                "https://estudio.example/paper?token=abc",
+                "https://estudio.example/paper?cachebust=123",
+                "https://estudio.example/paper?timestamp=123"):
+            self.assertEqual(board.norm_url(variante),
+                             board.norm_url(base), variante)
+        for distinta in ("https://estudio.example/paper-a",
+                         "https://estudio.example/paper-b",
+                         "https://estudio.example/paper?id=1",
+                         "https://otro.example/paper"):
+            self.assertNotEqual(board.norm_url(distinta),
+                                board.norm_url(base), distinta)
+        self.assertNotEqual(
+            board.norm_url("https://estudio.example/paper?id=1"),
+            board.norm_url("https://estudio.example/paper?id=2"))
+        self.assertNotEqual(
+            board.norm_url("https://estudio.example/paper?page=1"),
+            board.norm_url("https://estudio.example/paper?page=2"))
+        self.assertNotEqual(
+            board.norm_url("https://video.example/watch?v=abc123"),
+            board.norm_url("https://video.example/watch?v=xyz789"))
+        # E2E: variante = una raiz; otra real cierra
+        self.init("investigar"); self.agents()
+        q = self.ok("publish", "lider", "question", "pregunta?")
+        ans = self.ok("answer", str(q["seq"]), "ana", "respuesta real")
+        self.ok("ack", "lider", str(ans["seq"]), "ajusto")
+        c = self.ok("publish", "ana", "claim", "afirmo", "--reply-to",
+                    str(q["seq"]))
+        for url, grupo in ((base, "grupo-uno"),
+                           ("https://es.estudio.example/paper.php"
+                            "?format=amp&sessionid=x", "grupo-dos")):
+            self.ok("publish", "ana", "source", "fuente", "--reply-to",
+                    str(c["seq"]), "--meta", self.meta(
+                        url=url, date="2026-12-01", primary=True,
+                        independence_group=grupo))
+        snap = self.ok("snapshot", "--research", "--json")["research"]
+        self.assertEqual(snap["claims"][0]["independent_sources"], 1)
+        self.verdict_ok(c["seq"], sev="media")
+        self.close_bad()
+        self.ok("publish", "ana", "source", "otra fuente",
+                "--reply-to", str(c["seq"]), "--meta", self.meta(
+                    url="https://otro.example/paper",
+                    date="2026-12-01", primary=False,
+                    independence_group="grupo-tres"))
+        self.close_ok()
+
+    # 543 placeholder semantico autorreferente
+    def test_543_placeholder_semantico(self):
+        for texto in ("texto de relleno aqui", "esto es relleno total",
+                      "sin contenido real aqui", "abcd efgh ijkl",
+                      "nada que decir aqui", "esto es una prueba",
+                      "esto es un ejemplo", "contenido de prueba aqui",
+                      "sin texto real todavia",
+                      "relleno para completar el campo",
+                      "palabras sin sentido alguno",
+                      "cualquier cosa escrita aqui",
+                      "filler text here", "this is a test",
+                      "no real content here", "abc def ghi"):
+            self.assertFalse(board._clean_text(texto, 10), texto)
+        for texto in (DISC, "prueba de concepto en VM local",
+                      "ejemplo de uso del canal del programa",
+                      "el dolor de cabeza no impide revisar el codigo",
+                      "superficies polkit: pkexec y polkitd; metodos: "
+                      "revision de codigo y fuzzing",
+                      "aviso legal publicado en el canal del programa"):
+            self.assertTrue(board._clean_text(texto, 10), texto)
+        self.init("campana"); self.agents()
+        self.bad("publish", "ana", "placement", "p", "--meta",
+                 self.meta(url="https://foro.example/x", channel="foro",
+                           disclosure="texto de relleno aqui",
+                           status="published"))
+
+    def _legacy_uv2(self, path):
+        drops = [("run", "close_history"), ("run", "modes_visited"),
+                 ("run", "reconciled_seq"), ("run", "state_version"),
+                 ("events", "location_norm"), ("usage", "run_id"),
+                 ("agents", "backfill_from_seq"),
+                 ("agent_topics", "since_seq"),
+                 ("agent_files", "since_seq")]
+        con = sqlite3.connect(path)
+        con.execute("DROP INDEX IF EXISTS idx_events_location")
+        con.execute("DROP INDEX IF EXISTS idx_usage_run")
+        for tabla, col in drops:
+            con.execute(f"ALTER TABLE {tabla} DROP COLUMN {col}")
+        con.execute("PRAGMA user_version=2")
+        con.commit(); con.close()
+
+    def _visited_legado(self, nombre):
+        import shutil
+        backup = os.path.join(self.dir, nombre + ".db")
+        self.ok("backup", backup)
+        legado = os.path.join(self.dir, nombre + "-legado.db")
+        shutil.copyfile(backup, legado)
+        self._legacy_uv2(legado)
+        text, code = board.run_argv(["--db", legado, "snapshot",
+                                     "--json"])
+        self.assertEqual(code, 0, text)
+        visited = json.loads(text)["run"]["modes_visited"]
+        if isinstance(visited, str):
+            visited = json.loads(visited)
+        return visited
+
+    # 525 modes_visited legado multirun y niveles parciales
+    def test_525_modes_visited_legado(self):
+        self.init("auditar", "profundo"); self.agents()
+        self.ok("publish", "lider", "mode-change", "a seguridad",
+                "--meta", self.meta(**{"from": "auditar",
+                                       "to": "seguridad",
+                                       "reason": "reclasifico el trabajo"}))
+        self.ok("close", "--outcome", "failed",
+                "--reason", "run anterior cerrado", "--agent", "lider")
+        self.ok("init", "--objective", "run2", "--mode", "arreglar",
+                "--level", "profundo", "--force-new")
+        self.assertEqual(self._visited_legado("multi"),
+                         ["arreglar/profundo"])
+        # from sin nivel + to con nivel: no se pierde el tramo profundo
+        self.ok("init", "--objective", "parcial", "--mode", "arreglar",
+                "--level", "profundo", "--force-new")
+        self.ok("publish", "lider", "mode-change", "a auditar",
+                "--meta", self.meta(**{"from": "arreglar",
+                                       "to": "auditar/estandar",
+                                       "reason": "reclasifico el trabajo"}))
+        self.assertEqual(self._visited_legado("parcial"),
+                         ["arreglar/profundo", "auditar/estandar"])
+
+    # 526 evidencia done: negaciones EN simetricas
+    def test_526_evidencia_done_ingles(self):
+        for texto in ("no failures", "no errors", "failures: none",
+                      "errors: none", "zero failures", "zero errors",
+                      "without errors", "never failed", "not failing",
+                      "tests passed, no failures",
+                      "all green, zero errors",
+                      "without errors or failures",
+                      "failure-free run, all green"):
+            self.assertFalse(board._evidence_declares_failure(texto),
+                             texto)
+        for texto in ("no failures but failed", "hubo errores",
+                      "no failures pero fallaron", "errors: 3",
+                      "never passed, failures everywhere"):
+            self.assertTrue(board._evidence_declares_failure(texto),
+                            texto)
+
+    # 527 overlap legado enorme: conservador rapido, sin falso negativo
+    def test_527_overlap_legado_rapido(self):
+        import time as _t
+        for p1, p2 in (("src/" + "*a" * 200 + ".py",
+                        "src/" + "*b" * 200 + ".py"),
+                       ("".join(f"*{c}" for c in "abcdefghij") * 20,
+                        "".join(f"*{c}" for c in "klmnopqrst") * 20)):
+            t0 = _t.time()
+            # conservador True o exacto; falso negativo nunca
+            self.assertTrue(board.patterns_overlap(p1, p2))
+            self.assertLess(_t.time() - t0, 0.5)
+        # dentro de cotas sigue exacto
+        self.assertFalse(board.patterns_overlap("src/*.kt", "src/*.py"))
+        self.assertTrue(board.patterns_overlap("src/*.py", "src/x.py"))
+        self.assertFalse(board.patterns_overlap("src/ui/*", "src/db/*"))
+
+    # 528 readline_timeout: fd reutilizado no hereda resto
+    def test_528_readline_fd_reutilizado(self):
+        rfd, wfd = os.pipe()
+        os.write(wfd, b"uno\ndos\n")
+        self.assertEqual(readline_timeout(rfd, seconds=2), "uno\n")
+        os.close(rfd); os.close(wfd)
+        rfd2, wfd2 = os.pipe()
+        try:
+            os.write(wfd2, b"nueva linea\n")
+            self.assertEqual(readline_timeout(rfd2, seconds=2),
+                             "nueva linea\n")
+        finally:
+            os.close(rfd2); os.close(wfd2)
+
+    # 556 mode-change no lava artefactos pendientes de modos visitados
+    def test_556_mode_change_pendientes_visitados(self):
+        self.init("investigar", "estandar"); self.agents()
+        q = self.ok("publish", "lider", "question", "pregunta abierta?")
+        self.ok("publish", "lider", "mode-change", "a arreglar",
+                "--meta", self.meta(**{"from": "investigar",
+                                       "to": "arreglar",
+                                       "reason": "reclasifico el trabajo"}))
+        self.ok("publish", "ana", "test-result", "verde", "--meta",
+                self.meta(command="pytest -q", exit_code=0, sha=SHA))
+        self.close_bad()
+        ans = self.ok("answer", str(q["seq"]), "ana", "respuesta real")
+        self.ok("ack", "lider", str(ans["seq"]), "ajusto")
+        self.close_ok()
+        # approval-request pendiente de desplegar tampoco se lava
+        self.ok("init", "--objective", "des", "--mode", "desplegar",
+                "--force-new")
+        self.ok("publish", "ana", "approval-request", "pido prod",
+                "--meta", self.meta(scope="prod"))
+        self.ok("publish", "lider", "mode-change", "a arreglar",
+                "--meta", self.meta(**{"from": "desplegar",
+                                       "to": "arreglar",
+                                       "reason": "reclasifico el trabajo"}))
+        self.ok("publish", "ana", "test-result", "verde", "--meta",
+                self.meta(command="pytest -q", exit_code=0, sha=SHA))
+        self.close_bad()
+        self.ok("publish", "lider", "approval", "aprobado prod",
+                "--meta", self.meta(scope="prod", hash=SHA,
+                                    expires="2099-01-01"))
+        self.close_ok()
+        # investigar sin preguntas ni claims reclasifica y cierra
+        self.ok("init", "--objective", "inv", "--mode", "investigar",
+                "--force-new")
+        self.ok("publish", "lider", "mode-change", "a arreglar",
+                "--meta", self.meta(**{"from": "investigar",
+                                       "to": "arreglar",
+                                       "reason": "reclasifico el trabajo"}))
+        self.ok("publish", "ana", "test-result", "verde", "--meta",
+                self.meta(command="pytest -q", exit_code=0, sha=SHA))
+        self.close_ok()
+
+    # 557 phase0/protocol placeholder no publica
+    def test_557_phase0_protocol_placeholder(self):
+        self.init("crear"); self.agents()
+        for m in (dict(scope="TODO", decision="TODO", kind="hibrido",
+                       options=["TODO", "TODO"], reuse=["TODO"]),
+                  dict(scope="x", decision="x", kind="hibrido",
+                       options=["a", "b"]),
+                  dict(scope="crear el sistema nuevo",
+                       decision="desde cero con base propia",
+                       kind="hibrido", options=["TODO", "comprar"],
+                       reuse=["base propia"])):
+            self.bad("publish", "ana", "phase0", "fase", "--meta",
+                     self.meta(**m))
+        self.ok("publish", "ana", "phase0", "fase 0", "--meta",
+                self.meta(scope="crear el sistema nuevo",
+                           decision="desde cero con base propia",
+                           kind="hibrido",
+                           options=["propio", "comprar"],
+                           reuse=["base propia"]))
+        self.close_ok()
+        self.ok("init", "--objective", "inv", "--mode", "investigar",
+                "--level", "profundo", "--force-new")
+        for key in ("queries", "inclusion", "exclusion"):
+            m = self.protocol_meta()
+            m[key] = ["TODO"]
+            self.bad("publish", "lider", "protocol", "protocolo",
+                     "--meta", self.meta(**m))
+        self.ok("publish", "lider", "protocol", "protocolo",
+                "--meta", self.meta(**self.protocol_meta()))
 
 
 if __name__ == "__main__":

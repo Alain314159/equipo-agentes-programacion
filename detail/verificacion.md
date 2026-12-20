@@ -4,8 +4,6 @@
 
 - Mapa de repo antes de explorar: `scripts/repo_map.py <ruta>`
   (PageRank sintactico, presupuesto duro). Orienta, no prueba.
-- Busqueda en memoria: `scripts/memory_search.py "consulta"` (FTS5/BM25).
-- Choques entre ramas: `scripts/check_branches.py` (merge-tree).
 - CI verificacion: cache Gradle + jobs paralelos tests/lint/build,
   fail-fast; lint fuera del camino critico o acotado al diff.
 - Robolectric 4.18.1 en rama verify del fork, SDK fijado 36: UI Android

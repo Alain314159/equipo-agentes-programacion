@@ -30,8 +30,8 @@ Publicar al descubrir. Un archivo, un dueno; archivo caliente
 (lockfile, migraciones) con dueno unico. Conflicto semantico no lo
 caza git: puerta tras cada integracion = tests de contrato + suite
 sobre el **arbol fusionado exacto**, **SHA fusionado** registrado
-como `test-result`; si cambia, se repite. `check_branches.py` antes
-de integrar; integracion serial. Planificados/terminados no reciben
+como `test-result`; si cambia, se repite. Integracion serial.
+Planificados/terminados no reciben
 entregas; namespaces por problema, tema comun solo para solapes.
 
 | Comando | Cuando |

@@ -77,11 +77,9 @@ hagan falta según los frentes reales, nunca un número fijo.
   texto, skills y permisos se inyectan en el brief; sin perfil, el
   brief es el de siempre (en seguridad, sin perfil se rechaza salvo
   `sin_perfil_motivo` explícito). Ejemplo ejecutable más abajo.
-- `scripts/repo_map.py`, `scripts/memory_search.py`,
-  `scripts/check_branches.py`, `scripts/board_mcp.py` — mapa de repo,
-  búsqueda en memoria, choques entre ramas y acceso MCP a la pizarra
-  (paridad casi completa con el CLI; excluidos `serve`/`batch`/`watch`,
-  que son daemon/streaming).
+- `scripts/repo_map.py`, `scripts/board_mcp.py` — mapa de repo y
+  acceso MCP a la pizarra (paridad casi completa con el CLI;
+  excluidos `serve`/`batch`/`watch`, que son daemon/streaming).
 - `scripts/gemini_worker.py`, `scripts/pr_review.py` — segunda mirada
   con modelos externos gratuitos. Opcionales: necesitan claves/conector
   propios y solo deben ver código público (ver privacidad en

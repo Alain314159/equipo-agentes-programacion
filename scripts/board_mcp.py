@@ -53,13 +53,27 @@ Validacion de protocolo (ningun mensaje tumba el servidor):
 - exito: content de texto y, si board.py imprimio JSON, el mismo objeto
   en structuredContent para no tener que re-parsear texto.
 
-Seguridad de argv: las opciones van como --flag=valor y los posicionales
-tras un separador --, asi un valor como "--help" es un dato literal
-(nombre de agente, resumen, ruta) y nunca una opcion de argparse que
-devuelva un falso exito sin hacer nada.
+Seguridad de argv: las opciones van como --flag=valor (tambien las
+extra: token_hash/by_token/lease_token/by/cost_unknown_reason) y los
+posicionales tras un separador --, asi un valor como "--help" es un
+dato literal (nombre de agente, resumen, ruta) y nunca una opcion de
+argparse que devuelva un falso exito sin hacer nada.
+
+Schema y validacion coinciden (642/643): presente vacio en identidad,
+referencias, tokens, rutas, provider o CSV es -32602 (nunca omitido
+en silencio; detail/evidence/result vacios si son valor del CLI);
+minLength/maxLength anuncian los caps que call aplica (texto 65536,
+summary/title 4096, remember 2000, provider/model/phase 128) con
+rechazo limpio antes de argv; mode/level sin enum exacto porque el
+CLI acepta variantes normalizadas y el schema lo declara. Rangos
+ttl_min [1, 1440] y wait seconds [0, 86400], los de board.py.
+tools/list anuncia title/outputSchema/annotations por tool y pagina
+con cursor opaco (cursor invalido = -32602).
 """
 import argparse
 import ast
+import base64
+import binascii
 import json
 import math
 import os
@@ -76,7 +90,7 @@ BOARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "board.py")
 # decide si le sirve (negociacion estandar MCP).
 SUPPORTED_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 PROTOCOL_VERSION = SUPPORTED_VERSIONS[0]
-SERVER_INFO = {"name": "equipo-programacion-board", "version": "2.1.0"}
+SERVER_INFO = {"name": "equipo-programacion-board", "version": "2.2.0"}
 
 # Subcomandos CLI sin herramienta MCP, a proposito: son procesos
 # largos/streaming (daemon, lote por stdin, vigilancia continua), no
@@ -165,8 +179,24 @@ ACK_IMPACTS = ["no-afecta", "ajusto", "bloqueado"]
 MAX_SEQ = 2 ** 63 - 1          # entero SQLite
 MAX_TOKENS = 10 ** 15
 MAX_USD = 10 ** 9
-MAX_TTL_MIN = 60 * 24 * 365    # un ano de reserva
-MAX_WAIT_SECONDS = 3600
+# Rangos identicos a board.py (641): reserva [1, 1440] minutos y
+# espera [0, 86400] segundos; ni mas anchos (board rechazaria tras
+# anunciar valido) ni mas estrechos (recortaria el CLI).
+MAX_TTL_MIN = 24 * 60
+MIN_TTL_MIN = 1
+MAX_WAIT_SECONDS = 86400
+# Cap limpio de texto (643): el mayor campo de board.py admite
+# 65536 caracteres (detail/evidence/meta); por encima, MCP rechaza
+# con -32602 antes de que argv reviente con E2BIG (>128 KB).
+MAX_TEXT_CHARS = 65536
+MAX_SUMMARY_CHARS = 4096
+MAX_TITLE_CHARS = 4096
+MAX_REMEMBER_CHARS = 2000
+MAX_COST_WORD_CHARS = 128
+MAX_AGENT_NAME_CHARS = 64
+MAX_ROLE_CHARS = 64
+MAX_META_CHARS = 65536
+TOOLS_PAGE_SIZE = 50
 # Techos de transporte (ver docstring): sin ellos una linea de 30 MB o
 # un snapshot --full enorme se cargaban enteros en memoria varias veces.
 MAX_LINE_BYTES = 1024 * 1024
@@ -183,21 +213,38 @@ def _schema(props, required=()):
             "required": list(required), "additionalProperties": False}
 
 
-_STR = {"type": "string"}
-# _req_str exige texto no vacio tras strip: el schema lo refleja.
-_REQ_STR = {"type": "string", "minLength": 1, "pattern": r"\S"}
+def _str_schema(max_length=MAX_TEXT_CHARS, nonempty=False):
+    schema = {"type": "string", "maxLength": max_length}
+    if nonempty:
+        # _opt_str(nonempty=True)/_req_str exigen texto no vacio tras
+        # strip: el schema lo refleja (642/643), no lo omite.
+        schema.update({"minLength": 1, "pattern": r"\S"})
+    return schema
+
+
+# Texto libre donde el vacio es un valor del CLI (detail/evidence/
+# result): solo maxLength. El resto de opcionales (identidad,
+# referencias, tokens, rutas, provider...) usan _NONEMPTY: presente
+# vacio es -32602, nunca un omitido silencioso (642).
+_STR = _str_schema()
+_NONEMPTY = _str_schema(nonempty=True)
+_REQ_STR = _str_schema(nonempty=True)
 _BOOL = {"type": "boolean"}
 # En forma lista cada item es UN valor: sin comas (board.py parte el CSV
 # por comas y un glob "src/*.{py,js}" se partiria en dos patrones
 # inutiles con ok:true; _opt_csv lo rechaza con -32602) y no vacio.
 _CSV_ITEMS = {"type": "string", "minLength": 1,
+              "maxLength": MAX_TEXT_CHARS,
               "pattern": r"^[^,]*\S[^,]*$"}
+# Presente vacio ("" o []) es -32602 en todo CSV (642): minLength
+# rige para la forma texto, minItems para la lista.
 _CSV = {"type": ["string", "array"], "items": _CSV_ITEMS,
+        "minLength": 1, "minItems": 1, "maxLength": MAX_TEXT_CHARS,
+        "pattern": r"\S",
         "description": "texto separado por comas o lista de textos "
-                       "(en lista, ningun item puede llevar comas)"}
-# files de board_reserve es obligatorio y no vacio en ambas formas:
-# minLength rige para el texto, minItems para la lista.
-_CSV_REQUIRED = dict(_CSV, minLength=1, minItems=1, pattern=r"\S")
+                       "(en lista, ningun item puede llevar comas; "
+                       f"total max {MAX_TEXT_CHARS} caracteres)"}
+_CSV_REQUIRED = _CSV
 _SEQ = {"type": "integer", "minimum": 1, "maximum": MAX_SEQ}
 _TOKENS = {"type": "integer", "minimum": 0, "maximum": MAX_TOKENS}
 _USD = {"type": "number", "minimum": 0, "maximum": MAX_USD}
@@ -205,7 +252,21 @@ _COUNT = {"type": "integer", "minimum": 0, "maximum": MAX_TOKENS}
 
 
 def _enum(values):
-    return {"type": "string", "enum": list(values)}
+    return {"type": "string", "enum": list(values),
+            "maxLength": MAX_TEXT_CHARS}
+
+
+def _norm_enum_schema(values, que):
+    """mode/level: el CLI normaliza caso/acentos/espacios/fullwidth
+    (campaña, CAMPAÑA, Estándar valen), asi que un enum exacto en el
+    schema anunciaria menos de lo que call acepta (643). Sin enum:
+    texto no vacio y los valores canonicos en la descripcion; la
+    validacion real normaliza y rechaza lo demas con -32602."""
+    return {"type": "string", "minLength": 1, "pattern": r"\S",
+            "maxLength": MAX_TEXT_CHARS,
+            "description": f"{que}: uno de {sorted(values)}; se "
+                           f"aceptan variantes normalizadas (caso, "
+                           f"acentos y espacios) como en el CLI"}
 
 
 TOOLS = [
@@ -214,17 +275,21 @@ TOOLS = [
                     "aceptacion, modo y nivel. force_new crea un run "
                     "nuevo aunque ya exista uno.",
      "inputSchema": _schema({
-         "objective": _REQ_STR, "repo": _STR, "acceptance": _STR,
-         "memory": _STR, "mode": _enum(MODES), "level": _enum(LEVELS),
-         "force_new": _BOOL, "agent": _STR, "reason": _STR},
+         "objective": _REQ_STR, "repo": _NONEMPTY,
+         "acceptance": _NONEMPTY, "memory": _NONEMPTY,
+         "mode": _norm_enum_schema(MODES, "modo"),
+         "level": _norm_enum_schema(LEVELS, "nivel"),
+         "force_new": _BOOL, "agent": _NONEMPTY, "reason": _NONEMPTY},
          ["objective", "mode"])},
     {"name": "board_agent",
      "description": "Registra/actualiza un agente y sus suscripciones "
                     "(topics y files; admiten glob).",
      "inputSchema": _schema({
-         "name": _REQ_STR, "role": _REQ_STR, "topics": _CSV, "files": _CSV,
+         "name": _str_schema(MAX_AGENT_NAME_CHARS, nonempty=True),
+         "role": _str_schema(MAX_ROLE_CHARS, nonempty=True),
+         "topics": _CSV, "files": _CSV,
          "status": _enum(AGENT_STATUSES_ALL),
-         "clear_topics": _BOOL, "clear_files": _BOOL, "by": _STR},
+         "clear_topics": _BOOL, "clear_files": _BOOL, "by": _NONEMPTY},
          ["name", "role"])},
     {"name": "board_agent_status",
      "description": "Cambia el estado de un agente (planned, active o "
@@ -232,7 +297,7 @@ TOOLS = [
                     "le tocan.",
      "inputSchema": _schema({
          "name": _REQ_STR, "status": _enum(AGENT_STATUSES_ALL),
-         "by": _STR},
+         "by": _NONEMPTY},
          ["name", "status"])},
     {"name": "board_publish",
      "description": "Publica un evento en la pizarra y lo entrega al "
@@ -243,18 +308,20 @@ TOOLS = [
      "inputSchema": _schema({
          "author": _REQ_STR,
          "type": _enum(EVENT_TYPES),
-         "summary": _REQ_STR,
+         "summary": _str_schema(MAX_SUMMARY_CHARS, nonempty=True),
          "severity": _enum(SEVERITIES),
          "confidence": _enum(CONFIDENCES),
          "detail": _STR, "evidence": _STR,
-         "topics": _CSV, "files": _CSV, "task": _STR, "to": _CSV,
-         "namespace": _STR,
+         "topics": _CSV, "files": _CSV, "task": _NONEMPTY, "to": _CSV,
+         "namespace": _NONEMPTY,
          "supersedes": _SEQ,
          "expect_version": {"type": "integer", "minimum": 0,
                             "maximum": MAX_SEQ},
          "reply_to": _SEQ,
          "meta": {"type": "object",
-                  "description": "objeto JSON con los campos del tipo"}},
+                  "description": "objeto JSON con los campos del tipo "
+                                 f"(max {MAX_META_CHARS} caracteres "
+                                 f"serializado, como en board.py)"}},
          ["author", "type", "summary"])},
     {"name": "board_inbox",
      "description": "Avisos sin confirmar de un agente (digest=true "
@@ -278,31 +345,37 @@ TOOLS = [
                     "parent y meta opcionales; redefinir una tarea viva "
                     "exige by/lease_token del dueno).",
      "inputSchema": _schema({
-         "id": _REQ_STR, "title": _REQ_STR, "detail": _STR,
-         "depends": _CSV, "files": _CSV, "namespace": _STR,
-         "parent": _STR, "meta": {"type": "object"},
-         "by": _STR, "lease_token": _STR},
+         "id": _REQ_STR,
+         "title": _str_schema(MAX_TITLE_CHARS, nonempty=True),
+         "detail": _STR,
+         "depends": _CSV, "files": _CSV, "namespace": _NONEMPTY,
+         "parent": _NONEMPTY,
+         "meta": {"type": "object",
+                  "description": "objeto JSON (max "
+                                 f"{MAX_META_CHARS} caracteres "
+                                 "serializado, como en board.py)"},
+         "by": _NONEMPTY, "lease_token": _NONEMPTY},
          ["id", "title"])},
     {"name": "board_claim",
      "description": "Un agente reclama una tarea (respeta dependencias "
                     "y lease del dueno actual).",
      "inputSchema": _schema({"task": _REQ_STR, "agent": _REQ_STR,
-                             "lease_token": _STR},
+                             "lease_token": _NONEMPTY},
                             ["task", "agent"])},
     {"name": "board_task_status",
      "description": "Cambia el estado de una tarea; done exige evidencia "
                     "y no tener avisos importantes sin confirmar.",
      "inputSchema": _schema({
          "task": _REQ_STR, "status": _enum(TASK_STATUSES),
-         "evidence": _STR, "result": _STR, "by": _STR,
-         "lease_token": _STR},
+         "evidence": _STR, "result": _STR, "by": _NONEMPTY,
+         "lease_token": _NONEMPTY},
          ["task", "status"])},
     {"name": "board_reserve",
      "description": "Reserva patrones de archivo para un agente; falla "
                     "si otro agente ya los tiene reservados.",
      "inputSchema": _schema({
-         "agent": _REQ_STR, "files": _CSV_REQUIRED, "task": _STR,
-         "ttl_min": {"type": "number", "exclusiveMinimum": 0,
+         "agent": _REQ_STR, "files": _CSV_REQUIRED, "task": _NONEMPTY,
+         "ttl_min": {"type": "number", "minimum": MIN_TTL_MIN,
                      "maximum": MAX_TTL_MIN,
                      "description": "caducidad de la reserva, minutos"}},
          ["agent", "files"])},
@@ -312,9 +385,9 @@ TOOLS = [
                     "lease_token de la tarea o by lider (con by_token "
                     "si el lider tiene token); agent_token si el "
                     "agente lo tiene.",
-     "inputSchema": _schema({"agent": _REQ_STR, "task": _STR,
-                             "lease_token": _STR, "by": _STR,
-                             "by_token": _STR}, ["agent"])},
+     "inputSchema": _schema({"agent": _REQ_STR, "task": _NONEMPTY,
+                             "lease_token": _NONEMPTY, "by": _NONEMPTY,
+                             "by_token": _NONEMPTY}, ["agent"])},
     {"name": "board_verdict",
      "description": "Veredicto independiente sobre un finding/claim "
                     "(el autor no puede verificarse a si mismo).",
@@ -327,7 +400,8 @@ TOOLS = [
      "description": "Rechaza un finding/claim (veredicto rejected sin "
                     "severidad final).",
      "inputSchema": _schema({
-         "seq": _SEQ, "by": _REQ_STR, "reason": _STR, "evidence": _STR},
+         "seq": _SEQ, "by": _REQ_STR, "reason": _NONEMPTY,
+         "evidence": _STR},
          ["seq", "by"])},
     {"name": "board_answer",
      "description": "Responde una pregunta (evento question) al autor.",
@@ -336,18 +410,19 @@ TOOLS = [
     {"name": "board_heartbeat",
      "description": "Latido de un agente: renueva su presencia y el "
                     "lease de sus tareas running.",
-     "inputSchema": _schema({"agent": _REQ_STR, "token": _STR,
-                               "task": _STR}, ["agent"])},
+     "inputSchema": _schema({"agent": _REQ_STR, "token": _NONEMPTY,
+                               "task": _NONEMPTY}, ["agent"])},
     {"name": "board_reclaim",
      "description": "Lista tareas running con lease caducado y, si se "
                     "pasa by, las reclama para ese agente.",
-     "inputSchema": _schema({"by": _STR, "task": _STR})},
+     "inputSchema": _schema({"by": _NONEMPTY, "task": _NONEMPTY})},
     {"name": "board_context",
      "description": "Paquete de contexto minimo para un agente "
                     "(objetivo, tarea, decisiones, buzon; delta=true "
                     "solo lo nuevo desde la ultima vez).",
      "inputSchema": _schema({
-         "agent": _REQ_STR, "task": _STR, "delta": _BOOL, "namespace": _STR},
+         "agent": _REQ_STR, "task": _NONEMPTY, "delta": _BOOL,
+         "namespace": _NONEMPTY},
          ["agent"])},
     {"name": "board_snapshot",
      "description": "Estado de la pizarra (markdown, o JSON con "
@@ -365,8 +440,9 @@ TOOLS = [
     {"name": "board_remember",
      "description": "Anota una linea en la memoria persistente del run "
                     "(ruta de init --memory, o path si se pasa).",
-     "inputSchema": _schema({"text": _REQ_STR, "path": _STR,
-                             "by": _STR}, ["text"])},
+     "inputSchema": _schema(
+         {"text": _str_schema(MAX_REMEMBER_CHARS, nonempty=True),
+             "path": _NONEMPTY, "by": _NONEMPTY}, ["text"])},
     {"name": "board_wait",
      "description": "Espera bloqueando hasta que el agente tenga avisos "
                     "sin confirmar (important/critical; include_info "
@@ -390,8 +466,13 @@ TOOLS = [
      "inputSchema": _schema({
          "task": _REQ_STR, "input_tokens": _TOKENS,
          "output_tokens": _TOKENS, "usd": _USD,
-         "provider": _STR, "agent": _STR, "model": _STR,
-         "phase": _STR, "idempotency_key": _STR, "force": _BOOL},
+         "provider": _str_schema(MAX_COST_WORD_CHARS, nonempty=True),
+         "agent": _NONEMPTY,
+         "model": _str_schema(MAX_COST_WORD_CHARS, nonempty=True),
+         "phase": _str_schema(MAX_COST_WORD_CHARS, nonempty=True),
+         "idempotency_key": _str_schema(MAX_COST_WORD_CHARS,
+                                        nonempty=True),
+         "force": _BOOL},
          ["task"])},
     {"name": "board_report",
      "description": "Informe del run: tiempos, tokens/coste por "
@@ -404,7 +485,7 @@ TOOLS = [
                     "atomico, sha256 en la salida). Sin path crea "
                     "<db>.bak-<fecha-hora UTC>; no sobrescribe salvo "
                     "overwrite=true (alias force).",
-     "inputSchema": _schema({"path": _STR, "overwrite": _BOOL,
+     "inputSchema": _schema({"path": _NONEMPTY, "overwrite": _BOOL,
                                "force": _BOOL})},
     {"name": "board_restore",
      "description": "Restaura la pizarra desde un backup validado "
@@ -424,13 +505,17 @@ TOOLS = [
                     "errores al cerrar; force re-cierra un run cerrado.",
      "inputSchema": _schema({
          "outcome": _enum(OUTCOMES),
-         "reason": _STR, "force": _BOOL,
-         "cost_unknown_reason": _STR,
+         "reason": _NONEMPTY, "force": _BOOL,
+         "cost_unknown_reason": _NONEMPTY,
          "errors_before": _COUNT, "errors_after": _COUNT,
          "input_tokens": _TOKENS, "output_tokens": _TOKENS,
-         "cost_usd": _USD, "provider": _STR, "agent": _STR,
-         "report_resultado": _STR, "report_evidencia": _STR,
-         "report_pendiente": _STR, "report_coverage": _STR},
+         "cost_usd": _USD,
+         "provider": _str_schema(MAX_COST_WORD_CHARS, nonempty=True),
+         "agent": _NONEMPTY,
+         "report_resultado": _NONEMPTY,
+         "report_evidencia": _NONEMPTY,
+         "report_pendiente": _NONEMPTY,
+         "report_coverage": _NONEMPTY},
         ["outcome"])},
 ]
 # Token por agente (paridad CLI): las tools que actuan como un
@@ -445,18 +530,78 @@ TOKEN_TOOLS = {"board_agent", "board_agent_status", "board_publish",
                "board_reclaim", "board_remember"}
 for _t in TOOLS:
     if _t["name"] in TOKEN_TOOLS:
-        _t["inputSchema"]["properties"]["agent_token"] = _STR
+        _t["inputSchema"]["properties"]["agent_token"] = _NONEMPTY
     if _t["name"] == "board_task_status":
-        _t["inputSchema"]["properties"]["cost_unknown_reason"] = _STR
+        _t["inputSchema"]["properties"]["cost_unknown_reason"] = \
+            _NONEMPTY
     if _t["name"] == "board_agent":
         _t["inputSchema"]["properties"].update(
             {"mint_token": _BOOL, "rotate_token": _BOOL,
-             "token_hash": _STR, "by_token": _STR})
+             "token_hash": _NONEMPTY, "by_token": _NONEMPTY})
     if _t["name"] == "board_agent_status":
-        _t["inputSchema"]["properties"]["by_token"] = _STR
+        _t["inputSchema"]["properties"]["by_token"] = _NONEMPTY
     if _t["name"] == "board_cost":
         _t["inputSchema"]["properties"].update(
-            {"by": _STR, "by_token": _STR, "lease_token": _STR})
+            {"by": _NONEMPTY, "by_token": _NONEMPTY,
+             "lease_token": _NONEMPTY})
+# title/outputSchema/annotations (446): toda tool los anuncia y
+# structuredContent siempre es un objeto conforme al outputSchema
+# (el JSON de board.py tal cual, {items: [...]} si devuelve lista,
+# {text: ...} si devuelve markdown, {ok: false, error: {...}} si
+# isError). Las annotations son pistas MCP, no puertas: readOnly
+# solo donde el comando no escribe (inbox/context/wait hacen
+# backfill o marcan visto, asi que no), destructive donde puede
+# reemplazar estado (init --force-new, close, backup --force,
+# restore), openWorld false: todo es la pizarra local.
+_TOOL_TITLES = {
+    "board_init": "Inicializar run", "board_agent": "Registrar agente",
+    "board_agent_status": "Estado de agente",
+    "board_publish": "Publicar evento", "board_inbox": "Buzon",
+    "board_ack": "Confirmar aviso",
+    "board_ack_all": "Confirmar avisos en masa",
+    "board_task": "Crear/actualizar tarea",
+    "board_claim": "Reclamar tarea",
+    "board_task_status": "Estado de tarea",
+    "board_reserve": "Reservar zona", "board_release": "Liberar zona",
+    "board_verdict": "Veredicto", "board_reject": "Rechazar hallazgo",
+    "board_answer": "Responder pregunta",
+    "board_heartbeat": "Latido", "board_reclaim": "Recuperar caducadas",
+    "board_context": "Contexto", "board_snapshot": "Estado pizarra",
+    "board_next_actions": "Proximas acciones",
+    "board_remember": "Anotar en memoria", "board_wait": "Esperar avisos",
+    "board_cost": "Registrar coste", "board_report": "Informe del run",
+    "board_backup": "Copia de la pizarra",
+    "board_restore": "Restaurar pizarra",
+    "board_integrity": "Integridad", "board_close": "Cerrar run",
+}
+_READ_ONLY_TOOLS = {"board_snapshot", "board_next_actions",
+                    "board_report", "board_integrity"}
+_DESTRUCTIVE_TOOLS = {"board_init", "board_close", "board_backup",
+                      "board_restore"}
+_IDEMPOTENT_TOOLS = _READ_ONLY_TOOLS | {"board_ack", "board_ack_all",
+                                        "board_release",
+                                        "board_heartbeat"}
+_OUTPUT_SCHEMA = {
+    "type": "object",
+    "description": "Objeto JSON de board.py; {items: [...]} si el "
+                   "CLI devuelve una lista, {text: ...} si devuelve "
+                   "markdown, {ok: false, error: {...}} si isError",
+    "properties": {"ok": {"type": "boolean"},
+                   "items": {"type": "array"},
+                   "text": {"type": "string"},
+                   "error": {"type": "object"}},
+    "additionalProperties": True,
+}
+for _t in TOOLS:
+    _t["title"] = _TOOL_TITLES[_t["name"]]
+    _t["outputSchema"] = _OUTPUT_SCHEMA
+    _t["annotations"] = {
+        "title": _TOOL_TITLES[_t["name"]],
+        "readOnlyHint": _t["name"] in _READ_ONLY_TOOLS,
+        "destructiveHint": _t["name"] in _DESTRUCTIVE_TOOLS,
+        "idempotentHint": _t["name"] in _IDEMPOTENT_TOOLS,
+        "openWorldHint": False,
+    }
 TOOL_NAMES = {t["name"] for t in TOOLS}
 
 
@@ -483,11 +628,18 @@ def _is_clean_text(v):
     return True
 
 
-def _check_text(tool, key, v):
+def _check_text(tool, key, v, max_length=MAX_TEXT_CHARS):
     if not _is_clean_text(v):
         raise InvalidParams(
             f"{tool}: '{key}' contiene NUL o surrogates solitarios",
             {"tool": tool, "argument": key})
+    if len(v) > max_length:
+        # Cap limpio (643): -32602 aqui, no E2BIG al lanzar board.py
+        # ni el rechazo tardio del CLI tras anunciar sin maxLength.
+        raise InvalidParams(
+            f"{tool}: '{key}' demasiado largo: {len(v)} caracteres "
+            f"(max {max_length})",
+            {"tool": tool, "argument": key, "max_length": max_length})
     return v
 
 
@@ -500,12 +652,12 @@ def _check_args(tool, args, allowed):
              "allowed_arguments": sorted(allowed)})
 
 
-def _req_str(tool, args, key):
+def _req_str(tool, args, key, max_length=MAX_TEXT_CHARS):
     v = args.get(key)
     if not isinstance(v, str) or not v.strip():
         raise InvalidParams(f"{tool}: '{key}' obligatorio (texto no vacio)",
                             {"tool": tool, "argument": key})
-    return _check_text(tool, key, v)
+    return _check_text(tool, key, v, max_length)
 
 
 def _present(tool, args, key):
@@ -523,7 +675,12 @@ def _present(tool, args, key):
     return True, v
 
 
-def _opt_str(tool, args, key, nonempty=False):
+def _opt_str(tool, args, key, nonempty=False,
+             max_length=MAX_TEXT_CHARS):
+    """Ausente = None (omitido). Presente vacio: con nonempty=True
+    es -32602 (642: identidad/referencia/token/ruta/provider no se
+    omiten en silencio); sin el, el vacio es el valor y viaja como
+    --flag= (detail/evidence/result, paridad CLI de 443)."""
     present, v = _present(tool, args, key)
     if not present:
         return None
@@ -534,7 +691,7 @@ def _opt_str(tool, args, key, nonempty=False):
         raise InvalidParams(
             f"{tool}: '{key}' no puede ser vacio (omite el argumento)",
             {"tool": tool, "argument": key})
-    return _check_text(tool, key, v) or None
+    return _check_text(tool, key, v, max_length)
 
 
 def _norm_enum_word(v):
@@ -641,8 +798,14 @@ def _opt_csv(tool, args, key):
     partirlo en silencio; la forma texto sigue siendo el CSV.
     """
     present, v = _present(tool, args, key)
-    if not present or v == "" or v == []:
+    if not present:
         return None
+    if v == "" or v == [] or (isinstance(v, str)
+                              and not v.strip(" ,")):
+        raise InvalidParams(
+            f"{tool}: '{key}' no puede ser vacio "
+            f"(omite el argumento)",
+            {"tool": tool, "argument": key})
     if isinstance(v, str):
         return _check_text(tool, key, v)
     if isinstance(v, list) and all(isinstance(x, str) and x.strip()
@@ -656,7 +819,9 @@ def _opt_csv(tool, args, key):
                 f"valor por la coma; pasa cada valor como item "
                 f"separado o usa la forma texto CSV",
                 {"tool": tool, "argument": key, "item": con_coma[0]})
-        return ",".join(_check_text(tool, key, x) for x in items)
+        return _check_text(tool, key,
+                           ",".join(_check_text(tool, key, x)
+                                    for x in items))
     raise InvalidParams(
         f"{tool}: '{key}' debe ser texto con comas o lista de textos",
         {"tool": tool, "argument": key})
@@ -692,6 +857,14 @@ def _opt_meta(tool, args, key="meta"):
             f"{type(v).__name__}",
             {"tool": tool, "argument": key})
     _check_json_value(tool, key, v)
+    # board.py capa el meta serializado (MAX_META_BYTES, medido con
+    # ensure_ascii por defecto): mismo cap limpio aqui (643).
+    if len(json.dumps(v, allow_nan=False)) > MAX_META_CHARS:
+        raise InvalidParams(
+            f"{tool}: '{key}' demasiado largo serializado "
+            f"(max {MAX_META_CHARS} caracteres)",
+            {"tool": tool, "argument": key,
+             "max_length": MAX_META_CHARS})
     return json.dumps(v, ensure_ascii=False, allow_nan=False)
 
 
@@ -872,7 +1045,11 @@ def run_board(db, tool, argv, timeout=60, inflight=None):
         elif isinstance(parsed, list):
             structured = {"items": parsed}
     except ValueError:
-        pass  # snapshot/context en markdown: solo texto
+        pass
+    if structured is None:
+        # snapshot/context en markdown: {text: ...} para que
+        # structuredContent conforme siempre el outputSchema (446).
+        structured = {"text": text}
     return _tool_result(text, structured=structured)
 
 def board_backup(db, tool, args, inflight=None):
@@ -925,23 +1102,23 @@ def call_tool(db, name, args, inflight=None):
     timeout = 60
     agent_token = None
     if t in TOKEN_TOOLS and "agent_token" in args:
-        agent_token = _opt_str(t, args, "agent_token")
+        agent_token = _opt_str(t, args, "agent_token", nonempty=True)
         args = {k: v for k, v in args.items() if k != "agent_token"}
     extra_argv = []
     if t == "board_task_status" and "cost_unknown_reason" in args:
-        _v = _opt_str(t, args, "cost_unknown_reason")
+        _v = _opt_str(t, args, "cost_unknown_reason", nonempty=True)
         args = {k: v for k, v in args.items()
                 if k != "cost_unknown_reason"}
-        if _v:
-            extra_argv += ["--cost-unknown-reason", _v]
+        extra_argv.append(f"--cost-unknown-reason={_v}")
     if t in ("board_agent", "board_agent_status"):
         for _k, _flag in (("token_hash", "--token-hash"),
                           ("by_token", "--by-token")):
             if _k in args:
-                _v = _opt_str(t, args, _k)
+                _v = _opt_str(t, args, _k, nonempty=True)
                 args = {k: v for k, v in args.items() if k != _k}
-                if _v:
-                    extra_argv += [_flag, _v]
+                # --flag=valor (640): un valor "-x" es literal, no
+                # una opcion que rompa argparse.
+                extra_argv.append(f"{_flag}={_v}")
         for _k, _flag in (("mint_token", "--mint-token"),
                           ("rotate_token", "--rotate-token")):
             if _k in args:
@@ -953,10 +1130,9 @@ def call_tool(db, name, args, inflight=None):
         for _k, _flag in (("by", "--by"), ("by_token", "--by-token"),
                           ("lease_token", "--lease-token")):
             if _k in args:
-                _v = _opt_str(t, args, _k)
+                _v = _opt_str(t, args, _k, nonempty=True)
                 args = {k: v for k, v in args.items() if k != _k}
-                if _v:
-                    extra_argv += [_flag, _v]
+                extra_argv.append(f"{_flag}={_v}")
     if t == "board_backup":
         return board_backup(db, t, args, inflight=inflight)
     if t == "board_init":
@@ -965,23 +1141,25 @@ def call_tool(db, name, args, inflight=None):
                               "reason"))
         argv = ["init"]
         _add(argv, "--objective", _req_str(t, args, "objective"))
-        _add(argv, "--repo", _opt_str(t, args, "repo"))
-        _add(argv, "--acceptance", _opt_str(t, args, "acceptance"))
-        _add(argv, "--memory", _opt_str(t, args, "memory"))
+        _add(argv, "--repo", _opt_str(t, args, "repo", nonempty=True))
+        _add(argv, "--acceptance",
+             _opt_str(t, args, "acceptance", nonempty=True))
+        _add(argv, "--memory", _opt_str(t, args, "memory", nonempty=True))
         _add(argv, "--level",
              _opt_enum(t, args, "level", LEVELS, normalize=True))
         if _opt_bool(t, args, "force_new"):
             argv.append("--force-new")
         _add(argv, "--mode",
              _req_enum(t, args, "mode", MODES, normalize=True))
-        _add(argv, "--agent", _opt_str(t, args, "agent"))
-        _add(argv, "--reason", _opt_str(t, args, "reason"))
+        _add(argv, "--agent", _opt_str(t, args, "agent", nonempty=True))
+        _add(argv, "--reason", _opt_str(t, args, "reason", nonempty=True))
     elif t == "board_agent":
         _check_args(t, args, ("name", "role", "topics", "files",
                               "status", "clear_topics", "clear_files",
                               "by"))
         argv = ["agent"]
-        _add(argv, "--role", _req_str(t, args, "role"))
+        _add(argv, "--role",
+             _req_str(t, args, "role", MAX_ROLE_CHARS))
         _add(argv, "--topics", _opt_csv(t, args, "topics"))
         _add(argv, "--files", _opt_csv(t, args, "files"))
         _add(argv, "--status",
@@ -990,12 +1168,12 @@ def call_tool(db, name, args, inflight=None):
             argv.append("--clear-topics")
         if _opt_bool(t, args, "clear_files"):
             argv.append("--clear-files")
-        _add(argv, "--by", _opt_str(t, args, "by"))
-        _pos(argv, _req_str(t, args, "name"))
+        _add(argv, "--by", _opt_str(t, args, "by", nonempty=True))
+        _pos(argv, _req_str(t, args, "name", MAX_AGENT_NAME_CHARS))
     elif t == "board_agent_status":
         _check_args(t, args, ("name", "status", "by"))
         argv = ["agent-status"]
-        _add(argv, "--by", _opt_str(t, args, "by"))
+        _add(argv, "--by", _opt_str(t, args, "by", nonempty=True))
         _pos(argv, _req_str(t, args, "name"),
              _req_enum(t, args, "status", AGENT_STATUSES_ALL))
     elif t == "board_publish":
@@ -1013,9 +1191,9 @@ def call_tool(db, name, args, inflight=None):
         _add(argv, "--evidence", _opt_str(t, args, "evidence"))
         _add(argv, "--topics", _opt_csv(t, args, "topics"))
         _add(argv, "--files", _opt_csv(t, args, "files"))
-        _add(argv, "--task", _opt_str(t, args, "task"))
+        _add(argv, "--task", _opt_str(t, args, "task", nonempty=True))
         _add(argv, "--to", _opt_csv(t, args, "to"))
-        _add(argv, "--namespace", _opt_str(t, args, "namespace"))
+        _add(argv, "--namespace", _opt_str(t, args, "namespace", nonempty=True))
         _add(argv, "--supersedes", _opt_int(t, args, "supersedes", 1))
         _add(argv, "--expect-version",
              _opt_int(t, args, "expect_version", 0))
@@ -1023,7 +1201,7 @@ def call_tool(db, name, args, inflight=None):
         _add(argv, "--meta", _opt_meta(t, args))
         _pos(argv, _req_str(t, args, "author"),
              _req_enum(t, args, "type", EVENT_TYPES),
-             _req_str(t, args, "summary"))
+             _req_str(t, args, "summary", MAX_SUMMARY_CHARS))
     elif t == "board_inbox":
         _check_args(t, args, ("agent", "digest"))
         argv = ["inbox"]
@@ -1047,20 +1225,21 @@ def call_tool(db, name, args, inflight=None):
                               "namespace", "parent", "meta", "by",
                               "lease_token"))
         argv = ["task"]
-        _add(argv, "--title", _req_str(t, args, "title"))
+        _add(argv, "--title",
+             _req_str(t, args, "title", MAX_TITLE_CHARS))
         _add(argv, "--detail", _opt_str(t, args, "detail"))
         _add(argv, "--depends", _opt_csv(t, args, "depends"))
         _add(argv, "--files", _opt_csv(t, args, "files"))
-        _add(argv, "--namespace", _opt_str(t, args, "namespace"))
-        _add(argv, "--parent", _opt_str(t, args, "parent"))
+        _add(argv, "--namespace", _opt_str(t, args, "namespace", nonempty=True))
+        _add(argv, "--parent", _opt_str(t, args, "parent", nonempty=True))
         _add(argv, "--meta", _opt_meta(t, args))
-        _add(argv, "--by", _opt_str(t, args, "by"))
-        _add(argv, "--lease-token", _opt_str(t, args, "lease_token"))
+        _add(argv, "--by", _opt_str(t, args, "by", nonempty=True))
+        _add(argv, "--lease-token", _opt_str(t, args, "lease_token", nonempty=True))
         _pos(argv, _req_str(t, args, "id"))
     elif t == "board_claim":
         _check_args(t, args, ("task", "agent", "lease_token"))
         argv = ["claim"]
-        _add(argv, "--lease-token", _opt_str(t, args, "lease_token"))
+        _add(argv, "--lease-token", _opt_str(t, args, "lease_token", nonempty=True))
         _pos(argv, _req_str(t, args, "task"),
              _req_str(t, args, "agent"))
     elif t == "board_task_status":
@@ -1069,8 +1248,8 @@ def call_tool(db, name, args, inflight=None):
         argv = ["task-status"]
         _add(argv, "--evidence", _opt_str(t, args, "evidence"))
         _add(argv, "--result", _opt_str(t, args, "result"))
-        _add(argv, "--by", _opt_str(t, args, "by"))
-        _add(argv, "--lease-token", _opt_str(t, args, "lease_token"))
+        _add(argv, "--by", _opt_str(t, args, "by", nonempty=True))
+        _add(argv, "--lease-token", _opt_str(t, args, "lease_token", nonempty=True))
         _pos(argv, _req_str(t, args, "task"),
              _req_enum(t, args, "status", TASK_STATUSES))
     elif t == "board_reserve":
@@ -1081,18 +1260,18 @@ def call_tool(db, name, args, inflight=None):
                                 {"tool": t, "argument": "files"})
         argv = ["reserve"]
         _add(argv, "--files", files)
-        _add(argv, "--task", _opt_str(t, args, "task"))
+        _add(argv, "--task", _opt_str(t, args, "task", nonempty=True))
         _add(argv, "--ttl-min", _opt_number(
-            t, args, "ttl_min", 0, MAX_TTL_MIN, exclusive_minimum=True))
+            t, args, "ttl_min", MIN_TTL_MIN, MAX_TTL_MIN))
         _pos(argv, _req_str(t, args, "agent"))
     elif t == "board_release":
         _check_args(t, args, ("agent", "task", "lease_token", "by",
                               "by_token"))
         argv = ["release"]
-        _add(argv, "--task", _opt_str(t, args, "task"))
-        _add(argv, "--lease-token", _opt_str(t, args, "lease_token"))
-        _add(argv, "--by", _opt_str(t, args, "by"))
-        _add(argv, "--by-token", _opt_str(t, args, "by_token"))
+        _add(argv, "--task", _opt_str(t, args, "task", nonempty=True))
+        _add(argv, "--lease-token", _opt_str(t, args, "lease_token", nonempty=True))
+        _add(argv, "--by", _opt_str(t, args, "by", nonempty=True))
+        _add(argv, "--by-token", _opt_str(t, args, "by_token", nonempty=True))
         _pos(argv, _req_str(t, args, "agent"))
     elif t == "board_verdict":
         _check_args(t, args, ("seq", "by", "status", "final_severity",
@@ -1110,7 +1289,7 @@ def call_tool(db, name, args, inflight=None):
         _check_args(t, args, ("seq", "by", "reason", "evidence"))
         argv = ["reject"]
         _add(argv, "--by", _req_str(t, args, "by"))
-        _add(argv, "--reason", _opt_str(t, args, "reason"))
+        _add(argv, "--reason", _opt_str(t, args, "reason", nonempty=True))
         _add(argv, "--evidence", _opt_str(t, args, "evidence"))
         _pos(argv, _req_int(t, args, "seq", 1))
     elif t == "board_answer":
@@ -1121,19 +1300,19 @@ def call_tool(db, name, args, inflight=None):
     elif t == "board_heartbeat":
         _check_args(t, args, ("agent", "token", "task"))
         argv = ["heartbeat"]
-        _add(argv, "--token", _opt_str(t, args, "token"))
-        _add(argv, "--task", _opt_str(t, args, "task"))
+        _add(argv, "--token", _opt_str(t, args, "token", nonempty=True))
+        _add(argv, "--task", _opt_str(t, args, "task", nonempty=True))
         _pos(argv, _req_str(t, args, "agent"))
     elif t == "board_reclaim":
         _check_args(t, args, ("by", "task"))
         argv = ["reclaim"]
-        _add(argv, "--by", _opt_str(t, args, "by"))
-        _add(argv, "--task", _opt_str(t, args, "task"))
+        _add(argv, "--by", _opt_str(t, args, "by", nonempty=True))
+        _add(argv, "--task", _opt_str(t, args, "task", nonempty=True))
     elif t == "board_context":
         _check_args(t, args, ("agent", "task", "delta", "namespace"))
         argv = ["context"]
-        _add(argv, "--task", _opt_str(t, args, "task"))
-        _add(argv, "--namespace", _opt_str(t, args, "namespace"))
+        _add(argv, "--task", _opt_str(t, args, "task", nonempty=True))
+        _add(argv, "--namespace", _opt_str(t, args, "namespace", nonempty=True))
         if _opt_bool(t, args, "delta"):
             argv.append("--delta")
         _pos(argv, _req_str(t, args, "agent"))
@@ -1152,9 +1331,9 @@ def call_tool(db, name, args, inflight=None):
     elif t == "board_remember":
         _check_args(t, args, ("text", "path", "by"))
         argv = ["remember"]
-        _add(argv, "--path", _opt_str(t, args, "path"))
-        _add(argv, "--by", _opt_str(t, args, "by"))
-        _pos(argv, _req_str(t, args, "text"))
+        _add(argv, "--path", _opt_str(t, args, "path", nonempty=True))
+        _add(argv, "--by", _opt_str(t, args, "by", nonempty=True))
+        _pos(argv, _req_str(t, args, "text", MAX_REMEMBER_CHARS))
     elif t == "board_wait":
         _check_args(t, args, ("agent", "seconds", "since",
                               "include_info"))
@@ -1179,12 +1358,16 @@ def call_tool(db, name, args, inflight=None):
              _opt_int(t, args, "output_tokens", 0, MAX_TOKENS))
         _add(argv, "--usd", _opt_number(t, args, "usd", 0, MAX_USD))
         _add(argv, "--provider",
-             _opt_str(t, args, "provider", nonempty=True))
-        _add(argv, "--agent", _opt_str(t, args, "agent"))
-        _add(argv, "--model", _opt_str(t, args, "model"))
-        _add(argv, "--phase", _opt_str(t, args, "phase"))
+             _opt_str(t, args, "provider", nonempty=True,
+                      max_length=MAX_COST_WORD_CHARS))
+        _add(argv, "--agent", _opt_str(t, args, "agent", nonempty=True))
+        _add(argv, "--model", _opt_str(t, args, "model", nonempty=True,
+                      max_length=MAX_COST_WORD_CHARS))
+        _add(argv, "--phase", _opt_str(t, args, "phase", nonempty=True,
+                      max_length=MAX_COST_WORD_CHARS))
         _add(argv, "--idempotency-key",
-             _opt_str(t, args, "idempotency_key"))
+             _opt_str(t, args, "idempotency_key", nonempty=True,
+                      max_length=MAX_COST_WORD_CHARS))
         if _opt_bool(t, args, "force"):
             argv.append("--force")
         _pos(argv, _req_str(t, args, "task"))
@@ -1210,11 +1393,11 @@ def call_tool(db, name, args, inflight=None):
                               "report_coverage"))
         argv = ["close"]
         _add(argv, "--outcome", _req_enum(t, args, "outcome", OUTCOMES))
-        _add(argv, "--reason", _opt_str(t, args, "reason"))
+        _add(argv, "--reason", _opt_str(t, args, "reason", nonempty=True))
         if _opt_bool(t, args, "force"):
             argv.append("--force")
         _add(argv, "--cost-unknown-reason",
-             _opt_str(t, args, "cost_unknown_reason"))
+             _opt_str(t, args, "cost_unknown_reason", nonempty=True))
         _add(argv, "--errors-before",
              _opt_int(t, args, "errors_before", 0, MAX_TOKENS))
         _add(argv, "--errors-after",
@@ -1226,16 +1409,17 @@ def call_tool(db, name, args, inflight=None):
         _add(argv, "--cost-usd",
              _opt_number(t, args, "cost_usd", 0, MAX_USD))
         _add(argv, "--provider",
-             _opt_str(t, args, "provider", nonempty=True))
-        _add(argv, "--agent", _opt_str(t, args, "agent"))
+             _opt_str(t, args, "provider", nonempty=True,
+                      max_length=MAX_COST_WORD_CHARS))
+        _add(argv, "--agent", _opt_str(t, args, "agent", nonempty=True))
         _add(argv, "--report-resultado",
-             _opt_str(t, args, "report_resultado"))
+             _opt_str(t, args, "report_resultado", nonempty=True))
         _add(argv, "--report-evidencia",
-             _opt_str(t, args, "report_evidencia"))
+             _opt_str(t, args, "report_evidencia", nonempty=True))
         _add(argv, "--report-pendiente",
-             _opt_str(t, args, "report_pendiente"))
+             _opt_str(t, args, "report_pendiente", nonempty=True))
         _add(argv, "--report-coverage",
-             _opt_str(t, args, "report_coverage"))
+             _opt_str(t, args, "report_coverage", nonempty=True))
     else:
         raise InvalidParams(f"herramienta desconocida: {name}",
                             {"tool": name,
@@ -1298,6 +1482,56 @@ def _id_key(mid):
     """Clave de registro de una peticion en curso: distingue 1, 1.0 y
     "1" (ids distintos en JSON-RPC aunque Python los iguale)."""
     return json.dumps(mid, ensure_ascii=False, sort_keys=True)
+
+
+def _tools_list(params):
+    """tools/list con paginacion MCP (446): cursor opaco emitido
+    por el servidor (offset codificado); un cursor que no es de
+    aqui, de otro tipo o fuera de rango es -32602, no la lista
+    entera en silencio. Sin cursor, primera pagina (hoy caben las
+    28 en una; TOOLS_PAGE_SIZE manda si crece)."""
+    unknown = sorted(set(params) - {"cursor", "_meta"})
+    if unknown:
+        raise InvalidParams(
+            f"tools/list: parametros desconocidos: {unknown}",
+            {"method": "tools/list", "unknown_arguments": unknown})
+    if "_meta" in params and not isinstance(params["_meta"], dict):
+        raise InvalidParams("tools/list: '_meta' debe ser un objeto",
+                            {"method": "tools/list",
+                             "argument": "_meta"})
+    offset = 0
+    if "cursor" in params:
+        cursor = params["cursor"]
+        if not isinstance(cursor, str) or not cursor:
+            raise InvalidParams(
+                "tools/list: 'cursor' debe ser el texto opaco de "
+                "un nextCursor anterior",
+                {"method": "tools/list", "argument": "cursor"})
+        try:
+            raw = base64.urlsafe_b64decode(
+                cursor.encode("ascii")).decode("ascii")
+            if not raw.startswith("tools:"):
+                raise ValueError(raw)
+            offset = int(raw[len("tools:"):])
+        except (ValueError, UnicodeError, binascii.Error):
+            raise InvalidParams(
+                f"tools/list: cursor invalido: {cursor!r}",
+                {"method": "tools/list", "argument": "cursor"})
+        # Canonico y en rango: nada de cursores inventados que
+        # aterricen en una pagina arbitraria.
+        canon = base64.urlsafe_b64encode(
+            f"tools:{offset}".encode("ascii")).decode("ascii")
+        if cursor != canon or not 0 <= offset <= len(TOOLS):
+            raise InvalidParams(
+                f"tools/list: cursor invalido: {cursor!r}",
+                {"method": "tools/list", "argument": "cursor"})
+    page = TOOLS[offset:offset + TOOLS_PAGE_SIZE]
+    result = {"tools": page}
+    if offset + len(page) < len(TOOLS):
+        result["nextCursor"] = base64.urlsafe_b64encode(
+            f"tools:{offset + len(page)}".encode("ascii")
+        ).decode("ascii")
+    return result
 
 
 def handle(db, msg, registry=None, inflight=None):
@@ -1364,13 +1598,13 @@ def handle(db, msg, registry=None, inflight=None):
         elif method == "ping":
             result = {}
         elif method == "tools/list":
-            result = {"tools": TOOLS}
+            result = _tools_list(params)
         elif method == "tools/call":
             name = params.get("name")
             if name == "board_wait" and not has_id:
                 # Notificacion de espera: nadie puede recibir la
                 # respuesta y ocuparia hilo/slot hasta el timeout
-                # (3600 s) colgando el cierre al EOF. No se ejecuta.
+                # (hasta 86400 s) colgando el cierre al EOF. No se ejecuta.
                 print("board_mcp: board_wait sin id ignorado "
                       "(notificacion sin respuesta posible)",
                       file=sys.stderr)
@@ -1454,7 +1688,7 @@ def main():
     ap.add_argument("--db", required=True, help="ruta de board.db")
     a = ap.parse_args()
     # board_wait en su hilo (ping/otras tools/cancelacion no esperan
-    # hasta 3600 s); el resto en linea y en orden, para que una sesion
+    # hasta 86400 s); el resto en linea y en orden, para que una sesion
     # publish->inbox siga viendo el publish. Al EOF se espera a los
     # wait en curso: cerrar stdin tras mandar las peticiones (sesion
     # por lote) no debe perder su respuesta.

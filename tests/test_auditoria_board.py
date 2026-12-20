@@ -1876,14 +1876,18 @@ class Ronda3BoardTest(H):
         drops = [("run", "close_history"), ("run", "modes_visited"),
                  ("run", "reconciled_seq"), ("run", "state_version"),
                  ("events", "location_norm"), ("usage", "run_id"),
+                 ("usage", "idempotency_key"),
                  ("agents", "backfill_from_seq"),
                  ("agent_topics", "since_seq"),
                  ("agent_files", "since_seq")]
 
         def legacy(path):
             con = sqlite3.connect(path)
-            con.execute("DROP INDEX IF EXISTS idx_events_location")
-            con.execute("DROP INDEX IF EXISTS idx_usage_run")
+            for idx in ("idx_events_location", "idx_usage_run",
+                        "idx_events_finding_locnull",
+                        "idx_usage_idempotency", "idx_events_run_seq",
+                        "idx_events_supersedes"):
+                con.execute(f"DROP INDEX IF EXISTS {idx}")
             for tabla, col in drops:
                 con.execute(f"ALTER TABLE {tabla} DROP COLUMN {col}")
             con.execute("PRAGMA user_version=2")
@@ -1904,6 +1908,16 @@ class Ronda3BoardTest(H):
         con = sqlite3.connect(legado)
         self.assertEqual(
             con.execute("PRAGMA user_version").fetchone()[0], 3)
+        # La migracion recrea los indices post-uv2 que el fixture
+        # degrado (locnull c06, idempotency c04) y la columna nueva.
+        indices = {r[0] for r in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='index'")}
+        self.assertTrue({"idx_events_finding_locnull",
+                         "idx_usage_idempotency",
+                         "idx_events_location", "idx_usage_run"}
+                        <= indices, indices)
+        self.assertIn("idempotency_key", {r[1] for r in con.execute(
+            "PRAGMA table_info(usage)")})
         con.close()
         # backup viejo restaura en HEAD
         legado2 = os.path.join(self.dir, "legado2.db")
@@ -2479,12 +2493,16 @@ class Ronda4BoardTest(H):
         drops = [("run", "close_history"), ("run", "modes_visited"),
                  ("run", "reconciled_seq"), ("run", "state_version"),
                  ("events", "location_norm"), ("usage", "run_id"),
+                 ("usage", "idempotency_key"),
                  ("agents", "backfill_from_seq"),
                  ("agent_topics", "since_seq"),
                  ("agent_files", "since_seq")]
         con = sqlite3.connect(path)
-        con.execute("DROP INDEX IF EXISTS idx_events_location")
-        con.execute("DROP INDEX IF EXISTS idx_usage_run")
+        for idx in ("idx_events_location", "idx_usage_run",
+                    "idx_events_finding_locnull",
+                    "idx_usage_idempotency", "idx_events_run_seq",
+                    "idx_events_supersedes"):
+            con.execute(f"DROP INDEX IF EXISTS {idx}")
         for tabla, col in drops:
             con.execute(f"ALTER TABLE {tabla} DROP COLUMN {col}")
         con.execute("PRAGMA user_version=2")
@@ -2504,7 +2522,12 @@ class Ronda4BoardTest(H):
                     pendiente="ninguno",
                     coverage="cobertura completa de scripts y "
                              "tests revisados a mano"))
-        self.close_ok()
+        # Hay coste conocido del run: close sin motivo desconocido
+        # (c04: conocido + --cost-unknown-reason a la vez se rechaza).
+        self.ok("close", "--outcome", "success",
+                "--report-resultado", "hecho de verdad",
+                "--report-evidencia", "tests en verde",
+                "--report-pendiente", "ninguno", "--agent", "lider")
         self.ok("init", "--objective", "run2", "--mode", "arreglar",
                 "--force-new", "--agent", "lider",
                 "--reason", "nuevo frente de prueba")
@@ -3135,12 +3158,16 @@ class Ronda5BoardTest(H):
         drops = [("run", "close_history"), ("run", "modes_visited"),
                  ("run", "reconciled_seq"), ("run", "state_version"),
                  ("events", "location_norm"), ("usage", "run_id"),
+                 ("usage", "idempotency_key"),
                  ("agents", "backfill_from_seq"),
                  ("agent_topics", "since_seq"),
                  ("agent_files", "since_seq")]
         con = sqlite3.connect(path)
-        con.execute("DROP INDEX IF EXISTS idx_events_location")
-        con.execute("DROP INDEX IF EXISTS idx_usage_run")
+        for idx in ("idx_events_location", "idx_usage_run",
+                    "idx_events_finding_locnull",
+                    "idx_usage_idempotency", "idx_events_run_seq",
+                    "idx_events_supersedes"):
+            con.execute(f"DROP INDEX IF EXISTS {idx}")
         for tabla, col in drops:
             con.execute(f"ALTER TABLE {tabla} DROP COLUMN {col}")
         con.execute("PRAGMA user_version=2")
@@ -3458,7 +3485,10 @@ class Ronda6BoardTest(H):
         # degradar a esquema legado uv=2 (columnas post-791 fuera)
         con = sqlite3.connect(self.db)
         con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        for idx in ("idx_events_location", "idx_usage_run"):
+        for idx in ("idx_events_location", "idx_usage_run",
+                    "idx_events_finding_locnull",
+                    "idx_usage_idempotency", "idx_events_run_seq",
+                    "idx_events_supersedes"):
             con.execute(f"DROP INDEX IF EXISTS {idx}")
         for tabla, col in (("run", "close_history"),
                            ("run", "modes_visited"),
@@ -3466,6 +3496,7 @@ class Ronda6BoardTest(H):
                            ("run", "state_version"),
                            ("events", "location_norm"),
                            ("usage", "run_id"),
+                           ("usage", "idempotency_key"),
                            ("agents", "backfill_from_seq"),
                            ("agent_topics", "since_seq"),
                            ("agent_files", "since_seq")):
@@ -3815,7 +3846,12 @@ class Ronda6BoardTest(H):
             "SELECT COUNT(*) FROM run").fetchone()[0], 0)
         self.assertEqual(con.execute(
             "SELECT COUNT(*) FROM events").fetchone()[0], 1)
-        con.close()
+        # Disfraz de legado: rebajar user_version no convierte un
+        # esquema actual completo sin run en pizarra migrable.
+        con.execute("PRAGMA user_version=0")
+        con.commit(); con.close()
+        self.bad("snapshot", "--json")
+        self.bad("init", "--objective", "nuevo", "--mode", "crear")
 
     # 624 db ajena rechazada sin mutar (journal sigue delete)
     def test_624_db_ajena_no_mutada(self):

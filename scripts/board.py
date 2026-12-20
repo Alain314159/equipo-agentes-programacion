@@ -2658,17 +2658,34 @@ def _write_marker(path):
 def _norun_with_data(db):
     """623: esquema de pizarra (uv>=2) sin fila run pero con datos:
     el run fue borrado; adoptarla huerfana eventos/entregas del
-    run anterior. Sin datos (pizarra recien creada) no aplica."""
+    run anterior. Sin datos (pizarra recien creada) no aplica.
+
+    Excepcion legado migrable: uv<2 con nucleo reconocible y huecos
+    reales frente al esquema actual (faltan tablas/columnas que la
+    migracion aditiva crea) es una pizarra anterior a que init
+    sembrara la fila run; init la adopta y migra (compatibilidad
+    obligatoria). Un esquema actual completo sin run NO es legado
+    aunque se rebaje user_version a 0 para disfrazarlo: sigue
+    rechazado. uv>=2 sin run tampoco es legado: desde 791e8f0 init
+    siempre crea la fila antes de cualquier dato."""
     tables = _tables(db)
     if "run" not in tables:
         return False
-    if db.execute("SELECT 1 FROM run WHERE id=1").fetchone():
+    if "id" in _cols(db, "run") and db.execute(
+            "SELECT 1 FROM run WHERE id=1").fetchone():
         return False
-    for table in sorted(SCHEMA_TABLES - {"run"}):
-        if table in tables and db.execute(
-                f"SELECT 1 FROM {table} LIMIT 1").fetchone():
-            return True
-    return False
+    hay_datos = any(
+        table in tables and db.execute(
+            f"SELECT 1 FROM {table} LIMIT 1").fetchone()
+        for table in sorted(SCHEMA_TABLES - {"run"}))
+    if not hay_datos:
+        return False
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version < 2:
+        migrable, miss_t, miss_c = _legacy_migratable_gaps(db, version)
+        if migrable and (miss_t or miss_c):
+            return False
+    return True
 
 
 def _validate_board(db, path, strict):

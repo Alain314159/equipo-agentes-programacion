@@ -244,6 +244,12 @@ class SeguridadPerfil(unittest.TestCase):
         p = self._seg()
         for a in p["agents"]:
             a["sin_perfil_motivo"] = "coordinador humano"
+        # c07: con motivo pero sin perfil ni permisos declarados, el
+        # defecto en seguridad es solo-lectura: escribir src/x.py
+        # sigue rechazado; declarar permisos en el plan es la via.
+        assert any("fuera de permisos.write" in e
+                   for e in enjambre.validate(p))
+        p["agents"][0]["permisos"] = {"write": ["src/x.py"]}
         assert enjambre.validate(p) == []
 
 
@@ -382,13 +388,16 @@ class Ronda2Lanzador(unittest.TestCase):
             # creados por este launch; otro preexistente queda intacto
             os.unlink(os.path.join(out, "a.md"))
             pathlib.Path(out, "otro.md").write_text("ORIGINAL-OTRO")
-            real_replace = os.replace
-            def replace_falla_db(src, dst, *a, **k):
-                if dst == db:
+            # c07: la colocacion ya no es os.replace sino
+            # _colocar_exclusivo (link/O_EXCL, nunca pisa); se simula
+            # el fallo ahi, al colocar la db tras los briefs.
+            real_colocar = enjambre._colocar_exclusivo
+            def colocar_falla_db(src, dst, *a, **k):
+                if os.path.realpath(dst) == os.path.realpath(db):
                     raise OSError("fallo simulado al colocar la db")
-                return real_replace(src, dst, *a, **k)
-            with mock.patch.object(enjambre.os, "replace",
-                                   replace_falla_db):
+                return real_colocar(src, dst, *a, **k)
+            with mock.patch.object(enjambre, "_colocar_exclusivo",
+                                   colocar_falla_db):
                 with self.assertRaises(OSError):
                     enjambre.launch(plan(), db, out)
             assert pathlib.Path(out, "otro.md").read_text() == "ORIGINAL-OTRO"

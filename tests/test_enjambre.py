@@ -19,6 +19,10 @@ class EnjambreTest(unittest.TestCase):
   p["tasks"].append({"id":"alc","agent":"a","kind":"scope","dentro":"d","fuera":"f","contrato":"c","evidencia":"e","parada":"p"})
   assert enjambre.validate(p)  # seguridad sin perfil: rechazado (seq 11)
   for a in p["agents"]: a["sin_perfil_motivo"]="excepcion registrada"
+  # c07: el motivo ya no basta para escribir; sin perfil el defecto
+  # en seguridad es solo-lectura (write=[]) y t1 escribe x.py.
+  assert any("fuera de permisos.write" in e for e in enjambre.validate(p))
+  p["agents"][0]["permisos"]={"write":["x.py"]}  # via declarada en el plan
   assert enjambre.validate(p)==[]
   p["level"]="expres"; assert enjambre.validate(p)
  def test_crear_exige_phase0_y_review_exige_reviews(self):

@@ -696,6 +696,14 @@ class ErroresTmpTruncadoFallbackTest(unittest.TestCase):
         capturado = {}
 
         def fake_run(cmd, **kw):
+            if "ls-tree" in cmd:
+                # c08: el material sale de HEAD y ls-tree -z se lee
+                # en bytes (sin text=True); el doble debe emularlo
+                # con un blob regular o no hay material que mapear.
+                return subprocess.CompletedProcess(
+                    cmd, 0,
+                    b"100644 blob " + b"a" * 40 + b" 5\tmain.py\0",
+                    b"")
             if "--out" not in cmd:   # git de las puertas previas
                 return self.resp(0)
             capturado["tmp"] = cmd[cmd.index("--out") + 1]

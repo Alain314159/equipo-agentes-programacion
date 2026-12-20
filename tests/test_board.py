@@ -893,6 +893,9 @@ class BoardMaxTest(BoardBase, unittest.TestCase):
     def test_reservations_task_ttl_release(self):
         self.board("task", "t1", "--title", "x")
         self.board("task", "t2", "--title", "y")
+        # reserve --task exige tarea viva del propio agente (c04)
+        self.board("claim", "t1", "ana")
+        self.board("claim", "t2", "ana")
         r = self.board("reserve", "ana", "--files", "src/ui/*",
                        "--task", "t1", "--ttl-min", "30")
         self.assertIsNotNone(r["expires_at"])

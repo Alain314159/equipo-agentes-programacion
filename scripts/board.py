@@ -98,7 +98,8 @@ CREATE TABLE IF NOT EXISTS usage(
   provider TEXT, model TEXT, phase TEXT,
   input_tokens INTEGER NOT NULL DEFAULT 0,
   output_tokens INTEGER NOT NULL DEFAULT 0,
-  cost_usd REAL NOT NULL DEFAULT 0, ts TEXT NOT NULL, run_id TEXT);
+  cost_usd REAL NOT NULL DEFAULT 0, ts TEXT NOT NULL, run_id TEXT,
+  idempotency_key TEXT);
 CREATE TABLE IF NOT EXISTS agent_topics(
   agent TEXT NOT NULL REFERENCES agents(name), topic TEXT NOT NULL,
   since_seq INTEGER NOT NULL DEFAULT 0,
@@ -153,6 +154,10 @@ INDEXES = [
      " ON usage(run_id)"),
     ("idx_tasks_run", "CREATE INDEX IF NOT EXISTS idx_tasks_run"
      " ON tasks(run_id, status)"),
+    ("idx_usage_idempotency",
+     "CREATE UNIQUE INDEX IF NOT EXISTS idx_usage_idempotency"
+     " ON usage(run_id, idempotency_key)"
+     " WHERE idempotency_key IS NOT NULL"),
 ]
 
 EVENT_TYPES = {"discovery", "blocker", "question", "decision",
@@ -196,6 +201,13 @@ RESERVED_META = {"verdict", "verifier", "verdict_at", "verdict_reason",
 # Cotas CLI (las mismas que board_mcp): enteros SQLite y coste sano.
 MAX_SEQ = 2 ** 63 - 1
 MAX_TOKENS = 10 ** 15
+# Cota acumulada por run/tarea: sin ella SUM entero desborda int64
+# y report/close/next-actions quedan rotos (overflow z01/z14).
+# 2^53: maximo entero exacto en float (total()); muy por encima
+# de cualquier run real y muy por debajo del overflow int64.
+MAX_TOTAL_TOKENS = 2 ** 53
+MAX_COST_WORD_CHARS = 128
+MAX_RESERVE_PATTERNS = 256
 MAX_USD = 10 ** 9
 MAX_META_BYTES = 65536
 MAX_META_DEPTH = 32
@@ -347,6 +359,7 @@ MIGRATION_COLUMNS = [
     ("reservations", "task_id", "TEXT"),
     ("reservations", "expires_at", "TEXT"),
     ("usage", "run_id", "TEXT"),
+    ("usage", "idempotency_key", "TEXT"),
     ("run", "state_version", "INTEGER NOT NULL DEFAULT 0"),
     ("run", "modes_visited", "TEXT NOT NULL DEFAULT '[]'"),
     ("run", "close_history", "TEXT NOT NULL DEFAULT '[]'"),
@@ -376,6 +389,7 @@ LEGACY_MIGRATABLE_COLUMNS = {
     ("events", "location_norm"), ("usage", "run_id"),
     ("agents", "backfill_from_seq"),
     ("agent_topics", "since_seq"), ("agent_files", "since_seq"),
+    ("usage", "idempotency_key"),
 }
 SCHEMA_TABLES = {"run", "agents", "tasks", "events", "deliveries",
                  "reservations", "agent_topics", "agent_files", "agent_seen",
@@ -1035,7 +1049,14 @@ def norm_path(p):
         if seg in ("", "."):
             continue
         if seg == "..":
-            if parts and parts[-1] != "..":
+            # Tras un segmento glob, .. no se resuelve: ** puede
+            # casar cero o varios directorios y * puede casar '.';
+            # hacer pop inventaba una ruta distinta de la real y
+            # dos reservas solapadas coexistian (z13 F1).
+            # validate_pattern lo rechaza al registrar; aqui se
+            # conserva literal como defensa para legado/eventos.
+            if parts and parts[-1] != ".." \
+                    and not _has_glob(parts[-1]):
                 parts.pop()
             else:
                 parts.append(seg)
@@ -1127,6 +1148,25 @@ def validate_pattern(pattern, kind="file"):
     cotas de longitud/segmentos/estrellas (sin ReDoS ni overlap
     explosivo), clase invalida [z-a] y clase con / explicito se
     rechazan aqui, no envenenan la pizarra para otros agentes."""
+    if kind == "file":
+        # Fail-closed (z13 F1/F7): '..' tras segmento glob no tiene
+        # resolucion unica (** = cero+ directorios) y las llaves
+        # {a,b} no se expanden (csv las partiria en zonas falsas).
+        raw = unicodedata.normalize(
+            "NFC", _strip_format(pattern)).strip().replace("\\", "/")
+        if "{" in raw or "}" in raw:
+            raise SystemExit(
+                f"patron invalido: {pattern!r} (sin expansion de"
+                " llaves {a,b}; lista cada patron por separado)")
+        seen_glob = False
+        for seg in raw.split("/"):
+            if seg == ".." and seen_glob:
+                raise SystemExit(
+                    f"patron invalido: {pattern!r} ('..' tras un"
+                    " segmento glob no se resuelve de forma unica;"
+                    " escribe la ruta final sin '..')")
+            if _has_glob(seg):
+                seen_glob = True
     p = norm_path(pattern) if kind == "file" else norm_topic(pattern)
     if len(p) > MAX_PATTERN_CHARS:
         raise SystemExit(
@@ -1330,17 +1370,36 @@ def patterns_overlap(p1, p2):
             or len(ta) > 512 or len(tb) > 512):
         return True
     reps = {"/"}
+    intervals = []
     for tok in ta + tb:
         if tok[0] == "lit":
             reps.add(tok[1])
         elif tok[0] == "class":
+            intervals.extend(tok[2])
             for lo, hi in tok[2]:
+                # Fronteras en todo el rango Unicode valido (z13
+                # F2: el techo 0x2FFFF/suelo 0x20 dejaba clases
+                # altas/de control sin representante = falso
+                # negativo). Surrogados fuera: no son nombre UTF-8.
                 for cp in (lo - 1, lo, hi, hi + 1):
-                    if 0x20 <= cp <= 0x2FFFF and chr(cp) != "/":
+                    if 0 <= cp <= 0x10FFFF and chr(cp) != "/" \
+                            and not 0xD800 <= cp <= 0xDFFF:
                         reps.add(chr(cp))
-    other = "\ue000"
-    while other in reps:
-        other = chr(ord(other) + 1)
+    # 'other': caracter fuera de todo intervalo y de los literales,
+    # para representar la region exterior a las clases.
+    other = None
+    cp = 0xE000
+    while cp <= 0x10FFFF:
+        jump = [hi + 1 for lo, hi in intervals if lo <= cp <= hi]
+        if jump:
+            cp = max(jump)
+            continue
+        if chr(cp) not in reps and chr(cp) != "/":
+            other = chr(cp)
+            break
+        cp += 1
+    if other is None:  # clases cubren todo: cualquier frontera vale
+        other = "\ue000"
     reps.add(other)
     # NFA producto con estados como bitmask (498): la version con
     # conjuntos tardaba 24s en un patron legado *a x100; con
@@ -1654,6 +1713,12 @@ def _legacy_migratable_gaps(db, version):
     if version == 2:
         bad_cols = {(t, c) for t, cols in miss_c.items() for c in cols} \
             - LEGACY_MIGRATABLE_COLUMNS
+        return (not miss_t and not bad_cols), miss_t, miss_c
+    if version == SCHEMA_VERSION:
+        # Columna aditiva posterior a uv actual (idempotency_key):
+        # su ausencia migra; cualquier otro hueco sigue rechazado.
+        bad_cols = {(t, c) for t, cols in miss_c.items() for c in cols} \
+            - {("usage", "idempotency_key")}
         return (not miss_t and not bad_cols), miss_t, miss_c
     return (not miss_t and not miss_c), miss_t, miss_c
 
@@ -3851,12 +3916,64 @@ def _ack_gate(db, run):
     return pending + undelivered
 
 
-def _run_usage(db, run):
-    return db.execute(
-        "SELECT COUNT(*) c, COALESCE(SUM(input_tokens),0) i,"
-        " COALESCE(SUM(output_tokens),0) o,"
-        " COALESCE(SUM(cost_usd),0) u FROM usage WHERE run_id=?",
-        (run["run_id"],)).fetchone()
+def _tok_num(v):
+    """total() float -> int si cabe en int64; si un legado ya
+    desbordo, float honesto en vez de 'integer overflow' que
+    brickea report/close/next-actions (z14 #5)."""
+    v = float(v or 0)
+    return int(v) if abs(v) <= 2 ** 53 else v
+
+
+def _run_usage(db, run, exclude_close=False):
+    # total() (float) en vez de SUM entero: nunca desborda.
+    q = ("SELECT COUNT(*) c, total(input_tokens) i,"
+         " total(output_tokens) o, total(cost_usd) u"
+         " FROM usage WHERE run_id=?")
+    if exclude_close:
+        q += " AND COALESCE(idempotency_key,'')<>'__close__'"
+    r = db.execute(q, (run["run_id"],)).fetchone()
+    return {"c": r["c"], "i": _tok_num(r["i"]),
+            "o": _tok_num(r["o"]), "u": float(r["u"] or 0)}
+
+
+def _cost_word(value, what, default=None):
+    """provider/model/phase: cota y vacio explicito rechazado
+    (antes '' se atribuia a claude en silencio y 5000 chars
+    entraban como clave de report, z01 #5)."""
+    if value is None:
+        return default
+    word = _norm_word(value)
+    if not word:
+        raise SystemExit(
+            f"--{what} vacio: pasa un valor real u omite la opcion")
+    if len(word) > MAX_COST_WORD_CHARS:
+        raise SystemExit(
+            f"--{what} demasiado largo: {len(word)} caracteres"
+            f" (max {MAX_COST_WORD_CHARS})")
+    return word
+
+
+def _check_cost_cap(db, run_id, add_in, add_out, task_id=None):
+    """Cota acumulada antes de insertar (overflow z01 #6/z14 #5)."""
+    u = db.execute(
+        "SELECT total(input_tokens) i, total(output_tokens) o"
+        " FROM usage WHERE run_id=?", (run_id,)).fetchone()
+    if float(u["i"]) > MAX_TOTAL_TOKENS - add_in \
+            or float(u["o"]) > MAX_TOTAL_TOKENS - add_out:
+        raise SystemExit(
+            "coste acumulado del run superaria la cota"
+            f" {MAX_TOTAL_TOKENS} tokens por dimension: no se"
+            " registra (overflow int64 dejaria report roto)")
+    if task_id:
+        t = db.execute(
+            "SELECT total(input_tokens) i, total(output_tokens) o"
+            " FROM usage WHERE run_id=? AND task_id=?",
+            (run_id, task_id)).fetchone()
+        if float(t["i"]) > MAX_TOTAL_TOKENS - add_in \
+                or float(t["o"]) > MAX_TOTAL_TOKENS - add_out:
+            raise SystemExit(
+                "coste acumulado de la tarea superaria la cota"
+                f" {MAX_TOTAL_TOKENS} tokens por dimension")
 
 
 def _cost_known(db, run):
@@ -3869,7 +3986,11 @@ def cmd_close(db, a):
     """Cierre atomico: una sola write_txn relee run, recalcula
     criterios/ack/coste/informe dentro del lock e inserta informe +
     coste + outcome. Re-cierre --force exige reason, conserva campos
-    no pasados, no duplica coste identico y deja historial."""
+    no pasados y deja historial. SEMANTICA DE COSTE: el coste de
+    close es el TOTAL declarado del run (cost es el incremento);
+    solo se inserta el delta sobre lo ya registrado con cost, en
+    una unica fila idempotente '__close__' que el re-cierre
+    sustituye: repetir o corregir el total nunca duplica (z01 #1)."""
     if a.outcome not in OUTCOMES:
         raise SystemExit(f"outcome invalido: {a.outcome} "
                          f"(validos: {sorted(OUTCOMES)})")
@@ -3901,6 +4022,13 @@ def cmd_close(db, a):
         raise SystemExit("close --reason debe ser texto real,"
                          " no placeholder")
     cost_reason = (a.cost_unknown_reason or "").strip()
+    provider = _cost_word(getattr(a, "provider", None), "provider",
+                          "claude")
+    if a.cost_usd is not None and 0 < a.cost_usd \
+            and round(a.cost_usd, 6) == 0:
+        raise SystemExit(
+            "--cost-usd diminuto se redondearia a 0.0: pasa un coste"
+            " real (>=0.000001) o --cost-unknown-reason")
     agent = getattr(a, "agent", None)
     with write_txn(db):
         run = require_run(db)
@@ -3949,6 +4077,12 @@ def cmd_close(db, a):
         if close_cost and cost_reason:
             raise SystemExit(
                 "coste real y --cost-unknown-reason a la vez: elige uno")
+        if cost_reason and _cost_known(db, run):
+            raise SystemExit(
+                "ya hay coste registrado en el run y pasas"
+                " --cost-unknown-reason: conocido y desconocido a la"
+                " vez no; omite el motivo (o corrige el total con"
+                " close --input-tokens/--output-tokens/--cost-usd)")
         criteria = success_criteria(db, run, a.errors_after,
                                     a.errors_before)
         pending = []
@@ -4031,23 +4165,38 @@ def cmd_close(db, a):
             report_seq = cur.lastrowid
             db.execute("UPDATE run SET reconciled_seq=? WHERE id=1",
                        (report_seq,))
-        # Coste: el mismo coste ya registrado por el mismo agente
-        # (cost previo o re-cierre) no se duplica en el cierre.
+        # Coste TOTAL declarado: delta sobre lo registrado con
+        # cost (sin contar la fila de cierre anterior, que se
+        # sustituye). Nunca dedup por igualdad de valores contra
+        # cost: un coste gemini previo no suprime uno claude si el
+        # total declarado supera lo registrado, y repetir el mismo
+        # total (con o sin agente, otro agente) inserta delta 0.
         cost_inserted = False
+        cost_warning = None
         if close_cost:
-            duplicate = agent is not None and db.execute(
-                "SELECT 1 FROM usage WHERE run_id=? AND"
-                " input_tokens=? AND output_tokens=? AND cost_usd=?"
-                " AND agent=? LIMIT 1",
-                (run["run_id"], in_tok or 0, out_tok or 0, usd or 0,
-                 agent)).fetchone() is not None
-            if not duplicate:
+            prev = _run_usage(db, run, exclude_close=True)
+            d_in = max(0, (in_tok or 0) - int(prev["i"]))
+            d_out = max(0, (out_tok or 0) - int(prev["o"]))
+            d_usd = max(0.0, (usd or 0) - prev["u"])
+            if (in_tok or 0) < prev["i"] or (out_tok or 0) < prev["o"] \
+                    or (usd or 0) < prev["u"]:
+                cost_warning = (
+                    "total declarado menor que lo ya registrado con"
+                    f" cost ({prev['i']}/{prev['o']} tokens,"
+                    f" {round(prev['u'], 6)} USD): se conserva lo"
+                    " registrado, el delta negativo no se aplica")
+            _check_cost_cap(db, run["run_id"], d_in, d_out)
+            db.execute(
+                "DELETE FROM usage WHERE run_id=?"
+                " AND idempotency_key='__close__'", (run["run_id"],))
+            if d_in or d_out or d_usd >= MIN_COST_USD \
+                    or (d_usd > 0 and round(d_usd, 6) > 0):
                 db.execute(
                     "INSERT INTO usage(task_id,agent,provider,model,"
-                    "phase,input_tokens,output_tokens,cost_usd,ts,run_id)"
-                    " VALUES(NULL,?,?,NULL,?,?,?,?,?,?)",
-                    (agent, _norm_word(a.provider) or "claude",
-                     run["mode"], in_tok or 0, out_tok or 0, usd or 0,
+                    "phase,input_tokens,output_tokens,cost_usd,ts,"
+                    "run_id,idempotency_key)"
+                    " VALUES(NULL,?,?,NULL,?,?,?,?,?,?,'__close__')",
+                    (agent, provider, run["mode"], d_in, d_out, d_usd,
                      now(), run["run_id"]))
                 cost_inserted = True
         try:
@@ -4086,6 +4235,9 @@ def cmd_close(db, a):
                   "success_criteria": criteria,
                   "cost_known": _cost_known(db, run),
                   "cost_inserted": cost_inserted,
+                  "cost_semantics": "total-declarado-del-run",
+                  **({"cost_warning": cost_warning}
+                     if cost_warning else {}),
                   "cost_unknown_reason": run["cost_unknown_reason"],
                   "report_seq": report_seq,
                   "close_history": history}
@@ -4174,8 +4326,24 @@ def _set_subscriptions(db, name, topics, files):
 
 def cmd_agent(db, a):
     require_open_run(db, "registrar agentes")
+    if a.status == "done":
+        # Alias de agent-status done (friccion real z02: agentes
+        # nunca done y este error no daba pista). Solo marca done
+        # un agente ya registrado; no crea ni pisa rol/suscripciones.
+        row = find_agent(db, a.name)
+        if not row:
+            raise SystemExit(
+                f"agente {a.name!r} no registrado: agent --status"
+                " done solo marca done a uno existente; registralo"
+                " con agent <nombre> --role <rol> o usa"
+                " agent-status <nombre> done tras registrarlo")
+        a.name = row["name"]
+        cmd_agent_status(db, a)
+        return
     if a.status not in {"planned", "active"}:
-        raise SystemExit("estado de agente invalido: planned | active")
+        raise SystemExit(
+            "estado de agente invalido: planned | active | done"
+            " (done = alias de agent-status <nombre> done)")
     if not any(c.isalnum() for c in norm_agent(a.name)) \
             or not _visible_text(a.role):
         raise SystemExit(
@@ -4791,14 +4959,22 @@ def cmd_task_status(db, a):
                 raise SystemExit("la tarea cambio durante el cierre"
                                  " (fencing); reintenta con token vigente")
             released = _release_task_reservations(db, owner, a.task)
-            running = db.execute(
+            # Auto-done forzado al cerrar: sin tareas VIVAS
+            # (running/blocked/review; antes solo running y un
+            # blocked ajeno no frenaba el done) el agente pasa a
+            # done solo, sin paso manual que nadie hacia (z02).
+            live = db.execute(
                 "SELECT COUNT(*) c FROM tasks WHERE owner=?"
-                " AND status='running'", (owner,)).fetchone()["c"]
-            if not running:
+                " AND status IN ('running','blocked','review')",
+                (owner,)).fetchone()["c"]
+            agent_status = "active"
+            if not live:
                 db.execute("UPDATE agents SET status='done',"
                            "backfill_from_seq=(SELECT COALESCE(MAX(seq),0)"
                            " FROM events) WHERE name=?", (owner,))
+                agent_status = "done"
             out({"ok": True, "task": a.task, "status": "done", "by": by,
+                 "agent_status": agent_status,
                  "evidence_event": ev_event["seq"] if ev_event else None,
                  "released_reservations": released})
             return
@@ -4837,7 +5013,25 @@ def cmd_task_status(db, a):
                  a.status, now(), a.task, current))
         if not cur.rowcount:
             raise SystemExit("la tarea cambio durante task-status")
-    out({"ok": True, "task": a.task, "status": a.status, "by": by})
+        result = {"ok": True, "task": a.task, "status": a.status,
+                  "by": by}
+        if a.status == "failed" and task["owner"]:
+            # Cerrar en failed tambien libera la reserva de la
+            # tarea y, sin tareas vivas, marca al agente done
+            # (claim lo reactiva si reintenta).
+            result["released_reservations"] = \
+                _release_task_reservations(db, task["owner"], a.task)
+            live = db.execute(
+                "SELECT COUNT(*) c FROM tasks WHERE owner=?"
+                " AND status IN ('running','blocked','review')",
+                (task["owner"],)).fetchone()["c"]
+            if not live:
+                db.execute(
+                    "UPDATE agents SET status='done',"
+                    "backfill_from_seq=(SELECT COALESCE(MAX(seq),0)"
+                    " FROM events) WHERE name=?", (task["owner"],))
+                result["agent_status"] = "done"
+    out(result)
 
 
 def cmd_publish(db, a):
@@ -5163,21 +5357,58 @@ def cmd_ack_all(db, a):
 
 
 def cmd_reserve(db, a):
-    run = require_open_run(db, "reserve")
-    agent = require_active_agent(db, a.agent)["name"]
-    if a.task:
-        a.task = require_task_run(db, a.task, run)["id"]
+    """Reserva previa con dueno: --task exige tarea VIVA del propio
+    agente (running/blocked/review y owner==agent, re-comprobado
+    dentro de write_txn); re-reservar el mismo patron con otra
+    tarea es error, no mueve la reserva en silencio (z13 F3: la
+    reserva sobrevivia al fin de la tarea y heartbeat la renovaba
+    para siempre). Sin --task sobre una reserva con tarea tambien
+    es error (release primero); sin tarea -> con tarea si vale."""
+    require_open_run(db, "reserve")
     patterns = norm_files(csv(a.files))
     validate_patterns(patterns, "file")
     if not patterns:
         raise SystemExit("reserve exige --files con patrones")
+    if len(patterns) > MAX_RESERVE_PATTERNS:
+        raise SystemExit(
+            f"reserve con demasiados patrones: {len(patterns)}"
+            f" (max {MAX_RESERVE_PATTERNS} por llamada)")
     ttl = a.ttl_min if a.ttl_min is not None else RESERVATION_TTL_MINUTES
-    if not _finite_number(ttl) or ttl <= 0 or ttl > 24 * 60:
-        raise SystemExit("--ttl-min finito entre 0 y 1440 (24h) obligatorio")
-    expires = _plus_minutes(ttl)
+    if not _finite_number(ttl) or ttl < 1 or ttl > 24 * 60:
+        raise SystemExit(
+            "--ttl-min finito entre 1 y 1440 (24h): un ttl diminuto"
+            " nacia caducado y la zona no quedaba reservada")
     with write_txn(db):
+        run = require_open_run(db, "reserve")
+        agent = require_active_agent(db, a.agent)["name"]
+        task_id = None
+        if a.task:
+            task = require_task_run(db, a.task, run)
+            task_id = task["id"]
+            if task["owner"] != agent:
+                raise SystemExit(
+                    f"reserve --task {task_id}: la tarea es de"
+                    f" {task['owner'] or 'nadie (sin claim)'} y no de"
+                    f" {agent}; reclama la tarea (claim) o reserva"
+                    " sin --task")
+            if task["status"] not in ("running", "blocked", "review"):
+                raise SystemExit(
+                    f"reserve --task {task_id}: tarea en"
+                    f" {task['status']}, no viva"
+                    " (running/blocked/review)")
+        expires = _plus_minutes(ttl)
         db.execute("DELETE FROM reservations WHERE expires_at IS NOT NULL"
                    " AND expires_at<?", (now(),))
+        for p in patterns:
+            mine = db.execute(
+                "SELECT task_id FROM reservations"
+                " WHERE pattern=? AND owner=?", (p, agent)).fetchone()
+            if mine and mine["task_id"] and mine["task_id"] != task_id:
+                raise SystemExit(
+                    f"reserva {p!r} ya ligada a la tarea"
+                    f" {mine['task_id']}: no se mueve a"
+                    f" {task_id or 'sin tarea'} en silencio;"
+                    " release primero si de verdad cambia")
         conflicts = []
         for row in db.execute("SELECT * FROM reservations WHERE owner<>?",
                               (agent,)):
@@ -5194,25 +5425,31 @@ def cmd_reserve(db, a):
                 "INSERT INTO reservations(pattern,owner,created_at,"
                 "task_id,expires_at) VALUES(?,?,?,?,?)"
                 " ON CONFLICT(pattern,owner) DO UPDATE SET"
-                " task_id=excluded.task_id,"
+                " task_id=COALESCE(excluded.task_id,"
+                " reservations.task_id),"
                 " expires_at=excluded.expires_at",
-                (p, agent, now(), a.task, expires))
-    out({"ok": True, "reserved": patterns, "task": a.task,
+                (p, agent, now(), task_id, expires))
+    out({"ok": True, "reserved": patterns, "task": task_id,
          "expires_at": expires, "ttl_min": ttl})
 
 
 def cmd_release(db, a):
-    require_open_run(db, "release")
+    run = require_open_run(db, "release")
     agent = canon_agent(db, a.agent)
+    task_id = None
+    if a.task:
+        # Typo de tarea != exito con released:0 (z13 F5).
+        task_id = require_task_run(db, a.task, run)["id"]
     with write_txn(db):
-        if a.task:
+        if task_id:
             cur = db.execute(
                 "DELETE FROM reservations WHERE owner=? AND task_id=?",
-                (agent, a.task))
+                (agent, task_id))
         else:
             cur = db.execute("DELETE FROM reservations WHERE owner=?",
                              (agent,))
-    out({"ok": True, "released": cur.rowcount, "task": a.task})
+    out({"ok": True, "released": cur.rowcount, "task": task_id})
+
 
 
 def board_state(db):
@@ -6353,7 +6590,9 @@ def cmd_next_actions(db, a):
     if undelivered:
         actions.append({"action": "important-sin-entregar",
                         "events": undelivered})
-    if run and not _cost_known(db, run):
+    if run and not run["finished_at"] \
+            and not run["cost_unknown_reason"] \
+            and not _cost_known(db, run):
         n_events = db.execute(
             "SELECT COUNT(*) c FROM events WHERE run_id=?",
             (rid,)).fetchone()["c"]
@@ -6361,7 +6600,9 @@ def cmd_next_actions(db, a):
             actions.append({"action": "coste-sin-registrar",
                             "detail": "usage del run vacio/cero: el coste"
                                       " real es desconocido (null),"
-                                      " registra con cost"})
+                                      " registra con cost (incremento,"
+                                      " --idempotency-key) o declara el"
+                                      " total/motivo al cerrar"})
     n_tasks = len(tasks)
     n_del = db.execute(
         "SELECT COUNT(*) c FROM deliveries d JOIN events e"
@@ -6375,10 +6616,17 @@ def cmd_next_actions(db, a):
 
 
 def cmd_cost(db, a):
-    """Coste real >0, finito y acotado, ligado al run. Duplicado
-    exacto en ventana corta (120 s, mismo run/tarea/agente/
-    provider/modelo/fase/valores) no duplica: es un reintento."""
-    run = require_open_run(db, "cost")
+    """Coste real >0, finito y acotado, ligado al run. SEMANTICA:
+    cost es un INCREMENTO (close declara el total). Idempotencia:
+    --idempotency-key K (unica por run, sin caducidad) es la via
+    fiable de reintento; misma clave con otros valores = error.
+    Sin clave, duplicado exacto en 120 s se trata como reintento
+    (compatibilidad), y --force registra un gasto legitimo
+    identico sin falsear provider/model/phase (z01 #3, z14 #2).
+    Run abierto y agente activo se RE-comprueban dentro de
+    write_txn: un close que commitea entre el check previo y la
+    txn no deja insertar coste en un run cerrado (z14 #1)."""
+    require_open_run(db, "cost")
     for name, val in (("input-tokens", a.input_tokens),
                       ("output-tokens", a.output_tokens)):
         if not (0 <= val <= MAX_TOKENS):
@@ -6393,80 +6641,142 @@ def cmd_cost(db, a):
         raise SystemExit(
             f"coste de {a.usd} USD sin tokens no es coste conocido"
             f" (minimo {MIN_COST_USD} USD o tokens >=1)")
-    provider = _norm_word(a.provider) or "claude"
-    model = _norm_word(a.model) or None
-    phase_norm = _norm_word(a.phase) if a.phase else None
+    if a.usd > 0 and round(a.usd, 6) == 0:
+        raise SystemExit(
+            "--usd diminuto se redondearia a 0.0 en report: pasa un"
+            " coste real (>=0.000001) o solo tokens")
+    provider = _cost_word(getattr(a, "provider", None) or None,
+                          "provider", "claude") \
+        if getattr(a, "provider", None) != "" else \
+        _cost_word("", "provider")
+    model = _cost_word(getattr(a, "model", None) or None, "model")
+    phase_norm = _cost_word(getattr(a, "phase", None) or None, "phase")
+    key = (getattr(a, "idempotency_key", None) or "").strip() or None
+    if key and (len(key) > MAX_COST_WORD_CHARS
+                or key.startswith("__")
+                or not _visible_text(key)):
+        raise SystemExit(
+            "--idempotency-key invalida: texto visible de hasta"
+            f" {MAX_COST_WORD_CHARS} caracteres, sin prefijo '__'"
+            " (reservado a la pizarra)")
+    force = bool(getattr(a, "force", False))
     task_id = None if a.task in ("-", "none") else a.task
-    agent = require_active_agent(db, a.agent)["name"] if a.agent else None
-    phase = phase_norm or run["mode"]
     duplicate = False
+    warning = None
+    agent = None
+    phase = phase_norm
     with write_txn(db):
-        owner = None
+        # Re-check bajo BEGIN IMMEDIATE (carrera vs close/agente).
+        run = require_open_run(db, "cost")
+        phase = phase_norm or run["mode"]
+        if a.agent:
+            agent = require_active_agent(db, a.agent)["name"]
         task = None
         if task_id:
             task = require_task_run(db, task_id, run)
             task_id = task["id"]
-            owner = task["owner"]
-        agent = agent or owner
-        cutoff = (datetime.now(timezone.utc)
-                  - timedelta(seconds=120)).isoformat(
-                      timespec="milliseconds")
-        # Dedup con model/phase/provider normalizados tambien en lo
-        # ya guardado: 'm1 ' / 'auditar ' no lavan el duplicado.
-        dup = None
-        for row in db.execute(
-                "SELECT * FROM usage WHERE run_id=? AND ts>=?"
-                " AND COALESCE(task_id,'')=COALESCE(?,'')"
-                " AND COALESCE(agent,'')=COALESCE(?,'')"
-                " AND input_tokens=? AND output_tokens=?"
-                " AND cost_usd=?",
-                (run["run_id"], cutoff, task_id, agent,
-                 a.input_tokens, a.output_tokens, a.usd)):
-            if _norm_word(row["provider"] or "") == provider \
-                    and _norm_word(row["model"] or "") == (model or "") \
-                    and _norm_word(row["phase"] or "") == (phase or ""):
-                dup = row
-                break
-        if dup:
-            duplicate = True
+            if not agent and task["owner"]:
+                owner_row = find_agent(db, task["owner"])
+                if owner_row and owner_row["status"] == "active":
+                    agent = owner_row["name"]
+                else:
+                    # Misma regla explicito/implicito (z01 #7): el
+                    # coste entra (friccion real: nunca se registra)
+                    # pero sin atribuirlo a un agente no activo.
+                    warning = (
+                        f"dueno {task['owner']} no activo: coste"
+                        " registrado sin agente; pasa --agent"
+                        " <activo> para atribuirlo")
+        if key:
+            prev = db.execute(
+                "SELECT * FROM usage WHERE run_id=?"
+                " AND idempotency_key=?",
+                (run["run_id"], key)).fetchone()
+            if prev:
+                same = (prev["input_tokens"] == a.input_tokens
+                        and prev["output_tokens"] == a.output_tokens
+                        and prev["cost_usd"] == a.usd
+                        and (prev["task_id"] or None) == task_id
+                        and _norm_word(prev["provider"] or "")
+                        == provider)
+                if not same:
+                    raise SystemExit(
+                        f"--idempotency-key {key!r} ya usada en este"
+                        " run con otros valores: una clave = un gasto;"
+                        " usa otra clave para otro gasto")
+                duplicate = True
+        if not duplicate and not key and not force:
+            cutoff = (datetime.now(timezone.utc)
+                      - timedelta(seconds=120)).isoformat(
+                          timespec="milliseconds")
+            for row in db.execute(
+                    "SELECT * FROM usage WHERE run_id=? AND ts>=?"
+                    " AND COALESCE(task_id,'')=COALESCE(?,'')"
+                    " AND COALESCE(agent,'')=COALESCE(?,'')"
+                    " AND input_tokens=? AND output_tokens=?"
+                    " AND cost_usd=?",
+                    (run["run_id"], cutoff, task_id, agent,
+                     a.input_tokens, a.output_tokens, a.usd)):
+                if _norm_word(row["provider"] or "") == provider \
+                        and _norm_word(row["model"] or "") \
+                        == (model or "") \
+                        and _norm_word(row["phase"] or "") \
+                        == (phase or ""):
+                    duplicate = True
+                    break
+        if not duplicate:
+            _check_cost_cap(db, run["run_id"], a.input_tokens,
+                            a.output_tokens, task_id)
+            db.execute(
+                "INSERT INTO usage(task_id,agent,provider,model,phase,"
+                "input_tokens,output_tokens,cost_usd,ts,run_id,"
+                "idempotency_key) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (task_id, agent, provider, model, phase or None,
+                 a.input_tokens, a.output_tokens, a.usd, now(),
+                 run["run_id"], key))
             if task:
-                totals = (task["input_tokens"], task["output_tokens"],
-                          task["cost_usd"])
-            else:
-                totals = (a.input_tokens, a.output_tokens, a.usd)
-        else:
-            if task:
+                # Cache derivada para snapshot; la fuente de verdad
+                # de report es usage (una sola fuente, z01 #2).
                 db.execute(
                     "UPDATE tasks SET input_tokens=input_tokens+?,"
                     " output_tokens=output_tokens+?, cost_usd=cost_usd+?"
                     " WHERE id=?",
                     (a.input_tokens, a.output_tokens, a.usd, task_id))
-                t = db.execute(
-                    "SELECT input_tokens,output_tokens,cost_usd"
-                    " FROM tasks WHERE id=?", (task_id,)).fetchone()
-                totals = (t["input_tokens"], t["output_tokens"],
-                          t["cost_usd"])
-            else:
-                totals = (a.input_tokens, a.output_tokens, a.usd)
-            db.execute(
-                "INSERT INTO usage(task_id,agent,provider,model,phase,"
-                "input_tokens,output_tokens,cost_usd,ts,run_id)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (task_id, agent, provider, model, phase or None,
-                 a.input_tokens, a.output_tokens, a.usd, now(),
-                 run["run_id"]))
+        # Totales desde usage (la unica fuente), tarea o run.
+        if task_id:
+            t = db.execute(
+                "SELECT total(input_tokens) i, total(output_tokens) o,"
+                " total(cost_usd) u FROM usage WHERE run_id=?"
+                " AND task_id=?", (run["run_id"], task_id)).fetchone()
+        else:
+            t = db.execute(
+                "SELECT total(input_tokens) i, total(output_tokens) o,"
+                " total(cost_usd) u FROM usage WHERE run_id=?",
+                (run["run_id"],)).fetchone()
+        totals = (_tok_num(t["i"]), _tok_num(t["o"]),
+                  float(t["u"] or 0))
     result = {"ok": True, "task": task_id, "provider": provider,
               "agent": agent, "model": model,
               "phase": phase or None,
+              "cost_semantics": "incremento",
               "gen_ai.usage.input_tokens": totals[0],
               "gen_ai.usage.output_tokens": totals[1],
               "gen_ai.usage.total_tokens": totals[0] + totals[1],
               "cost_usd": round(totals[2], 6)}
+    if key:
+        result["idempotency_key"] = key
     if duplicate:
         result["duplicate"] = True
-        result["warning"] = ("duplicado exacto en ventana de 120 s:"
-                             " no se cuenta dos veces")
+        result["warning"] = (
+            "duplicado: misma --idempotency-key ya registrada, no se"
+            " cuenta dos veces" if key else
+            "duplicado exacto en ventana de 120 s: no se cuenta dos"
+            " veces (si es otro gasto legitimo identico, repite con"
+            " --force o con --idempotency-key distinta)")
+    elif warning:
+        result["warning"] = warning
     out(result)
+
 
 
 def cmd_report(db, a):
@@ -6518,23 +6828,32 @@ def cmd_report(db, a):
     for key, dest in (("provider", by_provider), ("phase", by_phase),
                       ("agent", by_agent)):
         for r in db.execute(
-                f"SELECT {key} k, SUM(input_tokens) i, SUM(output_tokens) o,"
-                f" SUM(cost_usd) c FROM usage WHERE run_id=?"
-                f" GROUP BY {key}", (rid,)):
+                f"SELECT {key} k, total(input_tokens) i,"
+                f" total(output_tokens) o, total(cost_usd) c"
+                f" FROM usage WHERE run_id=? GROUP BY {key}", (rid,)):
             dest[r["k"] or "sin-registrar"] = {
-                "input_tokens": r["i"] or 0, "output_tokens": r["o"] or 0,
-                "total_tokens": (r["i"] or 0) + (r["o"] or 0),
+                "input_tokens": _tok_num(r["i"]),
+                "output_tokens": _tok_num(r["o"]),
+                "total_tokens": _tok_num(r["i"]) + _tok_num(r["o"]),
                 "cost_usd": round(r["c"] or 0, 6)}
-    task_in = sum(t["input_tokens"] or 0 for t in st["tasks"])
-    task_out = sum(t["output_tokens"] or 0 for t in st["tasks"])
-    task_usd = sum(t["cost_usd"] or 0 for t in st["tasks"])
-    loose = db.execute(
-        "SELECT SUM(input_tokens) i, SUM(output_tokens) o, SUM(cost_usd) c"
-        " FROM usage WHERE task_id IS NULL AND run_id=?",
+    # UNA sola fuente de verdad: usage del run (z01 #2). Antes el
+    # total sumaba contadores de tarea (solo run vigente) + usage
+    # suelto: el coste de una tarea legada run_id NULL entraba en
+    # by_* pero desaparecia de cost_totals/task_costs.
+    tot = db.execute(
+        "SELECT total(input_tokens) i, total(output_tokens) o,"
+        " total(cost_usd) c FROM usage WHERE run_id=?",
         (rid,)).fetchone()
-    total_in = task_in + (loose["i"] or 0)
-    total_out = task_out + (loose["o"] or 0)
-    total_usd = task_usd + (loose["c"] or 0)
+    total_in, total_out = _tok_num(tot["i"]), _tok_num(tot["o"])
+    total_usd = float(tot["c"] or 0)
+    usage_by_task = {
+        r["task_id"]: (_tok_num(r["i"]), _tok_num(r["o"]),
+                       float(r["c"] or 0))
+        for r in db.execute(
+            "SELECT task_id, total(input_tokens) i,"
+            " total(output_tokens) o, total(cost_usd) c FROM usage"
+            " WHERE run_id=? AND task_id IS NOT NULL"
+            " GROUP BY task_id", (rid,))}
     done_n = sum(1 for t in st["tasks"] if t["status"] == "done")
     decided = len(fv["confirmed"]) + len(fv["rejected"])
     total_findings = sum(len(fv[k]) for k in fv)
@@ -6676,13 +6995,14 @@ def cmd_report(db, a):
                       if t["started_at"] and t["finished_at"] else None)
             for t in st["tasks"]},
         "task_costs": {
-            t["id"]: {
-                "gen_ai.usage.input_tokens": t["input_tokens"] or 0,
-                "gen_ai.usage.output_tokens": t["output_tokens"] or 0,
-                "gen_ai.usage.total_tokens": (t["input_tokens"] or 0)
-                                             + (t["output_tokens"] or 0),
-                "cost_usd": round(t["cost_usd"] or 0, 6),
-            } for t in st["tasks"]},
+            tid: {
+                "gen_ai.usage.input_tokens": vals[0],
+                "gen_ai.usage.output_tokens": vals[1],
+                "gen_ai.usage.total_tokens": vals[0] + vals[1],
+                "cost_usd": round(vals[2], 6),
+            } for tid, vals in {
+                **{t["id"]: (0, 0, 0.0) for t in st["tasks"]},
+                **usage_by_task}.items()},
         "cost_totals": ({
             "gen_ai.usage.input_tokens": total_in,
             "gen_ai.usage.output_tokens": total_out,
@@ -7084,10 +7404,12 @@ def build_parser():
     s.add_argument("--input-tokens", type=int, default=0)
     s.add_argument("--output-tokens", type=int, default=0)
     s.add_argument("--usd", type=float, default=0.0)
-    s.add_argument("--provider", default="")
+    s.add_argument("--provider", default=None)
     s.add_argument("--agent", default="")
     s.add_argument("--model", default="")
     s.add_argument("--phase", default="")
+    s.add_argument("--idempotency-key", default=None)
+    s.add_argument("--force", action="store_true")
     s.set_defaults(fn=cmd_cost)
 
     s = sub.add_parser("report"); s.set_defaults(fn=cmd_report)

@@ -288,7 +288,8 @@ class FanoutToctouTest(H):
 
     def test_toctou_mode_change_demote_antes_de_txn(self):
         self.init("auditar"); self.agents()
-        self.ok("agent", "jefa", "--role", "lider")
+        # 606: crear lider habiendo lider exige --by lider
+        self.ok("agent", "jefa", "--role", "lider", "--by", "lider")
         real_txn = board.write_txn
         state = {"done": False}
 
@@ -427,8 +428,11 @@ class LeaseHeartbeatReclaimWatchTest(H):
 class IdentidadSinCredencialTest(H):
     def test_re_registro_y_promocion_visibles_y_gate_by(self):
         self.init(); self.agents()
-        # flujo legado: permitido pero avisado, nunca silencioso
-        r = self.ok("agent", "ana", "--role", "lider")
+        # 606: promocion sin --by lider ya no vale ni en legado
+        # habiendo lider; con --by lider, visible con warning
+        self.bad("agent", "ana", "--role", "lider")
+        r = self.ok("agent", "ana", "--role", "lider",
+                    "--by", "lider")
         self.assertIn("warning", r)
         self.assertIn("lider", r["warning"])
         self.ok("agent", "ana", "--role", "impl")

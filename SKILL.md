@@ -62,27 +62,36 @@ si hace falta y el coordinador ingiere el usage real con
 (filas {agent,task,provider,model,input,output,session},
 idempotente por session; `--by` lider: un coordinador no-lider no
 ingiere ni rota, en `launch` nace lider en la pizarra). Autoria de
-`cost`: `--agent <dueno>` (con su token), `--by <lider>` o
-`--lease-token <lease>` (vale tras done); sin `--agent` no se
-atribuye al dueno en silencio. `B report`: `cost_coverage` y aviso
-`coste-cobertura-parcial`; Gemini sin `usageMetadata` ->
-`usage=null`, no se inventa. Rotacion (solo lider, con su token):
-`B agent <nombre> --role <rol> --rotate-token --by <lider> --by-token <token-lider>`.
+`cost`: `--agent <dueno>` (con su token), `--by <lider>` (con
+`ENJAMBRE_BY_TOKEN` en el entorno) o `ENJAMBRE_LEASE_TOKEN=<lease>`
+en el entorno (vale tras done; credenciales por entorno, nunca en
+argv); sin `--agent` no se atribuye al dueno en silencio.
+`B report`: `cost_coverage` y aviso `coste-cobertura-parcial`;
+Gemini sin `usageMetadata` -> `usage=null`, no se inventa.
+Rotacion (solo lider, con su token en el entorno):
+`B agent <nombre> --role <rol> --rotate-token --by <lider>`.
+Crear/promover lider habiendo lider, acuñar sobre agente legado
+e `init --force-new` sobre run activo exigen lider autenticado
+con su token; el primer lider es bootstrap solo en pizarra sin
+tokens (launch registra al coordinador primero). Nombres
+legitimos que colisionan en el anti-alias (dara/clara) solo
+cuentan independientes con approval del lider
+`independence:<norm_a>:<norm_b>`.
 Camino manual sin launch: el coordinador se registra con
 `--mint-token` y registra a cada agente con
-`B agent <nombre> --role <rol> --by <lider> --by-token <token>`
-(la pizarra acuña el token del agente y lo entrega una sola vez
-en esa salida: pasarlo solo en su prompt); agente nuevo sin
-token avisa al registrar y sale en `next-actions`
-(`agente-sin-token`). Fuente de coste: el conector Gemini
-externo imprime solo texto y descarta `usageMetadata` (fuera
-del repo; `gemini_worker` ya lo parsea si recibe el JSON) y
-Muse no expone exportador de usage al coordinador: sin
-JSONL de la fuente el coste es desconocido declarado con
-motivo, nunca inventado. Liveness: publish/ack renuevan
-heartbeat y lease de la tarea viva; agente nuevo no hereda
-important historicos ya ack-eados (solo critical o important
-sin ack de nadie).
+`B agent <nombre> --role <rol> --by <lider>` (con
+`ENJAMBRE_BY_TOKEN` en el entorno; la pizarra acuña el token del
+agente y lo entrega una sola vez en esa salida: pasarlo solo en
+su prompt); agente nuevo sin token avisa al registrar y sale en
+`next-actions` (`agente-sin-token`). Fuente de coste: el
+conector Gemini externo imprime solo texto y descarta
+`usageMetadata` (fuera del repo; `gemini_worker` ya lo parsea si
+recibe el JSON) y Muse no expone exportador de usage al
+coordinador: sin JSONL de la fuente el coste es desconocido
+declarado con motivo, nunca inventado. Liveness: publish/ack
+renuevan heartbeat y lease de la tarea viva; agente nuevo no
+hereda important historicos ya ack-eados (solo critical o
+important sin ack de nadie).
 Tras `close` no se muta la pizarra
 (publish/task/agent/cost/claim/ack... rechazados): run nuevo solo con
 `init --force-new` explicito (init nunca pisa un run activo/cerrado;

@@ -244,7 +244,9 @@ class NoAsciiC09Test(RepoTemporal):
         self.assertIn("café.py", pr.cited_files(pkg))
         v = pr.valid_finding(
             {"file": "café.py", "line": 2, "severity": "P2",
-             "title": "t", "scenario": "s", "confidence": 0.5}, files)
+             "title": "titulo", "scenario": "escenario",
+             "evidence": "return 2", "fix": "corregir",
+             "check": "probar", "confidence": 0.5}, files)
         self.assertIsNotNone(v)
         self.assertEqual(paquete.meta["binarios"], ["bin café.bin"])
 

@@ -4117,6 +4117,39 @@ def _privacy_message(findings, origen):
 
 
 # === ESCANER-COMUN-FIN ===
+# Env saneado (seq 582): ningun subprocess git/gh/modelo hereda
+# GIT_*/GH_* que redirijan el repo verificado a otro (GIT_DIR/
+# GIT_WORK_TREE/GIT_CONFIG_COUNT inyectan repo/config ajenos y el
+# paquete salia de un repo privado con la puerta verificando otro;
+# GH_HOST/GH_CONFIG_DIR redirigen gh). Espejo de gemini_worker:
+# se conserva la config por fichero legitima (insteadOf global).
+_ENV_GIT_CONSERVA = {"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+                     "GIT_CONFIG_NOSYSTEM"}
+
+
+def _env_saneado(extra=None):
+    env = {k: v for k, v in os.environ.items()
+           if not (k.startswith("GIT_")
+                   and k not in _ENV_GIT_CONSERVA)
+           and k not in ("GH_HOST", "GH_CONFIG_DIR",
+                         "GH_ENTERPRISE_TOKEN")}
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _int_acotado(texto, max_digitos=9):
+    """int(texto) o None si hay demasiados digitos (seq 586).
+
+    Un entero de 5000 digitos en salida hostil tumba int() con
+    ValueError (limite de conversion): nunca traceback.
+    """
+    t = str(texto)
+    if len(t) > max_digitos or not t.isdigit():
+        return None
+    return int(t)
+
+
 _GITHUB_HOSTS = {"github.com", "www.github.com", "ssh.github.com"}
 
 
@@ -4171,7 +4204,8 @@ def parse_github_remote(url):
 def _git_remote_urls(repo):
     try:
         r = subprocess.run(["git", "-C", repo, "remote"],
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, text=True, timeout=30,
+                           env=_env_saneado())
         names = r.stdout.split()
     except (OSError, subprocess.TimeoutExpired):
         return []
@@ -4184,7 +4218,7 @@ def _git_remote_urls(repo):
             try:
                 r = subprocess.run(["git", "-C", repo, "remote"] + extra,
                                    capture_output=True, text=True,
-                                   timeout=30)
+                                   timeout=30, env=_env_saneado())
             except (OSError, subprocess.TimeoutExpired):
                 continue
             if r.returncode == 0:
@@ -4236,7 +4270,7 @@ def verify_visibility(repo, allow_unverified=False, runner=None,
         try:
             r = runner(["gh", "repo", "view", slug, "--json",
                         "visibility,isPrivate"], capture_output=True,
-                       text=True, timeout=30)
+                       text=True, timeout=30, env=_env_saneado())
             if r.returncode == 0:
                 data = json.loads(r.stdout)
         except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -4267,7 +4301,7 @@ def verify_visibility(repo, allow_unverified=False, runner=None,
         try:
             r = runner(["git", "-C", repo, "rev-parse", "--verify",
                         f"{head}^{{commit}}"], capture_output=True,
-                       text=True, timeout=30)
+                       text=True, timeout=30, env=_env_saneado())
             if r.returncode == 0 and re.fullmatch(
                     r"[0-9a-f]{40}", r.stdout.strip()):
                 sha = r.stdout.strip()
@@ -4283,7 +4317,7 @@ def verify_visibility(repo, allow_unverified=False, runner=None,
                 r = runner(["gh", "api",
                             f"repos/{slug}/commits/{sha}",
                             "--jq", ".sha"], capture_output=True,
-                           text=True, timeout=30)
+                           text=True, timeout=30, env=_env_saneado())
             except (OSError, subprocess.TimeoutExpired):
                 continue
             if r.returncode == 0 and sha in (r.stdout or ""):
@@ -4392,7 +4426,7 @@ def git(repo, *args, timeout=120):
     # ("caf\\303\\251.py") y el archivo se pierde del paquete.
     r = subprocess.run(["git", "-C", repo, "-c", "core.quotePath=false",
                         *args], capture_output=True, text=True,
-                       timeout=timeout)
+                       timeout=timeout, env=_env_saneado())
     if r.returncode != 0:
         raise SystemExit(f"git {' '.join(args[:3])} fallo: "
                          f"{(r.stderr or r.stdout).strip()[-300:]}")
@@ -4526,7 +4560,8 @@ def _added_lines_por_archivo(repo, base, head, entries):
 def file_at(repo, head, path):
     r = subprocess.run(["git", "-C", repo, "-c", "core.quotePath=false",
                         "show", f"{head}:{path}"],
-                       capture_output=True, text=True, timeout=60)
+                       capture_output=True, text=True, timeout=60,
+                       env=_env_saneado())
     return r.stdout if r.returncode == 0 else ""
 
 
@@ -4625,12 +4660,16 @@ def callers(repo, head, symbols, changed, max_per=4, max_symbols=10,
              "--", "*.kt", "*.kts", "*.java", "*.py", "*.pyw",
              "*.ts", "*.tsx", "*.mts", "*.cts", "*.js", "*.jsx",
              "*.mjs", "*.cjs"],
-            capture_output=True, text=True, timeout=60)
+            capture_output=True, text=True, timeout=60,
+            env=_env_saneado())
         hits = []
         # Formato -z: <ref>:<ruta>\0<linea>\0<codigo>\n por hit.
         for m in re.finditer(r"(?m)^[^:\n\0]+:([^\0]+?)\0(\d+)\0"
                              r"([^\n]*)", r.stdout):
-            path, num, code = m.group(1), int(m.group(2)), m.group(3)
+            path, code = m.group(1), m.group(3)
+            num = _int_acotado(m.group(2))
+            if num is None:
+                continue
             if DECL_RE.match(code) and sym in code:
                 continue  # la propia definicion
             if len(hits) >= max_per:
@@ -4661,7 +4700,7 @@ class PackageResult(tuple):
 def _resolve_commit(repo, ref):
     r = subprocess.run(["git", "-C", repo, "rev-parse", "--verify",
                         f"{ref}^{{commit}}"], capture_output=True,
-                       text=True, timeout=60)
+                       text=True, timeout=60, env=_env_saneado())
     return r.stdout.strip() if r.returncode == 0 else None
 
 
@@ -4689,6 +4728,10 @@ def _binary_files(repo, base, head):
     return binaries
 
 
+MAX_BUDGET = 200000      # techo duro: paquete/prompt no enormes (593)
+MAX_TIMEOUT = 3600
+
+
 def build_package(repo, base, head, budget):
     """Paquete determinista con budget DURO: len(paquete) <= budget.
 
@@ -4698,9 +4741,10 @@ def build_package(repo, base, head, budget):
     cabe en el budget se trunca CON marcador y meta.diff_truncado
     (degradado), nunca se manda entero a que el proveedor lo corte.
     """
-    if not isinstance(budget, int) or budget < 3000:
-        raise ValueError(f"budget demasiado pequeno: {budget!r} "
-                         "(minimo 3000)")
+    if not isinstance(budget, int) or isinstance(budget, bool) \
+            or not 3000 <= budget <= MAX_BUDGET:
+        raise ValueError(f"budget invalido: {budget!r} "
+                         f"(3000..{MAX_BUDGET})")
     base_sha = _resolve_commit(repo, base)
     head_sha = _resolve_commit(repo, head)
     if not base_sha or not head_sha:
@@ -4711,7 +4755,8 @@ def build_package(repo, base, head, budget):
             f"({head_sha[:12]}); nada que revisar, no es verde")
     merge_base = subprocess.run(
         ["git", "-C", repo, "merge-base", base_sha, head_sha],
-        capture_output=True, text=True, timeout=60)
+        capture_output=True, text=True, timeout=60,
+        env=_env_saneado())
     if merge_base.returncode != 0 or not merge_base.stdout.strip():
         raise EmptyDiffError(
             "sin merge-base entre base y head; diff no comparable, "
@@ -4886,7 +4931,8 @@ def call_model(script, prompt, timeout):
             cmd += ["--model", model]
         try:
             r = subprocess.run(cmd, input=prompt, capture_output=True,
-                               text=True, timeout=timeout)
+                               text=True, timeout=timeout,
+                               env=_env_saneado())
         except subprocess.TimeoutExpired:
             return None, time.time() - start, f"timeout {timeout}s", True
         except OSError as exc:
@@ -5072,7 +5118,8 @@ def dedup(findings):
         # escenario/titulo/linea/evidencia del duplicado (also va en
         # el payload de refute). Una copia identica en todo no se
         # anota otra vez: dedup([F,F,F]) == 1, sin also repetidos.
-        entry = {"title": f.get("title"),
+        entry = {"file": f.get("file"),
+                 "title": f.get("title"),
                  "scenario": f.get("scenario"),
                  "line": f.get("line"),
                  "severity": f.get("severity"),
@@ -5080,7 +5127,8 @@ def dedup(findings):
                  "fix": f.get("fix"),
                  "check": f.get("check"),
                  "sources": sorted(set(f.get("sources") or []))}
-        original = {"title": target["_titulo_original"],
+        original = {"file": target.get("file"),
+                    "title": target["_titulo_original"],
                     "scenario": target["_escenario_original"],
                     "line": target.get("line"),
                     "severity": target.get("severity"),
@@ -5148,8 +5196,16 @@ def cited_files(pkg):
     return paths
 
 
-def _valid_finding_reason(f, files):
-    """(hallazgo|None, motivo_descarte|None)."""
+def _valid_finding_reason(f, files, lineas=None):
+    """(hallazgo|None, motivo_descarte|None).
+
+    Con `lineas` ({archivo: {lineas del paquete}}, seq 583) la
+    linea citada debe existir en el paquete para ese archivo:
+    a.py:999999 inventado no bloquea ni va a refutacion. Un
+    basename con prefijo ajeno (otro/repo/a.py) no canonicaliza
+    a src/a.py: solo el basename pelado inequivoco casa.
+    evidence/fix/check vacios no son un hallazgo falsable.
+    """
     if not isinstance(f, dict):
         return None, "no-es-objeto"
     severity = f.get("severity")
@@ -5191,23 +5247,35 @@ def _valid_finding_reason(f, files):
     # Archivo cambiado o citado en contexto (llamadores/unidades).
     if file in files:
         canonical = file
-    else:
-        base = os.path.basename(file)
-        matches = [x for x in files if os.path.basename(x) == base]
+    elif "/" not in file:
+        matches = [x for x in files
+                   if os.path.basename(x) == file]
         if len(matches) != 1:
             return None, "archivo-no-citado-en-paquete"
         canonical = matches[0]
+    else:
+        # Ruta con prefijo que no es exacta: ajena, no canonicaliza.
+        return None, "archivo-no-citado-en-paquete"
+    if lineas is not None and line not in lineas.get(canonical, set()):
+        return None, "linea-no-en-paquete"
+    textos = {}
+    for campo, tope in (("evidence", 600), ("fix", 600),
+                        ("check", 400)):
+        valor = f.get(campo)
+        if not isinstance(valor, str) or len(valor.strip()) < 3:
+            return None, "evidencia-fix-check-vacios"
+        textos[campo] = valor.strip()[:tope]
     return {"file": canonical, "line": line, "severity": severity,
             "title": title.strip()[:200],
             "scenario": scenario.strip()[:1200],
-            "evidence": str(f.get("evidence", ""))[:600],
-            "fix": str(f.get("fix", ""))[:600],
-            "check": str(f.get("check", ""))[:400],
+            "evidence": textos["evidence"],
+            "fix": textos["fix"],
+            "check": textos["check"],
             "confidence": max(0.0, min(1.0, conf))}, None
 
 
-def valid_finding(f, files):
-    return _valid_finding_reason(f, files)[0]
+def valid_finding(f, files, lineas=None):
+    return _valid_finding_reason(f, files, lineas)[0]
 
 
 FOCUS_PROMPT = """Segunda pasada focalizada del mismo revisor. Ignora el camino feliz y la UI: caza SOLO estas clases, usando los llamadores a 1 salto del paquete:
@@ -5237,6 +5305,7 @@ def review_one(name, script, pkg, files, timeout):
         prompts += [FOCUS_PROMPT, REVIEW_PROMPT]  # 3 muestras: la varianza del modelo se vuelve cobertura
     allowed_files = list(files) + [c for c in cited_files(pkg)
                                    if c not in files]
+    lineas_paquete = _lineas_del_paquete(pkg)
     findings, total_secs, last_err, any_ok = [], 0.0, None, False
     any_degraded, parse_failures = False, 0
     descartados, motivos = 0, {}
@@ -5269,7 +5338,8 @@ def review_one(name, script, pkg, files, timeout):
                 motivos.get("exceso-hallazgos", 0) + exceso
             parsed = parsed[:MAX_FINDINGS_PER_SAMPLE]
         for f in parsed:
-            v, motivo = _valid_finding_reason(f, allowed_files)
+            v, motivo = _valid_finding_reason(
+                f, allowed_files, lineas_paquete)
             if v:
                 v["sources"] = [name]
                 findings.append(v)
@@ -5340,9 +5410,18 @@ def _lineas_del_paquete(pkg):
         m = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@",
                      raw)
         if m and actual is not None:
-            quedan_viejas = int(m.group(2)) if m.group(2) else 1
-            nueva = int(m.group(3))
-            quedan_nuevas = int(m.group(4)) if m.group(4) else 1
+            # Conteos con miles de digitos: hunk hostil, se ignora
+            # (int() de 5000 digitos es ValueError, seq 586).
+            quedan_viejas = _int_acotado(m.group(2)) \
+                if m.group(2) else 1
+            nueva = _int_acotado(m.group(3))
+            quedan_nuevas = _int_acotado(m.group(4)) \
+                if m.group(4) else 1
+            if quedan_viejas is None or nueva is None \
+                    or quedan_nuevas is None:
+                quedan_viejas = quedan_nuevas = 0
+                nueva = None
+                continue
             if quedan_nuevas == 0:
                 nueva = None
             continue
@@ -5351,15 +5430,24 @@ def _lineas_del_paquete(pkg):
             actual = m.group(1).strip()
             en_unidades = True
             continue
+        if en_unidades and raw.startswith("## ") \
+                and not raw.startswith("## Archivos binarios"):
+            # Unidad sin extension o con espacios (Makefile,
+            # "mi archivo"): cabecera literal (seq 592).
+            actual = raw[3:].strip()
+            continue
         if en_unidades:
             m = re.match(r"^(\d+): ", raw)
             if m and actual is not None:
-                lineas.setdefault(actual, set()).add(int(m.group(1)))
+                num = _int_acotado(m.group(1))
+                if num is not None:
+                    lineas.setdefault(actual, set()).add(num)
                 continue
         m = re.match(r"^([^\s:][^:]*?\.[A-Za-z0-9]+):(\d+):", raw)
         if m and ".." not in m.group(1).split("/"):
-            lineas.setdefault(m.group(1).strip(), set()).add(
-                int(m.group(2)))
+            num = _int_acotado(m.group(2))
+            if num is not None:
+                lineas.setdefault(m.group(1).strip(), set()).add(num)
     return lineas
 
 
@@ -5370,20 +5458,36 @@ def _cita_comprobable(reason, finding, pkg):
     debe ser una linea presente en el paquete para ese archivo
     exacto (un prefijo ajeno otro/repo/a.py no casa con a.py; el
     basename suelto solo casa si es inequivoco), y no basta la
-    propia linea acusada, que el refutador ya conoce del payload.
+    propia linea acusada NI la de un also fusionado (seq 584: el
+    refutador mataba citando la linea del duplicado). Archivos
+    sin extension (Makefile) o con espacios citan por su nombre
+    literal del paquete (seq 592). Digitos acotados (586).
     """
     lineas = _lineas_del_paquete(pkg)
     acusadas = set()
     if finding.get("file") and finding.get("line"):
         acusadas.add((finding["file"], int(finding["line"])))
     for entry in finding.get("also") or []:
-        if isinstance(entry, dict) and entry.get("file") \
-                and entry.get("line"):
-            acusadas.add((entry["file"], int(entry["line"])))
+        if isinstance(entry, dict) and entry.get("line"):
+            # also antiguo sin file: es el archivo del principal.
+            acusadas.add((entry.get("file") or finding.get("file"),
+                          int(entry["line"])))
+    texto = reason or ""
+    # Nombre literal de un archivo del paquete (cubre Makefile y
+    # rutas con espacios, que la regex generica no alcanza).
+    for archivo, nums in lineas.items():
+        for m in re.finditer(r"(?<![\w./-])" + re.escape(archivo)
+                             + r":(\d+)\b",
+                             texto):
+            linea = _int_acotado(m.group(1))
+            if linea is not None and linea in nums and \
+                    (archivo, linea) not in acusadas:
+                return True
     for m in re.finditer(r'([^\s:()\[\]{}\'"]+\.[A-Za-z0-9]+)'
-                         r":(\d+)\b", reason or ""):
-        citado, linea = m.group(1).strip("`.,;"), int(m.group(2))
-        if linea < 1:
+                         r":(\d+)\b", texto):
+        citado = m.group(1).strip("`.,;")
+        linea = _int_acotado(m.group(2))
+        if linea is None or linea < 1:
             continue
         if citado in lineas:
             candidatos = [citado]
@@ -5540,20 +5644,36 @@ _CI_ROJO = re.compile(
     r"|\bno\s+se\s+ejecutaron\b|\bsin\s+ejecutar\b"
     r"|\bnever\s+ran\b"
     r"|\bonly\s+lint\b|\blint\s+only\b|\bsolo\s+lint\b"
+    # Residual seq 589: no probado en una plataforma, parcial,
+    # cuarentena/flaky, sin correr, bloqueado, solo-una-plataforma.
+    r"|\buntested\b|\bnot\s+tested\b|\bsin\s+probar\b"
+    r"|\bno\s+(?:probad|testeado|corrid)[oa]s?\b"
+    r"|\bsin\s+(?:correr|testear)\b"
+    r"|\bpruebas?\s+sin\s+(?:correr|ejecutar)\b"
+    r"|\bpartial\w*\s+(?:success|passed|green|verde)\b"
+    r"|\b(?:success|passed|green|verde)\s+partial\w*\b"
+    r"|\bparcial\w*\s+(?:verde|exito|éxito)\b"
+    r"|\bquarantin\w*\b|\bflaky\b|\bblocked\b|\bbloquead[oa]s?\b"
+    r"|\b(?:linux|windows|macos|mac|ubuntu|android|ios)\s+only\b"
+    r"|\bonly\s+on\s+(?:linux|windows|macos|mac|ubuntu)\b"
+    r"|\bsolo\s+en\s+(?:linux|windows|macos|mac|ubuntu)\b"
     r"|\bstill\s+(?:pending|running)\b"
     r"|\bin[-\s]progress\b|✗|✘")
 _CI_CERO_FALLOS = re.compile(
     r"(?i)\b0\s+(failed|failures|errors?|errores|fallos|skipped|"
     r"cancelled|canceled|pending|pendientes|aborted|incomplete|"
-    r"killed|terminated|deselected|omitted|excluded)\b"
+    r"killed|terminated|deselected|omitted|excluded|flaky|"
+    r"quarantined|blocked|bloqueados)\b"
     r"|\b(failed|failures|errors?|errores|fallos|skipped|"
     r"cancelled|canceled|pending|pendientes|aborted|incomplete|"
-    r"killed|terminated|deselected|omitted|excluded)"
+    r"killed|terminated|deselected|omitted|excluded|flaky|"
+    r"quarantined|blocked|bloqueados)"
     r"\s*[:=]\s*0\b"
     r"|\b(no|sin|not|never|none)\s+(?:a\s+)?"
     r"(failures?|fallos|errors?|errores|failed|issues|problemas|"
     r"skipped|cancelled|canceled|pending|pendientes|aborted|"
-    r"incomplete|killed|terminated|deselected|omitted|excluded)\b"
+    r"incomplete|killed|terminated|deselected|omitted|excluded|"
+    r"flaky|quarantined|blocked|bloqueados)\b"
     r"|\bno\s+(?:tests?\s+)?(?:skipped|cancelled|canceled)\b")
 # Conclusion verde NEGADA: "not success", "no verde", "success:
 # false/falso", "verde: no", "0 passed", "success: not yet/
@@ -5572,9 +5692,11 @@ _CI_CERO_FALLOS = re.compile(
 # "no failures, success" y "0 failed" no son negacion (los
 # limpia _CI_CERO_FALLOS antes de mirar aqui).
 _CI_VERDE_NEGADO = re.compile(
+    # Palabras entre negacion y verde ACOTADAS (20): sin cota,
+    # "not a a a... success" de 500k chars tardaba 6,6 s (589).
     r"(?i)\b(?:not|no|never|nunca|sin|isn'?t|aren'?t|wasn'?t)\b"
     r"(?!\s+(?:only|solo)\b)"
-    r"(?:[ \t,]+[\w']+)*?[ \t,]+"
+    r"(?:[ \t,]+[\w']+){0,20}?[ \t,]+"
     r"(?:success|successful|passed|passing|green|verde)\b"
     r"|\bnon[-\s]?(?:success|successful|passed|passing|green|"
     r"verde)\b"
@@ -5609,8 +5731,7 @@ _CI_VERDE_NEGADO = re.compile(
     r"|\b0\s*(?:/|\s+of\s+)\s*\d+\b[^.\n]{0,20}?\bpassed\b"
     r"|\bpassed\b[^.\n]{0,20}?\b0\s*(?:/|\s+of\s+)\s*\d+\b"
     r"|\b(?:success|successful|passed|passing|green|verde)\b"
-    r"[^.\n]{0,40}?\b(?:except|excepto|salvo)\s+(?:for\s+)?"
-    r"(?:\d|one|two|three|un|una|dos|tres|the|el|la|los|las)\b"
+    r"[^.\n]{0,40}?\b(?:except|excepto|salvo)\s+(?:for\s+)?\w"
     r"|\b(?:success|successful|passed|passing|green|verde)\s+"
     r"with\s+(?:exceptions?|failures?|errors?|issues?)\b"
     r"|\b(?:previous|prior|earlier|anterior)\b[^.\n]{0,30}?"
@@ -5663,6 +5784,79 @@ _CI_REFERENCIA = re.compile(
     r"|https?://\S+"
     r"|\b[0-9a-f]{7,40}\b"
     r"|\b\d+\s+(passed|tests?|checks?)\b")
+
+
+# Palabras disparadoras de los patrones CI: en cuerpos grandes
+# las regex completas sobre todo el texto son cuadraticas en la
+# practica ("not a a a... success" 500k = 6,6 s, seq 589). Se
+# evaluan sobre ventanas +-320 chars alrededor de cada palabra
+# clave presente: todo patron rojo/verde/negado/referencia
+# contiene una de estas palabras (o un SHA/URL/simbolo), y su
+# alcance maximo es < 200 chars, asi que la ventana lo cubre.
+_CI_CLAVES = frozenset("""
+success successful passed passing green verde failure failures
+failed failing unsuccessful error errors errores skipped cancelled
+canceled cancelado cancelada cancelados canceladas pending
+pendiente pendientes queued rojo aborted abortado abortada
+incomplete incompleto incompleta killed terminated terminado
+terminada deselected omitted omitido omitida excluded excluido
+excluida timed timeout not never did no sin only solo still
+progress untested tested probar probado probada testeado corrido
+corrida correr testear prueba pruebas partial partially parcial
+parcialmente quarantined quarantine flaky blocked bloqueado
+bloqueada linux windows macos ubuntu android ios mac non awaiting
+tbd expected running unverified unconfirmed claimed claims reported
+allegedly alleged supposed presumed reportedly presumably
+supposedly self according presuntamente supuestamente verified
+confirmed verificado confirmado comprobado verificar confirmar
+comprobar previous prior earlier anterior current currently now
+actual ahora except excepto salvo exception exceptions zero cero
+ningun ninguno none false falso falsa ran run executed started
+completed complete ejecutado ejecutada iniciado iniciada
+ejecutaron ejecutar workflow check checks job build ci pipeline
+http https tests test suite conclusion status result resultado
+estado true yes si lint achieved reached obtained yet alcanzado
+logrado conseguido todavia aun awaiting waiting unknown
+""".split())
+
+
+def _ci_texto_evaluable(body):
+    """body entero si es corto; si no, ventanas con palabras clave."""
+    if len(body) <= 20000:
+        return body
+    bajo = body.lower()
+    intervalos = []
+    for m in re.finditer(r"[a-z0-9áéíóúñ]+", bajo):
+        palabra = m.group(0)
+        if palabra in _CI_CLAVES or (
+                7 <= len(palabra) <= 40
+                and re.fullmatch(r"[0-9a-f]+", palabra)
+                and any(ch.isdigit() for ch in palabra)):
+            intervalos.append((max(0, m.start() - 320),
+                               min(len(body), m.end() + 320)))
+            if len(intervalos) > 20000:
+                break
+    for sim in ("✓", "✔", "✗", "✘", "http"):
+        desde = 0
+        while True:
+            i = bajo.find(sim, desde)
+            if i < 0:
+                break
+            intervalos.append((max(0, i - 320),
+                               min(len(body), i + len(sim) + 320)))
+            desde = i + len(sim)
+    if not intervalos:
+        return ""
+    intervalos.sort()
+    partes, ini, fin = [], *intervalos[0]
+    for a, b in intervalos[1:]:
+        if a <= fin:
+            fin = max(fin, b)
+        else:
+            partes.append(body[ini:fin])
+            ini, fin = a, b
+    partes.append(body[ini:fin])
+    return "\n".join(partes)
 
 
 def ci_evidence_status(value):
@@ -5718,13 +5912,15 @@ def ci_evidence_status(value):
                     "cuenta_como_verde": False, "verificable": False,
                     "detalle": detalle + " (demasiado grande; no se "
                                          "leyo entero)"}
-        verificable = bool(_CI_REFERENCIA.search(body)
-                           or _CI_ESTRUCTURADA.search(body))
+        evaluable = _ci_texto_evaluable(body)
+        verificable = bool(_CI_REFERENCIA.search(evaluable)
+                           or _CI_ESTRUCTURADA.search(evaluable))
     else:
         body = value
         detalle = redact_secrets(value[:200])[0]
-        verificable = bool(_CI_REFERENCIA.search(body))
-    limpio = _CI_CERO_FALLOS.sub("", body)
+        evaluable = _ci_texto_evaluable(body)
+        verificable = bool(_CI_REFERENCIA.search(evaluable))
+    limpio = _CI_CERO_FALLOS.sub("", evaluable)
     if _CI_ROJO.search(limpio) or _CI_VERDE_NEGADO.search(limpio):
         estado, verde = "roja-aportada", False
     elif _CI_VERDE.search(limpio):
@@ -5788,6 +5984,126 @@ def _redact_output(obj):
     return obj, 0
 
 
+# Rutas sensibles para --out (seq 590): espejo de gemini_worker.
+_SENSITIVE_DIRS = {".ssh", ".gnupg", ".aws", ".azure", ".kube",
+                   ".password-store", ".docker", "keyrings"}
+_SENSITIVE_NAMES = {".env", ".envrc", ".netrc", ".npmrc", ".pypirc",
+                    ".pgpass", "credentials", "hosts.yml",
+                    ".git-credentials", "passwd", "shadow",
+                    "kubeconfig", "kube-config", "auth.json",
+                    "wallet.dat", "keystore", ".git", ".gitconfig",
+                    ".authinfo", "logins.json",
+                    "service-account.json", "service_account.json"}
+_SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".keystore",
+                       ".jks", ".tfstate", ".tfvars", ".env",
+                       ".kdbx", ".kdb", ".ppk", ".ovpn", ".keytab",
+                       ".agekey", ".p8", ".gpg", ".pgp", ".asc",
+                       ".keyring")
+_SENSITIVE_WORDS = {"secret", "secreto", "credential",
+                    "credentials", "credencial", "credenciales",
+                    "password", "contrasena",
+                    "contraseña", "apikey", "accesstoken",
+                    "authtoken", "token", "passwd",
+                    "shadow", "kubeconfig", "wallet", "private",
+                    "privatekey", "topsecret", "mnemonic", "seed",
+                    "cookies", "cookie", "session", "jwt",
+                    "bearer", "totp", "keystore", "clave",
+                    "claves"}
+_SENSITIVE_SUBSTRINGS = ("private-key", "private_key", "api-key",
+                         "api_key", "access-token", "access_token",
+                         "service-account", "service_account",
+                         "ssh-key", "ssh_key", "deploy-key",
+                         "deploy_key", "signing-key", "signing_key",
+                         "credential", "kube-config", "topsecret",
+                         "privatekey")
+
+
+def _contenido_clave_privada(path):
+    """Hardlink con nombre inocente a una clave (seq 590).
+
+    notas.txt -> id_rsa no es sensible por nombre; si el archivo
+    existe, tiene mas de un enlace y su cabeza es una clave
+    privada, cuenta como sensible. Solo se lee la cabeza.
+    """
+    try:
+        st = os.stat(path)
+        if st.st_nlink <= 1 or st.st_size > 262144 \
+                or not os.path.isfile(path):
+            return False
+        with open(path, "rb") as fh:
+            cabeza = fh.read(4096)
+    except OSError:
+        return False
+    return b"PRIVATE KEY-----" in cabeza \
+        or cabeza.startswith(b"openssh-key-v1\x00")
+
+
+def _ruta_sensible(path):
+    """True si la ruta parece de credenciales/claves (por nombre)."""
+    real = os.path.realpath(os.path.expanduser(str(path)))
+    for candidate in {str(path), real}:
+        parts = [x.lower() for x in re.split(r"[/\\]", candidate) if x]
+        if any(part in _SENSITIVE_DIRS for part in parts):
+            return True
+        if ".git" in parts:
+            return True
+        if not parts:
+            continue
+        name = parts[-1]
+        name_tokens = set(re.split(r"[^a-z0-9ñ]+", name))
+        # Plurales en datos (tokens.txt/passwords.txt) si; en
+        # codigo (tokens.py) es un modulo legitimo (seq 590).
+        if name_tokens & {"tokens", "passwords", "secrets"} \
+                and not name.endswith(
+                    (".py", ".kt", ".kts", ".js", ".ts", ".tsx",
+                     ".java", ".go", ".rs", ".c", ".h", ".cpp",
+                     ".rb", ".php", ".swift")):
+            return True
+        if name in _SENSITIVE_NAMES or name.startswith(".env.") \
+                or name.startswith("credentials.") \
+                or name.startswith("id_") \
+                or name.endswith(_SENSITIVE_SUFFIXES) \
+                or name_tokens & _SENSITIVE_WORDS \
+                or any(w in name for w in _SENSITIVE_SUBSTRINGS):
+            return True
+        if ".config" in parts and ("gh" in parts
+                                   or "gcloud" in parts
+                                   or "git" in parts):
+            return True
+    return _contenido_clave_privada(real)
+
+
+def _check_out(out, force=False):
+    """--out: ni ruta sensible ni sobrescribir sin --force (590).
+
+    Devuelve la ruta absoluta o None; lanza PrivacyBlocked. El
+    symlink se juzga por su destino real: --out enlace -> .git/
+    config no trunca el config.
+    """
+    if not out:
+        return None
+    ruta = os.path.abspath(os.path.expanduser(out))
+    if _ruta_sensible(ruta):
+        raise PrivacyBlocked(
+            "privacidad: --out en ruta sensible "
+            f"({os.path.basename(ruta)}); bloqueado, no se "
+            "escribe nada ahi.")
+    if os.path.lexists(ruta) and not force:
+        raise PrivacyBlocked(
+            f"--out ya existe: {ruta}; pasa --force para "
+            "sobrescribirlo (sin --force no se trunca nada).")
+    return ruta
+
+
+def _write_out(ruta, doc, force=False):
+    """Escribe sin seguir symlinks (O_NOFOLLOW) ni crear a ciegas."""
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) \
+        | (os.O_TRUNC if force else os.O_EXCL)
+    fd = os.open(ruta, flags, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(doc)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--repo", required=True)
@@ -5815,13 +6131,19 @@ def main():
                         "solo construye e imprime el paquete "
                         "(redactado, tal como saldria)")
     p.add_argument("--budget", type=int, default=30000,
-                   help="tope duro de chars del paquete")
-    p.add_argument("--timeout", type=int, default=240)
+                   help=f"tope duro de chars del paquete "
+                        f"(3000..{MAX_BUDGET})")
+    p.add_argument("--timeout", type=int, default=240,
+                   help=f"segundos por llamada (1..{MAX_TIMEOUT})")
     p.add_argument("--out", default=None)
+    p.add_argument("--force", action="store_true",
+                   help="sobrescribir --out si ya existe (nunca "
+                        "una ruta sensible ni siguiendo symlinks)")
     a = p.parse_args()
-    if a.budget < 3000 or a.timeout <= 0:
-        print("ERROR budget minimo 3000 y timeout positivo",
-              file=sys.stderr)
+    if not 3000 <= a.budget <= MAX_BUDGET \
+            or not 1 <= a.timeout <= MAX_TIMEOUT:
+        print(f"ERROR budget 3000..{MAX_BUDGET} y timeout "
+              f"1..{MAX_TIMEOUT}", file=sys.stderr)
         sys.exit(1)
     if not a.public and not a.dry_run:
         print("ERROR privacidad: negado: el codigo sale a Gemini/GLM; "
@@ -5839,9 +6161,17 @@ def main():
         print(f"ERROR revisores desconocidos o vacios: {unknown}",
               file=sys.stderr)
         sys.exit(1)
+    out_ruta = None
+    if a.out:
+        # Sensible o existente sin --force: antes de construir el
+        # paquete o pagar modelos, nunca truncar a ciegas (590).
+        try:
+            out_ruta = _check_out(a.out, a.force)
+        except PrivacyBlocked as exc:
+            print(f"ERROR {exc}", file=sys.stderr)
+            sys.exit(1)
     if a.dry_run and a.out:
-        out_dir = os.path.dirname(
-            os.path.abspath(os.path.expanduser(a.out)))
+        out_dir = os.path.dirname(out_ruta)
         if not os.path.isdir(out_dir):
             print(f"ERROR --out: no existe el directorio {out_dir}",
                   file=sys.stderr)
@@ -6011,9 +6341,7 @@ def main():
     print(text)
     if a.out:
         try:
-            with open(os.path.expanduser(a.out), "w",
-                      encoding="utf-8") as fh:
-                fh.write(text + "\n")
+            _write_out(out_ruta, text + "\n", a.force)
         except OSError as exc:
             print(f"aviso: no se pudo escribir --out {a.out}: {exc}; "
                   "el resultado va en stdout", file=sys.stderr)

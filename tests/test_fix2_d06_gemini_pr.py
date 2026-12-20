@@ -22,10 +22,18 @@ import pr_review as pr  # noqa: E402
 
 MAPA = ("# Mapa del proyecto: x\n## Que es\n"
         "- [hecho] es una app — evidencia: `README.md`\n"
-        "## Modulos y responsabilidades\n## Puntos de entrada\n"
-        "## Flujos principales\n## Donde tocar para cambios tipicos\n"
-        "## Riesgos y zonas fragiles\n## Autoauditoria\n"
-        "## Checklist de completitud\n")
+        "## Modulos y responsabilidades\n"
+        "- [inferencia] modulo principal — evidencia: ninguna directa\n"
+        "## Puntos de entrada\n"
+        "- [inferencia] entrada principal — evidencia: ninguna directa\n"
+        "## Flujos principales\n"
+        "- [inferencia] flujo de arranque — evidencia: ninguna directa\n"
+        "## Donde tocar para cambios tipicos\n"
+        "- [inferencia] tocar el modulo — evidencia: ninguna directa\n"
+        "## Riesgos y zonas fragiles\n"
+        "- [inferencia] zona fragil — evidencia: ninguna directa\n"
+        "## Autoauditoria\nsin correcciones\n"
+        "## Checklist de completitud\ncubierto\n")
 CABECERAS = ("# Mapa del proyecto: x\n## Que es\n"
              "## Modulos y responsabilidades\n## Puntos de entrada\n"
              "## Flujos principales\n"

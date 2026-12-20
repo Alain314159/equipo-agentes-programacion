@@ -16,10 +16,18 @@ import gemini_worker as gw  # noqa: E402
 
 MAPA = ("# Mapa del proyecto: x\n## Que es\n"
         "- [hecho] es una app — evidencia: `README.md`\n"
-        "## Modulos y responsabilidades\n## Puntos de entrada\n"
-        "## Flujos principales\n## Donde tocar para cambios tipicos\n"
-        "## Riesgos y zonas fragiles\n## Autoauditoria\n"
-        "## Checklist de completitud\n")
+        "## Modulos y responsabilidades\n"
+        "- [inferencia] modulo principal — evidencia: ninguna directa\n"
+        "## Puntos de entrada\n"
+        "- [inferencia] entrada principal — evidencia: ninguna directa\n"
+        "## Flujos principales\n"
+        "- [inferencia] flujo de arranque — evidencia: ninguna directa\n"
+        "## Donde tocar para cambios tipicos\n"
+        "- [inferencia] tocar el modulo — evidencia: ninguna directa\n"
+        "## Riesgos y zonas fragiles\n"
+        "- [inferencia] zona fragil — evidencia: ninguna directa\n"
+        "## Autoauditoria\nsin correcciones\n"
+        "## Checklist de completitud\ncubierto\n")
 
 
 def git(repo, *args):
@@ -333,11 +341,13 @@ class ValidadoresTest(unittest.TestCase):
             "1) riesgos:\n2) casos borde: y\n"
             "3) sugerencia: z")["valido"])
         self.assertTrue(gw.validate_board_task(
-            "1) riesgos: x\n2) casos borde: y\n"
-            "3) sugerencia: z")["valido"])
+            "1) riesgos: pierde estado\n"
+            "2) casos borde: entrada vacia\n"
+            "3) sugerencia: guardar estado")["valido"])
         self.assertTrue(gw.validate_board_task(
-            "1) riesgos\n- algo\n2) casos borde\n- otro\n"
-            "3) sugerencia\n- mas")["valido"])
+            "1) riesgos\n- pierde estado\n2) casos borde\n"
+            "- entrada vacia\n3) sugerencia\n"
+            "- guardar estado")["valido"])
 
     def test_evidencia_con_escape_no_valida(self):
         texto = MAPA.replace("`README.md`", "`../README.md`")

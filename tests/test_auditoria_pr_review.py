@@ -155,14 +155,17 @@ class Refutacion137Test(unittest.TestCase):
 
 class Descartados138Test(unittest.TestCase):
     def test_llamador_y_minuscula_valen_basura_degrada(self):
-        pkg = "## Llamadores a 1 salto\ncaller.py:5: foo()\n"
+        pkg = ("+++ b/a.py\n@@ -1,3 +1,3 @@\n x=1\n y=2\n z=3\n"
+               "## Llamadores a 1 salto\ncaller.py:5: foo()\n")
+        ev = {"evidence": "codigo citado", "fix": "arreglar",
+              "check": "probar"}
         payload = json.dumps({"findings": [
             {"file": "caller.py", "line": 5, "severity": "P1",
              "title": "caller rompe", "scenario": "paso a paso falla",
-             "confidence": 0.9},
+             "confidence": 0.9, **ev},
             {"file": "a.py", "line": 3, "severity": "p1",
              "title": "otro", "scenario": "falla tambien",
-             "confidence": 0.7},
+             "confidence": 0.7, **ev},
             {"basura": True},
             {"file": "no-citado.py", "line": 1, "severity": "P1",
              "title": "inventado", "scenario": "sin paquete",

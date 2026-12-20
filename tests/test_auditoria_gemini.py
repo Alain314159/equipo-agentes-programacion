@@ -20,7 +20,6 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 sys.path.insert(0, os.path.dirname(__file__))
-import corpus_secretos  # noqa: E402
 import gemini_worker as gw
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -733,35 +732,10 @@ class ErroresTmpTruncadoFallbackTest(unittest.TestCase):
         self.assertTrue(str(ctx.exception.code).strip())
         self.assertNotIn("ghp_" + "A" * 36, str(ctx.exception))
 
-class CorpusCruzadoRonda3Test(unittest.TestCase):
-    """Seq 350-353, 455, 579-591 y 642-658: MISMO corpus.
-
-    Este bloque es identico en test_auditoria_gemini.py y
-    test_auditoria_pr_review.py (solo cambia _MOD): la asimetria
-    entre escaneos fue la causa raiz y el corpus comun es la
-    puerta que impide que vuelva. Secretos falsos por
-    concatenacion; el valor no debe salir ni en redact ni en
-    los hallazgos.
-    """
+class HostsGithubTest(unittest.TestCase):
+    """parse_github_remote propio de cada script (no es del escaner): se queda en cada auditoria."""
 
     _MOD = gw
-
-    SECRETOS = corpus_secretos.SECRETOS
-
-    LIMPIOS = corpus_secretos.LIMPIOS
-
-    def test_secretos_detectados_y_redactados(self):
-        for texto, secreto in self.SECRETOS:
-            with self.subTest(texto=texto[:40]):
-                redacted, findings = self._MOD.redact_secrets(texto)
-                self.assertTrue(findings, texto)
-                self.assertNotIn(secreto, redacted)
-                self.assertNotIn(secreto, repr(findings))
-
-    def test_legitimos_siguen_pasando(self):
-        for texto in self.LIMPIOS:
-            with self.subTest(texto=texto[:40]):
-                self.assertEqual(self._MOD.scan_secrets(texto), [])
 
     def test_hosts_github(self):
         for url in ("https://github.com/o/r.git",

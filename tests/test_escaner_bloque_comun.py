@@ -1,15 +1,22 @@
-"""Identidad del bloque escaner comun + corpus cruzado.
+"""Fuente unica del escaner + corpus.
 
-El bloque entre ESCANER-COMUN-INICIO/FIN debe ser identico
-byte a byte en gemini_worker.py y pr_review.py: editar una
-sola copia rompe este test. El corpus se ejecuta contra AMBOS
-modulos con el mismo oraculo (el fragmento secreto no aparece
-en redact_secrets y hay hallazgo; los legitimos no bloquean).
+fix3-e01 (seq 507): el bloque duplicado byte a byte en
+gemini_worker.py y pr_review.py se extrajo a
+scripts/_escaner.py; ambos scripts importan de el (la copia
+suelta sin hermano deja de ser diseno). Este test comprueba
+la identidad de importacion (mismas funciones, mismo modulo)
+y ejecuta el corpus contra la fuente unica y contra ambos
+scripts con el mismo oraculo.
 """
+import base64
 import importlib.util
+import sys
 import pathlib
 import time
 import unittest
+
+sys.path.insert(0, str(pathlib.Path(__file__).parent))
+import corpus_secretos  # noqa: E402
 
 RAIZ = pathlib.Path(__file__).resolve().parent.parent
 S = "Zx9Qw8Er7Ty6Ui5"
@@ -25,6 +32,7 @@ def _cargar(nombre):
 
 GW = _cargar("gemini_worker")
 PR = _cargar("pr_review")
+ESCANER = sys.modules["_escaner"]
 MODULOS = (GW, PR)
 
 BLOQUEADOS = [
@@ -244,6 +252,91 @@ BLOQUEADOS = [
     f'#define PASSWORD "{S}"',
     f"usuario ana, clave {S} para entrar",
     f"password {S} for login",
+    # R3 v01 646/504: mnemonic con about, numerado, comas,
+    # por lineas con etiqueta; recovery inline.
+    "abandon ability able about above absent absorb abstract "
+    "absurd abuse access accident",
+    "1. abandon 2. ability 3. able 4. about 5. above "
+    "6. absent 7. absorb 8. abstract 9. absurd 10. abuse "
+    "11. access 12. accident",
+    "seed phrase:\nabandon\nability\nable\nabout\nabove\n"
+    "absent\nabsorb\nabstract\nabsurd\nabuse\naccess\naccident",
+    "abandon, ability, able, about, above, absent, absorb, "
+    "abstract, absurd, abuse, access, accident",
+    "recovery codes: ABCD-1234 EFGH-5678 IJKL-9012",
+    # R3 v01 647: passphrase/frase sin comillas con =
+    "passphrase = correct horse battery staple 9",
+    "password = la casa de mi abuela 2024",
+    # R3 v01 650: CLI/contextos
+    f"doctl auth init -t {S}",
+    f"openssl enc -aes-256-cbc -k {S} -in a -out b",
+    f"echo {S} | gcloud secrets versions add s --data-file=-",
+    f"gcloud secrets versions add s --data-file=- <<< {S}",
+    f"ansible-playbook x --vault-password-file <(echo {S})",
+    f"https://hooks.example.com/services/T000/B000/{S}{S}",
+    # R3 v01 651: nombre partido/codificado
+    f'pass\tword = "{S}"',
+    f'pass\nword = "{S}"',
+    'pass//x\nword = "' + S + '"',
+    "obj[`pass${'word'}`] = \"" + S + "\"",
+    f'p4ssw0rd = "{S}"',
+    f'p a s s w o r d = "{S}"',
+    f'cnffjbeq = "{S}"',
+    f'70617373776f7264 = "{S}"',
+    base64.b64encode(("password=" + S).encode()).decode(),
+    f'pass&amp;#119;ord = "{S}"',
+    # R3 v01 652: separadores, cola pipe, CURP/RFC/IMEI/TOTP
+    f"password -> {S}",
+    f"password equals {S}",
+    f"password/{S}",
+    f"password | {S}",
+    f"password('{S}')",
+    f"password: {S} | {S}2",
+    "CURP: GODE561231HDFRRN09",
+    "RFC: GODE561231GR8",
+    "IMEI: 490154203237518",
+    "JBSWY3DPEHPK3PXP",
+    # R3 v14 F1: idiomas, unicode, tablas, metodos, default,
+    # prosa multilingue, -p pegado
+    f"mot_de_passe = {S}",
+    f"wachtwoord = {S}",
+    f"hasło = {S}",
+    f"пароль = {S}",
+    f"şifre = {S}",
+    f"heslo = {S}",
+    f"lozinka = {S}",
+    f"adgangskode = {S}",
+    f"salasana = {S}",
+    f"ⓟⓐⓢⓢⓦⓞⓡⓓ = {S}",
+    "ᴘᴀꜱꜱᴡᴏʀᴅ = " + S,
+    "pass\u2060word = " + S,
+    "pass\u202eword = " + S,
+    "user     password\nana      " + S,
+    "+------+----------+\n| user | password |\n"
+    "+------+----------+\n| ana  | " + S + " |\n"
+    "+------+----------+",
+    "user password\nana " + S,
+    f'password.set("{S}")',
+    f'config.password.set("{S}")',
+    f'login("ana", "{S}")',
+    'New-Object PSCredential("ana",'
+    '(ConvertTo-SecureString "' + S + '" -AsPlainText -Force))',
+    "export PASSWORD=${X:-" + S + "}",
+    "PASSWORD=${X:-" + S + "} ./app",
+    f"La contraseña es: {S}",
+    f"A senha é {S}",
+    f"Le mot de passe est {S}",
+    f"Das Passwort ist {S}",
+    f"./app -p{S}",
+    f"pass#word = {S}",
+    f"pass/word = {S}",
+    f"--mot-de-passe={S}",
+    f"--wachtwoord {S}",
+    f"password .. {S}",
+    f"password ... {S}",
+    f"รหัสผ่าน = {S}",
+    f"κωδικός = {S}",
+    f"парола = {S}",
 ]
 
 LEGITIMOS = [
@@ -292,23 +385,44 @@ LEGITIMOS = [
     'public string Name { get; set; } = "Ana";',
     "-define(TIMEOUT, 5000).",
     "? name\n: ana",
+    # R3 v01 648: esquema JSON/OpenAPI y metadatos fecha/foto
+    '{"password":{"type":"string","minLength":8}}',
+    '{"type":"object","properties":{"password":'
+    '{"type":"string","format":"password"}}}',
+    'password_changed_at = "2026-01-01T00:00:00Z"',
+    'token_issued_at = "2026-01-01"',
+    'secret_created_at = "2026-01-01"',
+    'passport_photo = "foto.jpg"',
+    # R3 v01 649: vacio .env.example y lista compose
+    "DB_PASSWORD=\nDB_HOST=localhost",
+    "API_KEY=\nDEBUG=true",
+    "secrets:\n  - db_password\n  - api_key",
+    # R3: separador debil / estado / ruta no bloquean
+    "auth/login",
+    "password = required for login",
+    "./app -p8080",
+    "user     role\nana      admin",
 ]
 
 
 class IdentidadBloqueTest(unittest.TestCase):
-    def test_bloque_identico_byte_a_byte(self):
-        bloques = []
-        for nombre in ("gemini_worker", "pr_review"):
+    def test_fuente_unica_importacion(self):
+        # Sin bloque duplicado en ningun script...
+        for nombre in ("gemini_worker", "pr_review", "board"):
             texto = (RAIZ / "scripts" / (nombre + ".py")
                      ).read_text()
-            self.assertEqual(
-                texto.count("# === ESCANER-COMUN-INICIO ==="), 1)
-            self.assertEqual(
-                texto.count("# === ESCANER-COMUN-FIN ==="), 1)
-            ini = texto.index("# === ESCANER-COMUN-INICIO ===")
-            fin = texto.index("# === ESCANER-COMUN-FIN ===")
-            bloques.append(texto[ini:fin])
-        self.assertEqual(bloques[0], bloques[1])
+            self.assertNotIn("ESCANER-COMUN-INICIO", texto)
+            self.assertIn("_escaner", texto)
+        # ...y las funciones son EL MISMO objeto de _escaner.
+        for modulo in MODULOS:
+            self.assertIs(modulo.scan_secrets,
+                          ESCANER.scan_secrets)
+            self.assertIs(modulo.redact_secrets,
+                          ESCANER.redact_secrets)
+            self.assertIs(modulo._privacy_message,
+                          ESCANER._privacy_message)
+        self.assertEqual(ESCANER.scan_secrets.__module__,
+                         "_escaner")
 
 
 class CorpusCruzadoTest(unittest.TestCase):
@@ -333,6 +447,38 @@ class CorpusCruzadoTest(unittest.TestCase):
                                   texto=texto[:60]):
                     self.assertEqual(
                         modulo.scan_secrets(texto), [])
+
+
+class CorpusEspejoTest(unittest.TestCase):
+    """Seq 350-353, 455, 579-591 y 642-658: MISMO corpus.
+
+    Antes este corpus vivia duplicado en
+    test_auditoria_gemini.py y test_auditoria_pr_review.py.
+    Los datos viven una sola vez en tests/corpus_secretos.py
+    (e08) y se ejecutan aqui contra la fuente unica _escaner.py
+    (e01; el test de identidad de arriba cubre gw/pr). Secretos
+    falsos por concatenacion; el valor no debe salir ni en
+    redact ni en los hallazgos.
+    """
+
+    _MOD = ESCANER
+
+    SECRETOS = corpus_secretos.SECRETOS
+
+    LIMPIOS = corpus_secretos.LIMPIOS
+
+    def test_secretos_detectados_y_redactados(self):
+        for texto, secreto in self.SECRETOS:
+            with self.subTest(texto=texto[:40]):
+                redacted, findings = self._MOD.redact_secrets(texto)
+                self.assertTrue(findings, texto)
+                self.assertNotIn(secreto, redacted)
+                self.assertNotIn(secreto, repr(findings))
+
+    def test_legitimos_siguen_pasando(self):
+        for texto in self.LIMPIOS:
+            with self.subTest(texto=texto[:40]):
+                self.assertEqual(self._MOD.scan_secrets(texto), [])
 
 
 class SobreRedaccionTest(unittest.TestCase):
@@ -363,6 +509,12 @@ class RendimientoTest(unittest.TestCase):
             "%77" * 10000,
             "&#119;" * 5000,
             "user,password\n" + "ana,valor123\n" * 2000,
+            # 645: nombre sensible repetido sin valor era
+            # cuadratico (password= x2000 = 19,9 s CPU).
+            "password=" * 2000,
+            "api_key=" * 2000,
+            "password:" * 2000,
+            "token=" * 2000,
         ]
         for texto in casos:
             for modulo in MODULOS:

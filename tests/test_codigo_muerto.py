@@ -16,9 +16,10 @@ RAIZ = pathlib.Path(__file__).resolve().parent.parent
 # (fichero, nombre): motivo. Solo copias gemelas deliberadas: borrar una
 # romperia la paridad del bloque duplicado entre scripts sueltos.
 EXCEPCIONES = {
-    ("pr_review.py", "_privacy_message"):
-        "copia gemela del bloque escaner de gemini_worker.py, donde si "
-        "se llama; retirar solo esta rompe la paridad entre copias",
+    # Sin excepciones: el escaner vive en _escaner.py (fuente
+    # unica, fix3-e01) y _privacy_message se usa desde
+    # gemini_worker.py y se comprueba en
+    # test_escaner_bloque_comun.py.
 }
 
 PALABRA = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")

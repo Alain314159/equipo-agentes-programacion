@@ -424,12 +424,6 @@ def zonas_solapan(a, b):
     return _producto(a, "zona", b, "zona", "solapan")
 
 
-def patron_contenido(patron, limite):
-    """patron (del plan/zona) no amplia limite (del perfil): todo lo que
-    el patron casa esta dentro de lo que el limite permite."""
-    return _producto(patron, "exacta", limite, "limite", "contenido")
-
-
 @lru_cache(maxsize=8192)
 def _contenido_union(patron, limites):
     if not limites or len(patron) > 512 or \

@@ -254,9 +254,6 @@ MODES = {"arreglar", "crear", "auditar", "refactorizar", "optimizar",
 # placement posterior de la misma URL lo deje en otro estado.
 PLACEMENT_STATUSES = {"planned", "published", "pending", "removed",
                       "expired", "warning"}
-# Estados que cuentan como placement realizado (no solo planificado).
-PLACEMENT_REALIZED = {"published", "pending", "removed", "expired",
-                      "warning"}
 LEVELS = {"expres", "estandar", "profundo"}
 # Modo seguridad: estados de divulgacion responsable. "no-finding" cierra
 # una busqueda negativa honesta (sin hallazgo confirmado que divulgar).
@@ -264,7 +261,6 @@ DISCLOSURE_STATUSES = {"draft", "sent", "acknowledged", "cve-assigned",
                        "published", "no-finding"}
 DISCLOSURE_DONE = {"sent", "acknowledged", "cve-assigned", "published",
                    "no-finding"}
-CVE_RE = re.compile(r"^CVE-\d{4}-\d{4,}$", re.IGNORECASE)
 OUTCOMES = {"success", "failed", "dissolved", "abandoned"}
 VERDICT_STATUSES = {"confirmed", "uncertain", "rejected"}
 FINAL_SEVERITIES = {"critica", "alta", "media", "baja"}
@@ -5230,6 +5226,62 @@ def _piggyback_heartbeat(db, agent, run_id):
     return live
 
 
+_ESCANER_PUBLISH = None
+
+
+def _check_publish_sin_secretos(db, campos):
+    """614: la pizarra es memoria compartida; un secreto pegado
+    en summary/detail/evidence (o meta) se filtra a todos los
+    suscriptores y al snapshot. Escaner completo de
+    scripts/_escaner.py (fuente unica), importado perezoso solo
+    al publicar: medido ~0,13 s de import una vez por proceso
+    y ~10 ms de escaneo por campo tipico, asumible en publish
+    y sin coste para el resto de comandos. Ademas, un candidato
+    64hex cuyo sha256 casa con agents.token_hash es el token
+    de un agente aunque vaya pelado (forma de SHA-256). El
+    rechazo nunca imprime el valor."""
+    global _ESCANER_PUBLISH
+    if _ESCANER_PUBLISH is None:
+        try:
+            import _escaner as _mod
+        except ImportError:  # board cargado por ruta sin scripts/
+            import importlib.util as _ilu
+            _spec = _ilu.spec_from_file_location(
+                "_escaner",
+                os.path.join(os.path.dirname(
+                    os.path.abspath(__file__)), "_escaner.py"))
+            _mod = _ilu.module_from_spec(_spec)
+            sys.modules.setdefault("_escaner", _mod)
+            _spec.loader.exec_module(_mod)
+        _ESCANER_PUBLISH = _mod
+    for campo, valor in campos:
+        if not valor:
+            continue
+        hallazgos = _ESCANER_PUBLISH.scan_secrets(valor)
+        if not hallazgos:
+            candidatos = re.findall(
+                r"(?<![0-9A-Za-z])[0-9a-fA-F]{64}"
+                r"(?![0-9A-Za-z])", valor)
+            if candidatos:
+                hashes = {fila[0] for fila in db.execute(
+                    "SELECT token_hash FROM agents "
+                    "WHERE token_hash IS NOT NULL")}
+                if any(hashlib.sha256(
+                        c.encode()).hexdigest() in hashes
+                        for c in candidatos):
+                    hallazgos = [{"tipo": "token-agente",
+                                  "linea": 1}]
+        if hallazgos:
+            detalle = ", ".join(
+                f"{h['tipo']} (linea {h['linea']})"
+                for h in hallazgos[:5])
+            raise SystemExit(
+                f"publish rechazado: posible secreto/PII en "
+                f"{campo}: {detalle}. Redacta el valor "
+                f"(sustituyelo por REDACTED) y reintenta; "
+                f"el valor no se ha publicado ni se imprime")
+
+
 def publish(db, author, type_, summary, severity="info",
             confidence="suspected", detail="", evidence="", topics=None,
             files=None, task_id=None, recipients=None, supersedes=None,
@@ -5274,6 +5326,22 @@ def publish(db, author, type_, summary, severity="info",
     _check_clean(summary, "summary")
     _check_clean(detail or "", "detail")
     _check_clean(evidence or "", "evidence")
+    _meta_textos = []
+
+    def _recoger_meta(obj, ruta="meta"):
+        if isinstance(obj, str):
+            _meta_textos.append((ruta, obj))
+        elif isinstance(obj, dict):
+            for _k, _v in obj.items():
+                _recoger_meta(_v, f"{ruta}.{_k}")
+        elif isinstance(obj, (list, tuple)):
+            for _i, _v in enumerate(obj):
+                _recoger_meta(_v, f"{ruta}[{_i}]")
+
+    _recoger_meta(meta or {})
+    _check_publish_sin_secretos(
+        db, [("summary", summary), ("detail", detail or ""),
+             ("evidence", evidence or "")] + _meta_textos)
     if len(topics or []) > MAX_TOPICS_FILES or \
             len(files or []) > MAX_TOPICS_FILES:
         raise SystemExit(

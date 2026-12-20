@@ -195,13 +195,22 @@ class RegresionE08(unittest.TestCase):
         import corpus_secretos
         self.assertGreater(len(corpus_secretos.SECRETOS), 100)
         self.assertGreater(len(corpus_secretos.LIMPIOS), 50)
+        # Integracion R3: datos una sola vez en corpus_secretos,
+        # ejecutados en bloque_comun contra _escaner (identidad
+        # gw/pr); las auditorias no redefinen ni reejecutan corpus.
+        with open(os.path.join(os.path.dirname(__file__),
+                               "test_escaner_bloque_comun.py"),
+                  encoding="utf-8") as fh:
+            texto = fh.read()
+        self.assertIn("import corpus_secretos", texto)
+        self.assertNotIn("SECRETOS = [", texto)
         for nombre in ("test_auditoria_gemini.py",
                        "test_auditoria_pr_review.py"):
             with open(os.path.join(os.path.dirname(__file__), nombre),
                       encoding="utf-8") as fh:
                 texto = fh.read()
-            self.assertIn("import corpus_secretos", texto)
             self.assertNotIn("SECRETOS = [", texto)
+            self.assertNotIn("corpus_secretos", texto)
 
 
 if __name__ == "__main__":

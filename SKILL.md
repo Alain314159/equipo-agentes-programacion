@@ -30,16 +30,20 @@ clave, duplicado exacto en 120 s tampoco cuenta salvo `--force`),
 mientras `close --input-tokens` declara el **total** del run) o
 desconocido explicito con `--cost-unknown-reason '<motivo>'`. Sin
 registro no hay metrica.
-**Identidad sin autenticacion (residual declarado)**: pizarra local,
-el nombre de agente es una etiqueta, no una credencial; con shell y el
-mismo uid se puede actuar con cualquier nombre. Las puertas de
-lider/independencia/ack son integridad de proceso frente a agentes
-que usan la CLI, no seguridad frente a un actor local decidido
-(mitigaciones y `--by` en `detail/pizarra.md`). Las puertas de cierre
+**Identidad: token por agente (residual mismo uid)**: el nombre es
+una etiqueta, no una credencial; la credencial es el token que
+`launch` acuna por agente (solo su sha256 en la pizarra, token solo
+en su brief 0600; con hash, actuar como el exige `--agent-token` o
+`ENJAMBRE_AGENT_TOKEN`, legado sin hash igual). Mismo uid puede leer
+briefs ajenos/db: integridad de proceso, no frontera OS
+(`detail/pizarra.md`). Las puertas de cierre
 de cada modo (eventos exactos que exige `close success`:
 `phase0`, `measurement`, `parity-result`, `delivery`+`approval
 deploy:<artefacto>`...) viven en el detail del modo; la approval es
-estructurada, nunca prosa (`detail/pizarra.md`).
+estructurada, nunca prosa (`detail/pizarra.md`). Siempre: `sin_tareas_abiertas` y las
+puertas por artefacto pendiente (lista en `detail/pizarra.md`)
+bloquean success en cualquier modo; `integracion_profunda` tambien
+en arreglar/crear/refactorizar profundo con done solapadas.
 **Informe final en la pizarra, no en el mensaje del agente** (fallo real
 2026-12-19: coordinadores terminaron sin dar reporte dos veces): el
 cierre success exige ademas `--report-resultado '<hecho>'
@@ -47,25 +51,30 @@ cierre success exige ademas `--report-resultado '<hecho>'
 ninguno>' --agent <coordinador>`; la pizarra lo guarda como evento
 `final-report` (solo lider/coordinador, vigente y no rechazado;
 uno ajeno/rechazado/temprano no cuenta) y lo expone en `B report`
-(`final_report`). Coste cero no es coste conocido: tokens/usd >0 o
+(`final_report`). Auditar sin findings no cierra vacuo: exige
+cobertura con `close ... --report-coverage '<zonas>'` (con el
+informe) o `meta.coverage` (check `cobertura_o_findings`). Coste cero no es coste conocido: tokens/usd >0 o
 motivo desconocido, nunca ambos. Coste automatico: el agente no
 conoce sus tokens y no los inventa; cierra con
 `task-status done --cost-unknown-reason 'runtime no entrega usage'`
 si hace falta y el coordinador ingiere el usage real con
-`enjambre.py ingest-usage --db <db> --by <lider> uso.jsonl`
+`enjambre.py --db <db> --by <lider> [--by-token <token-lider>] ingest-usage uso.jsonl`
 (filas {agent,task,provider,model,input,output,session},
-idempotente por session) o `B cost <tarea> --by <lider>` /
-`--lease-token <lease>` (vale tras done). `B report` da
-`cost_coverage` (% tareas done/agentes con usage). Token por
-agente: launch lo acuña, va solo en el brief 0600
-(`ENJAMBRE_AGENT_TOKEN`); board lo exige si el agente tiene hash
-(legado sin hash sigue igual) y el lider rota con
-`B agent <nombre> --role <rol> --rotate-token --by <lider>`.
+idempotente por session; `--by` lider: un coordinador no-lider no
+ingiere ni rota, en `launch` nace lider en la pizarra). Autoria de
+`cost`: `--agent <dueno>` (con su token), `--by <lider>` o
+`--lease-token <lease>` (vale tras done); sin `--agent` no se
+atribuye al dueno en silencio. `B report`: `cost_coverage` y aviso
+`coste-cobertura-parcial`; Gemini sin `usageMetadata` ->
+`usage=null`, no se inventa. Rotacion (solo lider, con su token):
+`B agent <nombre> --role <rol> --rotate-token --by <lider> --by-token <token-lider>`.
 Tras `close` no se muta la pizarra
 (publish/task/agent/cost/claim/ack... rechazados): run nuevo solo con
 `init --force-new` explicito (init nunca pisa un run activo/cerrado;
-re-cierre solo `close --force --reason`, con historial y sin duplicar
-coste). Si un agente
+re-cierre solo `close --force --reason '<motivo>' --agent <lider>`
+(sin lider falla, mismo outcome incluido), con historial y sin
+duplicar coste; `close` no-success con trabajo vivo tambien exige
+`--agent <lider>` + `--reason`; anonimo solo sin trabajo vivo). Si un agente
 termina sin responder, el padre lee el informe de la pizarra; si no hay
 informe ni cierre, el trabajo NO esta terminado: se reanuda o se relanza
 solo el cierre, nunca se da por bueno ni se repite el trabajo. El brief

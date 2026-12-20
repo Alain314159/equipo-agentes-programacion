@@ -39,3 +39,11 @@ aprobadas, nunca autodeclaradas:
   `scope:"zone_change:<tarea>:<origen>-><nueva|->"` y el destino debe
   ser real (la tarea ya esta en `<nueva>`, o salio de `<origen>` si
   `->-`).
+En nivel profundo, si dos tareas `done` solapan archivos, se exige
+ademas `integration` merged cuyo `merged_sha` case un `test-result`
+verde y cuyo autor no sea ninguno de los duenos solapados (check
+`integracion_profunda`, igual que en arreglar/crear).
+Puertas genericas siempre, en cualquier modo: `sin_tareas_abiertas`
+y las puertas por artefacto pendiente (lista en
+`detail/pizarra.md`) bloquean `close success` aunque el artefacto
+sea de otro modo.

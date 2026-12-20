@@ -59,3 +59,7 @@ exige ademas `integration` con `meta.state: "merged"` cuyo
 `merged_sha` case un `test-result` verde y cuyo autor no sea ninguno
 de los duenos solapados (integracion independiente, check
 `integracion_profunda`).
+Puertas genericas siempre, en cualquier modo: `sin_tareas_abiertas`
+y las puertas por artefacto pendiente (lista en
+`detail/pizarra.md`) bloquean `close success` aunque el artefacto
+sea de otro modo.

@@ -38,13 +38,14 @@ pasa a arreglar/crear/refactorizar.
 - **Bruto**: cada candidato entra como `publish <autor> finding
   "<titulo>" --meta '{"location":"ruta:linea","scenario":"...",
   "evidence":"...","fix":"...","check":"..."}'` (nace `proposed`,
-  nadie se autoverifica con su nombre; identidad sin auth, ver
+  nadie se autoverifica con su nombre; identidad con token por agente, ver
   `detail/pizarra.md`). Lo que no cumple el formato no entra.
 - **Canonico**: deduplicar por causa raiz, no por sintoma: variantes de
   la misma clase se fusionan en un hallazgo canonico y los demas se
   retiran con `reject --reason "duplicado de #<seq>"`; severidad
-  propuesta y dimension en el meta (`impact/risk/exposure/effort`,
-  `bucket`).
+  propuesta y dimension numerica 0-10 en el meta
+  (`impact/risk/exposure/effort` si vienen: `"impact":"media"` se
+  rechaza) y `bucket` en `hacer-ya|planificar|vigilar|no-hacer`.
 - **Veredicto**: verificador independiente (nunca el autor; la pizarra
   lo bloquea por nombre —integridad de proceso, no autenticacion—) con `B verdict <seq> --by <verificador> --status
   confirmed|uncertain|rejected --final-severity critica|alta|media|baja
@@ -115,6 +116,11 @@ de CVE reales; fuzzing y SAST apenas se solapan; auditor IA sin filtro
 checks `findings_con_verdict` (ningun finding `pending` ni
 `uncertain`), `confirmados_con_retest` (cada confirmado con retest o
 excepcion aprobada, arriba) y `cobertura_o_findings` (>=1 finding
-decidido, o busqueda negativa con `meta.coverage` real en el
-`final-report` o en una `disclosure` `no-finding`): auditar no cierra
-vacuo.
+decidido, o busqueda negativa con cobertura real: `close ...
+--report-coverage '<zonas revisadas>'` junto al informe completo, o
+`meta.coverage` en el `final-report` o en una `disclosure`
+`no-finding`): auditar no cierra vacuo.
+Puertas genericas siempre, en cualquier modo: `sin_tareas_abiertas`
+y las puertas por artefacto pendiente (lista en
+`detail/pizarra.md`) bloquean `close success` aunque el artefacto
+sea de otro modo.

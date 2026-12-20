@@ -48,14 +48,23 @@ hagan falta según los frentes reales, nunca un número fijo.
   registra un incremento con `--idempotency-key`; `close` declara el
   total), copia/restauración/integridad (`backup`, `restore --yes`,
   `integrity`) y proceso residente para muchos agentes
-  (`serve --socket`, `batch`). **Identidad sin autenticación
-  (residual declarado)**: la pizarra es local y el nombre de agente es
-  una etiqueta, no una credencial; quien tenga shell con el mismo uid
-  puede actuar con cualquier nombre registrado. Las puertas de
-  líder/independencia/ack son integridad de proceso frente a agentes
-  que usan la CLI, no seguridad frente a un actor local decidido
-  (mitigaciones: `warning` al re-registrar/promover y `--by` en
-  `agent`/`agent-status`; detalle en `detail/pizarra.md`).
+  (`serve --socket`, `batch`). **Identidad: token por agente
+  (residual mismo uid)**: el nombre de agente es una etiqueta, no una
+  credencial; la credencial es el token por agente que `launch`
+  acuña, del que la pizarra guarda solo su sha256 y que viaja solo
+  en el brief 0600 de ese agente (el coordinador del plan nace
+  líder en la pizarra aunque su perfil/rol sea no-líder). Si el
+  agente tiene hash, actuar como él exige `--agent-token <token>` o
+  `ENJAMBRE_AGENT_TOKEN`; legado sin hash sigue igual. A mano se
+  acuña con `agent <nombre> --role <rol> --mint-token` (o
+  `--token-hash <sha256 hex>`), y la rotación es solo del líder:
+  `agent <nombre> --role <rol> --rotate-token --by <lider>
+  --by-token <token-lider>` (sin `--by-token`, si el líder tiene
+  hash, falla; un coordinador no-líder no rota ni ingiere usage).
+  Residual: con shell y el mismo uid se pueden leer briefs ajenos o
+  la db; es integridad de proceso frente a agentes que usan la CLI,
+  no frontera del sistema operativo (detalle en
+  `detail/pizarra.md`).
 - `scripts/enjambre.py` — el lanzador: plan JSON validado
   (`validate`: zonas de escritura disjuntas o con dependencia, revisor
   distinto del autor con `depends` transitivo hasta la tarea revisada,
@@ -182,10 +191,52 @@ Python por comando: usa el proceso residente (`board.py --db <db> serve
 --socket <ruta>` y cliente `board.py --socket <ruta> <comando>`, sin
 `--db`: la db es la servida y el daemon lo rechaza) o `batch`.
 
+Coste, cierre y puertas que no se ven en el demo: el agente no conoce
+sus tokens y no los inventa —cierra su tarea con
+`task-status done --cost-unknown-reason 'runtime no entrega usage'` si
+hace falta— y el coordinador ingiere el usage real del runtime con
+`python3 scripts/enjambre.py --db <db> --by <lider> [--by-token <token-lider>] ingest-usage uso.jsonl`
+(ese es el orden real de argumentos; filas
+`{agent,task,provider,model,input,output,session}`, idempotente por
+`session`, `--by` debe ser líder). Autoría de `cost`: sobre tarea con
+dueño exige `--agent <dueno>` (con su token si tiene hash), o ingesta
+`--by <lider>`, o `--lease-token <lease>` (vale tras `done`); un
+`cost` ajeno o sin `--agent` se rechaza, no se atribuye al dueño en
+silencio. `report` expone `cost_coverage` (% de tareas done/agentes
+con usage) y `next-actions` avisa `coste-cobertura-parcial` si falta;
+residual declarado: si el conector Gemini no devuelve
+`usageMetadata`, `usage=null` y no se inventa un número. Cierre:
+auditar sin findings no cierra vacuo, exige cobertura con
+`close ... --report-coverage '<zonas revisadas>'` junto al informe
+completo (o `meta.coverage` en final-report/disclosure no-finding;
+check `cobertura_o_findings`);
+el re-cierre es solo `close --force --reason '<motivo>' --agent
+<lider>` (sin líder falla, también con el mismo outcome) y un
+`close` no-success con trabajo vivo (tareas abiertas/failed o acks
+pendientes) también exige `--agent <lider>` con `--reason`
+(anónimo solo sin trabajo vivo). En cualquier modo bloquean además
+`sin_tareas_abiertas` y las puertas por artefacto pendiente
+(hypothesis/contract/integration/findings/questions/claims/
+placements/incidents/approval-request/paridad/mediciones/seguridad;
+lista de checks en `detail/pizarra.md`), y en nivel profundo
+`integracion_profunda` aplica a arreglar, crear y refactorizar con
+tareas done solapadas. Approval estructurada: el scope se canoniza
+(` Deploy:app ` = `deploy:app`), `expires` admite máximo 730 días,
+el `hash` declarado debe ser hex 7-64 no trivial en todo scope y se
+conserva tal cual (la huella del objeto va en el sello de la
+pizarra). Y en la tabla de comandos: `ack-all` sin
+`--include-important` solo confirma info; liberar reservas de una
+tarea viva (`release`) exige `--lease-token` vigente o `--by`
+líder; `heartbeat` sin `--token` de claim con tarea viva devuelve
+`ok:false` sin renovar nada.
+
 Auditoría sobre la pizarra (bruto → canónico → veredicto → prioridad →
 retest, detalle en `detail/modo-auditar.md`). Auditor y verificador se registran
 antes de publicar, y el `seq` del hallazgo es el que devuelve
-`publish`, no un número a mano:
+`publish`, no un número a mano. Si el finding lleva dimensión, es
+numérica: `meta.impact`/`risk`/`exposure`/`effort` 0-10
+(`"impact":"media"` se rechaza) y `meta.bucket` en
+`hacer-ya|planificar|vigilar|no-hacer`:
 
 ```bash
 rm -rf work/auditoria && mkdir -p work/auditoria

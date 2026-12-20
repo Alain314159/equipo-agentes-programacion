@@ -40,3 +40,7 @@ las tres; checks `aprobacion_vigente`, `sin_incidentes_abiertos`,
    approval valida del mismo `scope` (lider, sin caducar, objeto
    atado); una caducada o de no-lider no la lava, y una solicitud con
    `meta.expires` ya pasada deja de bloquear.
+Puertas genericas siempre, en cualquier modo: `sin_tareas_abiertas`
+y las puertas por artefacto pendiente (lista en
+`detail/pizarra.md`) bloquean `close success` aunque el artefacto
+sea de otro modo.

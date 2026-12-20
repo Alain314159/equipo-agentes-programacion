@@ -23,3 +23,6 @@ datos privados o credenciales (sale a Google; free tier puede usarse
 para mejorar productos). Limites: 429 = esperar y reintentar una vez;
 pocas llamadas grandes mejor que muchas pequenas; dos cuentas alternan
 cuando la segunda clave sea valida.
+Coste: si el conector devuelve `usageMetadata`, se registra el usage
+real; si devuelve texto plano sin `usageMetadata`, `usage=null` y no
+se inventa ningun numero (queda coste desconocido con motivo).

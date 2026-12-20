@@ -20,7 +20,7 @@ objetivo sea codigo abierto o copia autorizada.
    fronteras de confianza). Inventario determinista + lectura manual
    dirigida; cada candidato entra como `finding` falsable
    (location/scenario/evidence/fix/check), nadie se autoverifica con
-   su nombre (identidad sin auth: `detail/pizarra.md`).
+   su nombre (identidad con token por agente: `detail/pizarra.md`).
 3. **Laboratorio local**: version exacta fijada (commit/paquete),
    entorno reproducible y desechable, sin red salvo necesidad escrita.
    Fuzzing/SAST como capas que fallan distinto, no como veredicto.
@@ -53,3 +53,7 @@ objetivo sea codigo abierto o copia autorizada.
 Severidad por impacto demostrado con prerrequisitos reales, no por la
 tecnica. Reportes de IA sin reproducir no se envian: la reproduccion
 independiente es la puerta, no un tramite.
+Puertas genericas siempre, en cualquier modo: `sin_tareas_abiertas`
+y las puertas por artefacto pendiente (lista en
+`detail/pizarra.md`) bloquean `close success` aunque el artefacto
+sea de otro modo.

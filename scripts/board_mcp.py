@@ -427,6 +427,30 @@ TOOLS = [
          "report_resultado": _STR, "report_evidencia": _STR,
          "report_pendiente": _STR}, ["outcome"])},
 ]
+# Token por agente (paridad CLI): las tools que actuan como un
+# agente aceptan agent_token opcional y lo pasan a board.py; sin
+# hash en el agente (legado) board no lo exige.
+TOKEN_TOOLS = {"board_agent", "board_agent_status", "board_publish",
+               "board_inbox", "board_ack", "board_ack_all",
+               "board_claim", "board_task_status", "board_reserve",
+               "board_release", "board_verdict", "board_reject",
+               "board_answer", "board_heartbeat", "board_context",
+               "board_cost", "board_close", "board_task",
+               "board_reclaim", "board_remember"}
+for _t in TOOLS:
+    if _t["name"] in TOKEN_TOOLS:
+        _t["inputSchema"]["properties"]["agent_token"] = _STR
+    if _t["name"] == "board_task_status":
+        _t["inputSchema"]["properties"]["cost_unknown_reason"] = _STR
+    if _t["name"] == "board_agent":
+        _t["inputSchema"]["properties"].update(
+            {"mint_token": _BOOL, "rotate_token": _BOOL,
+             "token_hash": _STR, "by_token": _STR})
+    if _t["name"] == "board_agent_status":
+        _t["inputSchema"]["properties"]["by_token"] = _STR
+    if _t["name"] == "board_cost":
+        _t["inputSchema"]["properties"].update(
+            {"by": _STR, "by_token": _STR, "lease_token": _STR})
 TOOL_NAMES = {t["name"] for t in TOOLS}
 
 
@@ -854,6 +878,40 @@ def call_tool(db, name, args, inflight=None):
                             {"tool": name})
     t = name
     timeout = 60
+    agent_token = None
+    if t in TOKEN_TOOLS and "agent_token" in args:
+        agent_token = _opt_str(t, args, "agent_token")
+        args = {k: v for k, v in args.items() if k != "agent_token"}
+    extra_argv = []
+    if t == "board_task_status" and "cost_unknown_reason" in args:
+        _v = _opt_str(t, args, "cost_unknown_reason")
+        args = {k: v for k, v in args.items()
+                if k != "cost_unknown_reason"}
+        if _v:
+            extra_argv += ["--cost-unknown-reason", _v]
+    if t in ("board_agent", "board_agent_status"):
+        for _k, _flag in (("token_hash", "--token-hash"),
+                          ("by_token", "--by-token")):
+            if _k in args:
+                _v = _opt_str(t, args, _k)
+                args = {k: v for k, v in args.items() if k != _k}
+                if _v:
+                    extra_argv += [_flag, _v]
+        for _k, _flag in (("mint_token", "--mint-token"),
+                          ("rotate_token", "--rotate-token")):
+            if _k in args:
+                _v = _opt_bool(t, args, _k)
+                args = {k: v for k, v in args.items() if k != _k}
+                if _v:
+                    extra_argv.append(_flag)
+    if t == "board_cost":
+        for _k, _flag in (("by", "--by"), ("by_token", "--by-token"),
+                          ("lease_token", "--lease-token")):
+            if _k in args:
+                _v = _opt_str(t, args, _k)
+                args = {k: v for k, v in args.items() if k != _k}
+                if _v:
+                    extra_argv += [_flag, _v]
     if t == "board_backup":
         return board_backup(db, t, args, inflight=inflight)
     if t == "board_init":
@@ -1126,6 +1184,10 @@ def call_tool(db, name, args, inflight=None):
         raise InvalidParams(f"herramienta desconocida: {name}",
                             {"tool": name,
                              "available_tools": sorted(TOOL_NAMES)})
+    if agent_token:
+        argv = argv + ["--agent-token", agent_token]
+    if extra_argv:
+        argv = argv + extra_argv
     return run_board(db, t, argv, timeout=timeout, inflight=inflight)
 
 

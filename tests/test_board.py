@@ -934,7 +934,8 @@ class BoardMaxTest(BoardBase, unittest.TestCase):
                              reuse=["base"]))
         self.board("task", "t1", "--title", "tarea de prueba")
         self.board("claim", "t1", "ana")
-        self.board("cost", "t1", "--input-tokens", "1000",
+        self.board("cost", "t1", "--agent", "ana",
+                   "--input-tokens", "1000",
                    "--output-tokens", "200", "--provider", "claude",
                    "--phase", "implementacion")
         self.board("cost", "-", "--input-tokens", "5000",

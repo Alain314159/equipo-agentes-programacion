@@ -144,12 +144,15 @@ class CosteIdempotenteTest(C04Base):
             board.MAX_TOTAL_TOKENS)
 
     def test_dueno_done_no_atribuye(self):
+        # 435/432: sin --agent no se atribuye al dueno en silencio;
+        # tras done vale el lease de la tarea (o ingesta del lider).
         self.ok("task", "t1", "--title", "tarea uno")
-        self.ok("claim", "t1", "ana")
+        c = self.ok("claim", "t1", "ana")
         self.ok("agent-status", "ana", "done")
-        r = self.ok("cost", "t1", "--input-tokens", "60")
-        self.assertIsNone(r["agent"])
-        self.assertIn("no activo", r["warning"])
+        self.bad("cost", "t1", "--input-tokens", "60")
+        r = self.ok("cost", "t1", "--input-tokens", "60",
+                    "--lease-token", c["lease_token"])
+        self.assertEqual(r["agent"], "ana")
 
 
 class DoneFacilTest(C04Base):

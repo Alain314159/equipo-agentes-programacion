@@ -4054,8 +4054,86 @@ def _validate_budget(budget):
     return budget
 
 
+
+_USAGE_SEQ = [0]
+
+
+def parse_usage_metadata(data):
+    """usageMetadata de Gemini -> {input_tokens, output_tokens,
+    total_tokens} o None. Nunca inventa: sin campos validos, None."""
+    meta = data.get("usageMetadata") if isinstance(data, dict) else None
+    if not isinstance(meta, dict):
+        return None
+    def _n(k):
+        v = meta.get(k)
+        return v if isinstance(v, int) and not isinstance(v, bool) \
+            and v >= 0 else None
+    tin = _n("promptTokenCount")
+    cand = _n("candidatesTokenCount")
+    thoughts = _n("thoughtsTokenCount") or 0
+    total = _n("totalTokenCount")
+    if tin is None and cand is None and total is None:
+        return None
+    tin = tin or 0
+    tout = (cand + thoughts) if cand is not None else \
+        max(0, (total or 0) - tin)
+    if tin + tout == 0:
+        return None
+    return {"input_tokens": tin, "output_tokens": tout,
+            "total_tokens": total or tin + tout}
+
+
+def _extract_gemini_response(stdout):
+    """Si el conector devuelve JSON generateContent, separa texto y
+    usageMetadata; si devuelve texto plano (conector actual), uso
+    desconocido (None), no inventado."""
+    text = (stdout or "").strip()
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return text, None
+        if isinstance(data, dict) and ("candidates" in data
+                                       or "usageMetadata" in data):
+            parts = []
+            try:
+                for part in data["candidates"][0]["content"]["parts"]:
+                    if isinstance(part, dict):
+                        parts.append(part.get("text", ""))
+            except (KeyError, IndexError, TypeError):
+                pass
+            return "".join(parts).strip(), parse_usage_metadata(data)
+    return text, None
+
+
+def registrar_uso_gemini(db, task, agent, usage, session=None,
+                         model=None, by=None, by_token=None,
+                         agent_token=None):
+    """cost idempotente por session+secuencia en la pizarra."""
+    if not usage:
+        return None
+    _USAGE_SEQ[0] += 1
+    base = session or os.environ.get("ENJAMBRE_USAGE_SESSION") \
+        or f"gemini-{os.getpid()}"
+    key = f"gemini-{base}-{_USAGE_SEQ[0]}"[:128]
+    args = ["cost", task or "-", "--agent", agent,
+            "--provider", "gemini",
+            "--input-tokens", str(usage["input_tokens"]),
+            "--output-tokens", str(usage["output_tokens"]),
+            "--idempotency-key", key]
+    if model:
+        args += ["--model", model]
+    if by:
+        args += ["--by", by]
+    if by_token:
+        args += ["--by-token", by_token]
+    if agent_token:
+        args += ["--agent-token", agent_token]
+    return board(db, *args)
+
+
 def call_gemini(prompt, timeout=120, model=None, images=None,
-                connector=None, public=False):
+                connector=None, public=False, usage_out=None):
     """Devuelve (texto, segundos). Reintenta ante 429/503.
 
     connector="gemini2" usa la segunda clave si el conector existe;
@@ -4107,7 +4185,28 @@ def call_gemini(prompt, timeout=120, model=None, images=None,
                              "(sin detalle; no se hace eco del prompt)")
         elapsed = time.time() - start
         if r.returncode == 0:
-            texto = r.stdout.strip()
+            texto, usage = _extract_gemini_response(r.stdout)
+            if usage:
+                if isinstance(usage_out, list):
+                    usage_out.append(usage)
+                elif isinstance(usage_out, dict):
+                    usage_out.update(usage)
+                # Registro automatico si el coordinador dejo destino
+                # en el entorno; sin usageMetadata no se inventa.
+                _db = os.environ.get("ENJAMBRE_USAGE_DB")
+                if _db:
+                    try:
+                        registrar_uso_gemini(
+                            _db,
+                            os.environ.get("ENJAMBRE_USAGE_TASK") or "-",
+                            os.environ.get("ENJAMBRE_USAGE_AGENT")
+                            or "gemini", usage, model=model,
+                            by=os.environ.get("ENJAMBRE_USAGE_BY"),
+                            by_token=os.environ.get(
+                                "ENJAMBRE_USAGE_BY_TOKEN"))
+                    except SystemExit as exc:
+                        print(f"AVISO coste gemini no registrado:"
+                              f" {exc}", file=sys.stderr)
             if len(texto) > MAX_INPUT * 2:
                 print("AVISO DURO truncado: respuesta del conector "
                       f"de {len(texto)} caracteres recortada a "
@@ -4642,8 +4741,10 @@ def cmd_board_task(a):
               "--topics", "contrato")
     except SystemExit:
         pass
-    context = _limit_board_context(
-        board(a.db, "context", a.agent, "--task", a.task))
+    _ctx_args = ["context", a.agent, "--task", a.task]
+    if getattr(a, "agent_token", None):
+        _ctx_args += ["--agent-token", a.agent_token]
+    context = _limit_board_context(board(a.db, *_ctx_args))
     prompt = (
         "Eres un segundo par de ojos en un equipo de programacion. "
         "Lee el contexto de esta tarea del bloque de datos y "
@@ -4651,18 +4752,38 @@ def cmd_board_task(a):
         "cubiertos, 3) una sugerencia concreta. Se breve y no "
         "inventes datos que no esten en el contexto.\n\n"
         + _frame_untrusted("contexto-pizarra", context))
-    text, secs = call_gemini(prompt, a.timeout, a.model, public=a.public)
+    usage_out = []
+    text, secs = call_gemini(prompt, a.timeout, a.model, public=a.public,
+                             usage_out=usage_out)
     validacion = validate_board_task(text)
+    coste = None
+    if usage_out:
+        try:
+            coste = json.loads(registrar_uso_gemini(
+                a.db, a.task, a.agent, usage_out[-1], model=a.model,
+                by=getattr(a, "by", None),
+                by_token=getattr(a, "by_token", None),
+                agent_token=getattr(a, "agent_token", None)))
+        except Exception as exc:
+            coste = {"error": str(exc)[:300],
+                     "usage": usage_out[-1],
+                     "nota": "ingiere el coordinador con"
+                             " ingest-usage"}
     summary = ("[Gemini, NO verificado] " + " ".join(text.split()))[:MAX_PUBLISH]
-    out = board(a.db, "publish", a.agent, "discovery", summary,
-                "--severity", "info", "--confidence", "suspected",
-                "--topics", "contrato",
-                "--evidence", f"gemini_worker board-task {a.task}")
+    _pub = ["publish", a.agent, "discovery", summary,
+            "--severity", "info", "--confidence", "suspected",
+            "--topics", "contrato",
+            "--evidence", f"gemini_worker board-task {a.task}"]
+    if getattr(a, "agent_token", None):
+        _pub += ["--agent-token", a.agent_token]
+    out = board(a.db, *_pub)
     print(json.dumps({"verificado": False, "segundos": round(secs, 1),
                       "publicado": json.loads(out),
                       "respuesta_completa": text,
                       "visibilidad": visibilidad,
-                      "validacion": validacion},
+                      "validacion": validacion,
+                      "usage": usage_out[-1] if usage_out else None,
+                      "coste": coste},
                      ensure_ascii=False, indent=1))
 
 
@@ -5696,6 +5817,9 @@ def build_parser():
     b.add_argument("--db", required=True)
     b.add_argument("--task", required=True)
     b.add_argument("--agent", default="gemini")
+    b.add_argument("--by", default=None)
+    b.add_argument("--by-token", default=None)
+    b.add_argument("--agent-token", default=None)
     b.set_defaults(fn=cmd_board_task)
     e = sub.add_parser("edge-cases")
     e.add_argument("--contract-file", required=True)

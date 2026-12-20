@@ -123,6 +123,92 @@ class ScannerFormasRealesTest(unittest.TestCase):
             "cuenta ES91 2100 0418 4502 0005 1333"))
 
 
+class ScannerResidualSeq175Test(unittest.TestCase):
+    """Seq 175: residuales que seguian con scan_secrets=[]."""
+
+    def test_iban_minusculas_y_mixto(self):
+        iban = "es91" + " 2100 0418 4502 0005 1332"
+        self.assertIn("iban", tipos("cuenta " + iban))
+        self.assertIn("iban", tipos(
+            "cuenta " + iban.replace(" ", "")))          # compacto
+        self.assertIn("iban", tipos(
+            "cuenta " + iban.replace(" ", "-").title()
+            + " para pagar"))                            # guiones+mixto
+        self.assertIn("iban", tipos("cuenta " + iban + " para pagar"))
+        # Mod-97 invalido en minusculas sigue sin bloquear.
+        self.assertNotIn("iban", tipos("cuenta " + iban[:-1] + "3"))
+
+    def test_nombre_y_direccion_sin_etiqueta(self):
+        nombre = "Juan " + "Perez Garcia"
+        direccion = "Calle " + "Mayor 5, 28013 Madrid"
+        self.assertIn("nombre-y-direccion",
+                      tipos(nombre + ", " + direccion))
+        self.assertIn("nombre-y-direccion",
+                      tipos(direccion + ", " + nombre))
+        # Cada parte sola no es PII de una persona.
+        self.assertEqual(gw.scan_secrets(nombre + " vino ayer"), [])
+        self.assertEqual(
+            gw.scan_secrets("la " + direccion.split(",")[0]
+                            + " es peatonal"), [])
+
+    def test_placeholder_con_digitos_o_simbolos_bloquea(self):
+        for texto in ('password = "test' + '123456"',
+                      'password = "changeme' + '123!"',
+                      'password = "example-key' + '-1"',
+                      'password = "111' + '111"'):
+            with self.subTest(texto=texto):
+                self.assertIn("secreto-asignado", tipos(texto))
+        # Placeholder puro y email de rol siguen pasando.
+        for texto in ('password = "your-password-here"',
+                      'api_key = "example-placeholder-key"',
+                      'secret = "changeme"',
+                      'soporte = "ayuda@empresa.com"',
+                      'contacto = "info@empresa.com"'):
+            with self.subTest(texto=texto):
+                self.assertEqual(gw.scan_secrets(texto), [])
+
+    def test_password_corta(self):
+        self.assertIn("secreto-asignado", tipos('password = "a1b2c"'))
+        self.assertIn("secreto-asignado", tipos("password = abc1234"))
+        self.assertIn("secreto-asignado", tipos("password = abc123"))
+        # Tipos anotados y referencias no bloquean con el umbral nuevo.
+        for texto in ("password: string", "password: String",
+                      "token: number", "password = getpass()",
+                      "password = getpass",
+                      "fun login(password: String, token: String) {}"):
+            with self.subTest(texto=texto):
+                self.assertEqual(gw.scan_secrets(texto), [])
+
+    def test_tarjeta_luhn(self):
+        visa = "4111" + " 1111 1111 1111"
+        self.assertIn("tarjeta", tipos("tarjeta " + visa))
+        self.assertIn("tarjeta", tipos(visa.replace(" ", "-")))
+        self.assertIn("tarjeta", tipos(visa.replace(" ", "")))
+        self.assertIn("tarjeta", tipos("3782" + " 822463 10005"))
+        # Luhn invalido, pedido y timestamp no bloquean.
+        self.assertNotIn("tarjeta", tipos(visa[:-1] + "2"))
+        self.assertEqual(gw.scan_secrets("pedido 1234567812345678"),
+                         [])
+        self.assertEqual(gw.scan_secrets("ts 1735689600000"), [])
+
+    def test_dni_nie_letra_de_control(self):
+        self.assertIn("dni", tipos("dni " + "12345678" + "Z"))
+        self.assertIn("dni", tipos("12345678" + "-z"))
+        self.assertIn("dni", tipos("nie " + "X1234567" + "L"))
+        # Letra incorrecta: limite declarado, no bloquea.
+        self.assertNotIn("dni", tipos("12345678" + "A"))
+
+    def test_hex40_solo_con_etiqueta_de_secreto(self):
+        hex40 = "ab12" * 10
+        self.assertIn("hex40-etiquetado", tipos("clave: " + hex40))
+        self.assertIn("hex40-etiquetado",
+                      tipos("token de firma " + hex40))
+        # Sin etiqueta puede ser un SHA de git: limite declarado.
+        self.assertEqual(gw.scan_secrets("commit " + hex40), [])
+        self.assertEqual(gw.scan_secrets(hex40), [])
+        self.assertEqual(gw.scan_secrets("hash " + hex40), [])
+
+
 class FakeRunner:
     """Doble de gh repo view por slug."""
 
@@ -213,7 +299,7 @@ class MaterialRastreadoTest(unittest.TestCase):
 
     def git(self, *args):
         subprocess.run(["git", "-C", self.repo, *args], check=True,
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, timeout=30)
 
     def write(self, name, text):
         with open(os.path.join(self.repo, name), "w") as fh:
@@ -345,11 +431,11 @@ class OrigenModosNoMapTest(unittest.TestCase):
     def test_repo_detectado_privado_bloquea_antes_de_enviar(self):
         with tempfile.TemporaryDirectory() as d:
             subprocess.run(["git", "-C", d, "init", "-q"], check=True,
-                           capture_output=True)
+                           capture_output=True, timeout=30)
             subprocess.run(
                 ["git", "-C", d, "remote", "add", "origin",
                  "git@gitlab.com:yo/privado.git"],
-                check=True, capture_output=True)
+                check=True, capture_output=True, timeout=30)
             diff = os.path.join(d, "cambio.diff")
             with open(diff, "w") as fh:
                 fh.write("diff\n")

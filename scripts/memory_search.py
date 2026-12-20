@@ -15,9 +15,11 @@ difiere se verifica el sha256 de los bytes antes de reindexar): una
 edicion con el mismo tamano y el mtime restaurado se detecta por el
 ctime. Los archivos borrados (o fuera del conjunto pedido dentro de
 las raices pedidas) se podan de la cache. Al recorrer directorios se
-saltan .git/.hg/.svn/vendor/node_modules y los symlinks solo se siguen
-si su destino queda dentro de la raiz pedida; solo archivos regulares
-y de tamano acotado. --limit se acota a [1, 100].
+saltan .git/.hg/.svn/vendor/node_modules (tambien via un alias symlink
+a ellos) y los symlinks solo se siguen si su destino queda dentro de
+la raiz pedida; solo archivos regulares y de tamano acotado. Un nombre
+no codificable en UTF-8 se salta con aviso sin tumbar la busqueda.
+--limit se acota a [1, 100].
 Con --no-cache se indexa en memoria en cada ejecucion.
 """
 import argparse
@@ -53,6 +55,31 @@ def _within(path_real, root_real):
     return os.path.commonpath([path_real, root_real]) == root_real
 
 
+def _rel_has_skip(path_real, root_real):
+    """True si el destino real, relativo a la raiz, atraviesa un
+    SKIP_DIRS: un alias symlink a .git/vendor no lo salta por llamarse
+    distinto. Si la raiz pedida es ese directorio, el relativo no lo
+    contiene y se respeta."""
+    if not _within(path_real, root_real):
+        return False
+    rel = os.path.relpath(path_real, root_real)
+    return any(part in SKIP_DIRS for part in rel.split(os.sep))
+
+
+def _utf8_ok(path):
+    try:
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _warn_non_utf8(path):
+    shown = path.encode("utf-8", "backslashreplace").decode("ascii")
+    print(f"aviso: nombre no codificable en UTF-8, se salta: {shown}",
+          file=sys.stderr)
+
+
 def _regular_size_ok(path):
     try:
         st = os.stat(path)  # sigue symlink ya validado como contenido
@@ -70,13 +97,17 @@ def _regular_size_ok(path):
 def collect_files(paths):
     """Expande rutas a lista ordenada de archivos .md existentes.
 
-    Directorios: se saltan SKIP_DIRS (.git, vendor, ...) anidados; un
-    symlink (archivo o directorio) solo se sigue si su destino real
-    queda dentro de la raiz pedida, y cada directorio real se visita
-    una vez (sin ciclos). Solo archivos regulares acotados (un FIFO
-    .md no cuelga). Una ruta pedida explicitamente se respeta aunque
-    sea un symlink o viva dentro de .git: el usuario la nombro.
-    Duplicados por (dev, ino) se indexan una sola vez.
+    Directorios: se saltan SKIP_DIRS (.git, vendor, ...) anidados,
+    tambien alcanzados via alias symlink (se mira el destino real
+    relativo a la raiz, no solo el nombre de la entrada); un symlink
+    (archivo o directorio) solo se sigue si su destino real queda
+    dentro de la raiz pedida, y cada directorio real se visita una
+    vez (sin ciclos). Solo archivos regulares acotados (un FIFO .md
+    no cuelga). Una ruta pedida explicitamente se respeta aunque sea
+    un symlink o viva dentro de .git: el usuario la nombro. Un nombre
+    no codificable en UTF-8 se salta con aviso: la cache TEXT no puede
+    guardarlo y no debe tumbar el resto del corpus. Duplicados por
+    (dev, ino) se indexan una sola vez.
     """
     found = []
     seen_inodes = set()
@@ -87,7 +118,14 @@ def collect_files(paths):
         except OSError:
             return
         key = (st.st_dev, st.st_ino)
-        if key in seen_inodes or not _regular_size_ok(path):
+        if key in seen_inodes:
+            return
+        if not _utf8_ok(path):
+            # Sin marcar el inode: un alias con nombre limpio del mismo
+            # archivo aun puede indexarlo.
+            _warn_non_utf8(path)
+            return
+        if not _regular_size_ok(path):
             return
         seen_inodes.add(key)
         found.append(path)
@@ -117,20 +155,25 @@ def collect_files(paths):
                 for entry in entries:
                     try:
                         if entry.is_dir(follow_symlinks=True):
-                            if entry.name in SKIP_DIRS:
-                                # .git/vendor/... anidados: fuera. Si la
-                                # raiz pedida es ella misma ese directorio,
-                                # sus hijos no se llaman asi y se recorren.
-                                continue
                             real = os.path.realpath(entry.path)
+                            if entry.name in SKIP_DIRS \
+                                    or _rel_has_skip(real, root_real):
+                                # .git/vendor/... anidados: fuera, tambien
+                                # via alias symlink a ellos. Si la raiz
+                                # pedida es ella misma ese directorio, el
+                                # relativo de sus hijos no lo contiene y
+                                # se recorren.
+                                continue
                             if not _within(real, root_real):
                                 continue  # symlink de directorio que escapa
                             subdirs.append(entry.path)
                         elif entry.name.endswith(".md"):
-                            if entry.is_symlink():
-                                real = os.path.realpath(entry.path)
-                                if not _within(real, root_real):
-                                    continue  # symlink que escapa la raiz
+                            real = os.path.realpath(entry.path)
+                            if _rel_has_skip(real, root_real):
+                                continue  # alias a un archivo en .git/...
+                            if entry.is_symlink() \
+                                    and not _within(real, root_real):
+                                continue  # symlink que escapa la raiz
                             add(entry.path)
                     except OSError:
                         continue
@@ -264,17 +307,27 @@ def index_files(db, files, roots=None, stats=None):
                 db.execute("DELETE FROM files WHERE path=?", (path,))
                 pruned += 1
         for path in files:
+            if not _utf8_ok(path):
+                # La cache TEXT no guarda surrogates: saltar con aviso
+                # en vez de tumbar toda la busqueda con UnicodeEncodeError.
+                _warn_non_utf8(path)
+                continue
             try:
                 st = os.stat(path)
             except OSError:
                 continue  # borrado entre collect e index: se podara
             if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FILE_BYTES:
                 continue
-            # Contencion re-verificada al indexar (symlink cambiado
-            # entre collect e index no escapa la raiz pedida).
-            if root_reals and path not in explicit_files and not any(
-                    _within(os.path.realpath(path), rr) for rr in root_reals):
-                continue
+            # Contencion y SKIP_DIRS re-verificados al indexar sobre el
+            # destino real (symlink cambiado entre collect e index, o
+            # alias a .git/vendor, no entra; una raiz pedida que sea
+            # ese directorio si lo legitima).
+            if root_reals and path not in explicit_files:
+                real = os.path.realpath(path)
+                if not any(_within(real, rr)
+                           and not _rel_has_skip(real, rr)
+                           for rr in root_reals):
+                    continue
             prev = known.get(path)
             if prev and prev[0] == st.st_mtime_ns and prev[1] == st.st_size \
                     and prev[3] == st.st_ctime_ns and prev[4] == st.st_ino \
@@ -347,6 +400,9 @@ def clamp_limit(limit):
 
 
 def search(db, raw_query, files, limit):
+    # Un path con surrogates no se puede ligar en SQLite; collect/index
+    # ya lo saltaron con aviso, aqui solo se evita el crash directo.
+    files = [f for f in files if _utf8_ok(f)]
     limit = clamp_limit(limit)
     q = fts_query(raw_query)
     if q is None or not files:

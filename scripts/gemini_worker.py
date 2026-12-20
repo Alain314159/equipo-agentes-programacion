@@ -38,11 +38,20 @@ PRIVACIDAD (puerta real, hallazgo #20; reforzada en la auditoria
 o datos de proyecto a Google, asi que todos exigen --public explicito
 (antes o despues del modo). Antes de enviar, el prompt se escanea en
 busca de secretos/PII en sus formas reales (Stripe/Telegram/
-SendGrid/npm/HuggingFace/Supabase, passwords con y sin comillas,
-IBAN con digito de control, emails personales, telefonos
-internacionales, fecha de nacimiento/direccion/nombre etiquetados)
-y un hallazgo bloquea sin imprimir el valor; un placeholder solo
-exime si el valor COMPLETO es placeholder, no si lo contiene.
+SendGrid/npm/HuggingFace/Supabase, passwords con y sin comillas
+(tambien cortas: >=4 con comillas, >=6 sin), IBAN con digito de
+control en cualquier caja, tarjeta con Luhn valido, DNI/NIE con
+letra de control valida, emails personales, telefonos
+internacionales, fecha de nacimiento/direccion/nombre etiquetados
+y nombre+direccion postal juntos aunque no lleven etiqueta) y un
+hallazgo bloquea sin imprimir el valor; un placeholder solo exime
+si el valor COMPLETO es placeholder puro (sin digitos ni simbolos
+anadidos: test123456/changeme123! bloquean), no si lo contiene.
+Limites declarados (ambiguos, solo con contexto): un hex de 40 sin
+etiqueta de secreto no bloquea (puede ser un SHA de git; con
+etiqueta tipo clave/token si), una tarjeta compacta sin grupos,
+sin IIN conocido y sin etiqueta no bloquea, y un DNI/NIE con la
+letra de control incorrecta no bloquea.
 Visibilidad: se verifican TODOS los remotos (gh repo view por cada
 remoto GitHub; un remoto no-GitHub, sin remoto o sin gh no es
 verificable): privado bloquea siempre y lo no verificable bloquea
@@ -173,8 +182,11 @@ _ASSIGN_RE = re.compile(
     r"private[_-]?key|session[_-]?id|token|password|passwd|pwd|"
     r"contrase(?:ñ|n)a|credential)"
     r"(?:[_-][A-Za-z0-9]+)*[\"']?\s*(?::=|=>|[:=])\s*"
-    r"(?:\"([^\"]{6,})\"|'([^']{6,})'|`([^`]{6,})`|"
-    r"([^\s,;)\]}\"'`(\[{]{8,}))")
+    # Umbrales cortos (seq 175): 5 con comillas y 7 sin bloquean;
+    # se baja a >=4 con comillas y >=6 sin. Los placeholders puros
+    # y las referencias de codigo siguen exentos mas abajo.
+    r"(?:\"([^\"]{4,})\"|'([^']{4,})'|`([^`]{4,})`|"
+    r"([^\s,;)\]}\"'`(\[{]{6,}))")
 # Placeholder SOLO si el valor completo es placeholder: cada token
 # alfabetico del valor debe ser una palabra-placeholder. Asi
 # "example-placeholder-key" exime pero "Fake!RealPass123" no (real/
@@ -188,6 +200,9 @@ _PLACEHOLDER_TOKENS = {
     "an", "value", "string", "test", "testing", "demo", "none",
     "null", "undefined", "default", "put", "enter", "add", "fill",
     "own", "this", "that", "some", "any", "valid",
+    # Tipos/booleanos: password: string, secret = "true" no es valor.
+    "str", "int", "bool", "boolean", "number", "object", "char",
+    "bytes", "true", "false", "yes", "enabled", "disabled",
 }
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 # Buzones de rol publicos: no son PII de una persona.
@@ -213,43 +228,173 @@ _PERSON_WORDS = ("cliente", "customer", "usuario", "user", "paciente",
                  "personal")
 _PHONE_LABELS = ("telefono", "teléfono", "phone", "movil", "móvil",
                  "celular", "whatsapp")
+# IBAN en cualquier caja (seq 175: es91... minusculas pasaba), con
+# espacios o guiones entre grupos; el mod-97 decide, no la caja.
 _IBAN_RE = re.compile(
-    r"(?<![A-Z0-9])[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}"
-    r"(?:[ ]?[A-Z0-9]{1,3})?(?![A-Z0-9])")
+    r"(?<![A-Za-z0-9])[A-Za-z]{2}\d{2}(?:[ -]?[A-Za-z0-9]{4}){2,7}"
+    r"(?:[ -]?[A-Za-z0-9]{1,3})?(?![A-Za-z0-9])")
 _HEX_LONG_RE = re.compile(r"(?<![0-9A-Za-z])[0-9a-fA-F]{64,}(?![0-9A-Za-z])")
 _HEX_SAFE_LABELS = ("sha256", "sha-256", "checksum", "integrity",
                     "hash", "digest", "fingerprint", "huella")
+# Hex40 generico (seq 175): ambiguo, puede ser un SHA de git; solo
+# bloquea con etiqueta de secreto en la misma linea antes del valor
+# y sin etiqueta segura (commit/sha/hash...) que lo explique.
+_HEX40_RE = re.compile(r"(?<![0-9A-Za-z])[0-9a-fA-F]{40}(?![0-9A-Za-z])")
+_HEX40_SECRET_LABELS = ("clave", "secreto", "secret", "token",
+                        "password", "passwd", "contrasena",
+                        "contraseña", "credencial", "credential",
+                        "api-key", "api_key", "apikey", "auth",
+                        "firma", "signing", "private", "privada")
+_HEX40_SAFE_LABELS = _HEX_SAFE_LABELS + ("commit", "sha1", "sha-1",
+                                         "git", "revision", "rev")
+# Tarjeta: candidato de 13-19 digitos con espacios/guiones; decide
+# Luhn + (grupos de 4 / IIN conocido / etiqueta de tarjeta).
+_CARD_RE = re.compile(r"(?<![\w+.-])\d(?:[ -]?\d){12,18}(?![\w.-])")
+_CARD_LABELS = ("tarjeta", "card", "visa", "mastercard", "amex",
+                "american express", "credito", "crédito", "debito",
+                "débito", "pago", "payment")
+# DNI (8 digitos+letra) y NIE (X/Y/Z+7 digitos+letra), con o sin
+# separador; decide la letra de control oficial.
+_DNI_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:\d{8}|[XYZxyz]\d{7})[ -]?[A-Za-z]"
+    r"(?![A-Za-z0-9])")
+_DNI_LETTERS = "TRWAGMYFPDXBNJZSQVHLCKE"
+# Nombre completo + direccion postal juntos sin etiqueta (seq 175):
+# nombre y apellidos, calle con numero, codigo postal y ciudad.
+# Cada parte sola no bloquea (puede ser publica); juntas
+# son PII de una persona. Tambien en orden inverso.
+_NAME_TOKEN = r"[A-ZÁÉÍÓÚÑ][a-záéíóúñ]+"
+_STREET = (r"(?:Calle|Avenida|Av\.|Plaza|Paseo|Camino|Carretera|"
+           r"Ronda|Traves[ií]a|Urbanizaci[oó]n|Street|St\.|Road|"
+           r"Rd\.|Avenue|Ave\.|Boulevard|Blvd\.)")
+_NAME_ADDR_RE = re.compile(
+    r"(?<![A-Za-zÁÉÍÓÚÑáéíóúñ])"
+    + _NAME_TOKEN + r"(?:\s+(?:de\s+(?:la\s+|los\s+|las\s+)?|del\s+)?"
+    + _NAME_TOKEN + r"){1,3}"
+    r"\s*[,;]?\s+" + _STREET +
+    r"\s+[^,\n]{1,60}?\d{1,5}[A-Za-z]?\b"
+    r"(?:\s*[,;]\s*\d{5}\s+" + _NAME_TOKEN +
+    r"(?:\s+" + _NAME_TOKEN + r")*)?")
+_ADDR_NAME_RE = re.compile(
+    r"(?<![A-Za-zÁÉÍÓÚÑáéíóúñ])" + _STREET +
+    r"\s+[^,\n]{1,60}?\d{1,5}[A-Za-z]?\b"
+    r"(?:\s*[,;]\s*\d{5}\s+" + _NAME_TOKEN +
+    r"(?:\s+" + _NAME_TOKEN + r")*)?"
+    r"\s*[,;]\s+" + _NAME_TOKEN +
+    r"(?:\s+(?:de\s+(?:la\s+|los\s+|las\s+)?|del\s+)?"
+    + _NAME_TOKEN + r"){1,3}")
 
 
 def _is_placeholder(value):
-    """True solo si el valor COMPLETO es un placeholder."""
-    v = (value or "").strip()
+    """True solo si el valor COMPLETO es un placeholder PURO.
+
+    Seq 175: placeholder+digitos/simbolos (test123456,
+    changeme123!) es una password debil real, no un placeholder;
+    solo exime la frase placeholder sin anadidos (separadores
+    -_. y puntuacion final de frase aparte).
+    """
+    v = (value or "").strip().rstrip(".,;:")
     if not v:
         return True
     if re.fullmatch(r"(\$\{[^}]*\}|\{\{[^}]*\}\}|<[^>]*>|\*+|x+|"
                     r"0+|\.+|-+|_+)", v, re.I):
         return True
-    if len(set(v)) <= 2 and not (any(c.isdigit() for c in v)
-                                  and any(c.isalpha() for c in v)
-                                  and len(v) >= 12):
-        return True  # aaaaaa, ababab, xxxxxxxx...
+    if any(c.isdigit() for c in v):
+        return False  # test123456, example-key-1: ya no es puro
+    if re.search(r"[^A-Za-z\s\-_./]", v):
+        return False  # changeme!, example-key!: simbolo anadido
+    if len(set(v)) <= 2:
+        return True  # aaaaaa, ababab, xxxxxxxx... (sin digitos aqui)
     alpha = re.findall(r"[a-z]+", v.lower())
     if not alpha:
-        return False  # 12345678 es una password debil real, no placeholder
+        return False
     if not any(len(tok) >= 3 for tok in alpha):
-        return False  # a1a1a1... es material hex, no una frase placeholder
+        return False  # ababab... ya salio arriba; resto no es frase
     return all(tok in _PLACEHOLDER_TOKENS for tok in alpha)
 
 
 def _iban_valido(candidate):
     """IBAN con digito de control mod-97 correcto (evita falsos +)."""
-    s = re.sub(r"\s+", "", candidate or "")
+    s = re.sub(r"[\s-]+", "", candidate or "").upper()
     if not 15 <= len(s) <= 34 or not re.fullmatch(r"[A-Z]{2}\d{2}[A-Z0-9]+", s):
         return False
     rearranged = s[4:] + s[:4]
     digits = "".join(str(int(c, 36)) if c.isalpha() else c
                      for c in rearranged)
     return int(digits) % 97 == 1
+
+
+def _iban_span(candidate):
+    """Longitud del prefijo IBAN valido mas largo, o None.
+
+    En minusculas el regex puede tragar la palabra siguiente como
+    grupo extra ("es91 ... 1332 para pagar"): se prueban los
+    prefijos por frontera de grupo, del mas largo al mas corto, y
+    solo cuenta el que pasa mod-97.
+    """
+    ends = [len(candidate)]
+    ends += [m.start() for m in re.finditer(r"[ -]", candidate)]
+    for end in sorted(set(ends), reverse=True):
+        sub = candidate[:end].rstrip(" -")
+        if _iban_valido(sub):
+            return len(sub)
+    return None
+
+
+def _label_in(text_low, labels):
+    """Etiqueta como palabra, no subcadena (visa en revisar no)."""
+    return any(re.search(r"(?<![a-záéíóúñ])" + re.escape(lbl) +
+                         r"(?![a-záéíóúñ])", text_low)
+               for lbl in labels)
+
+
+def _luhn_valido(digits):
+    total, double = 0, False
+    for ch in reversed(digits):
+        d = int(ch)
+        if double:
+            d = d * 2 - 9 if d * 2 > 9 else d * 2
+        total += d
+        double = not double
+    return total % 10 == 0
+
+
+def _tarjeta_es(candidate, line_low):
+    """Tarjeta solo con Luhn y contexto que la distinga de un numero.
+
+    Agrupada de 4 en 4, IIN conocido
+    (Visa 4, Mastercard 51-55/2221-2720, Amex 34/37, Discover 6)
+    o etiqueta de tarjeta/pago en la linea. Un numero compacto
+    generico con Luhn valido (pedido, timestamp) no bloquea:
+    limite declarado.
+    """
+    digits = re.sub(r"[ -]", "", candidate)
+    if not 13 <= len(digits) <= 19 or len(set(digits)) == 1:
+        return False
+    if not _luhn_valido(digits):
+        return False
+    if re.fullmatch(r"\d{4}(?:[ -]\d{4}){2,3}(?:[ -]\d{1,4})?",
+                    candidate) or \
+            re.fullmatch(r"\d{4}[ -]\d{6}[ -]\d{5}", candidate):
+        return True  # grupos clasicos 4-4-4-4 / Amex 4-6-5
+    iin = digits[:1] in "46" or digits[:2] in (
+        "34", "37", "51", "52", "53", "54", "55") or \
+        2221 <= int(digits[:4]) <= 2720
+    if iin and len(digits) in (13, 15, 16, 19):
+        return True
+    return _label_in(line_low, _CARD_LABELS)
+
+
+def _dni_valido(candidate):
+    """DNI/NIE solo con la letra de control oficial correcta."""
+    s = re.sub(r"[ -]", "", candidate or "").upper()
+    m = re.fullmatch(r"(\d{8}|[XYZ]\d{7})([A-Z])", s)
+    if not m:
+        return False
+    body = m.group(1)
+    if body[0] in "XYZ":
+        body = str("XYZ".index(body[0])) + body[1:]
+    return _DNI_LETTERS[int(body) % 23] == m.group(2)
 
 
 def _email_es_pii(email):
@@ -274,7 +419,14 @@ def _unquoted_es_referencia(value):
     """
     v = value.rstrip(".,;")
     if v.lower() in ("true", "false", "null", "none", "nil",
-                     "undefined", "this", "self"):
+                     "undefined", "this", "self",
+                     # Tipos anotados: password: string/number/boolean.
+                     "string", "str", "int", "bool", "boolean",
+                     "number", "object", "char", "bytes", "any",
+                     "void", "float", "double", "long",
+                     # Funciones/modulos conocidos sin llamar todavia.
+                     "getpass", "getenv", "environ", "prompt",
+                     "input", "secrets", "hashlib"):
         return True
     if re.fullmatch(r"[A-Za-z_][\w]*(\.[A-Za-z_][\w]*)+", v):
         return True  # cadena de atributos: os.environ, settings.API_KEY
@@ -306,15 +458,43 @@ def _scan_spans(text):
             continue
         if m.group(4) is not None and _unquoted_es_referencia(value):
             continue
+        if m.group(4) is not None and text[m.end(m.lastindex):
+                                            m.end(m.lastindex) + 1] \
+                in ("(", "["):
+            continue  # llamada/subindice: password = getpass()/cfg[..]
         if m.group(4) is None and re.fullmatch(
                 r"[A-Z][A-Z0-9]*(_[A-Z0-9]+)+", value.strip()):
-            continue  # "DB_PASSWORD": nombre de variable, no el valor
+            continue  # nombre de variable entre comillas, no el valor
         start, end = m.span(m.lastindex)
         spans.append((start, end, "secreto-asignado"))
-    # IBAN solo con digito de control valido.
+    # IBAN solo con digito de control valido, en cualquier caja.
     for m in _IBAN_RE.finditer(text):
-        if _iban_valido(m.group(0)):
-            spans.append((m.start(), m.end(), "iban"))
+        largo = _iban_span(m.group(0))
+        if largo:
+            spans.append((m.start(), m.start() + largo, "iban"))
+    # Tarjeta con Luhn + grupos/IIN/etiqueta; DNI/NIE con letra
+    # de control valida; nombre+direccion juntos sin etiqueta.
+    for m in _CARD_RE.finditer(text):
+        line_start = text.rfind("\n", 0, m.start()) + 1
+        line_end = text.find("\n", m.end())
+        line = text[line_start:line_end if line_end != -1 else len(text)]
+        if _tarjeta_es(m.group(0), line.lower()):
+            spans.append((m.start(), m.end(), "tarjeta"))
+    for m in _DNI_RE.finditer(text):
+        if _dni_valido(m.group(0)):
+            spans.append((m.start(), m.end(), "dni"))
+    for pat in (_NAME_ADDR_RE, _ADDR_NAME_RE):
+        for m in pat.finditer(text):
+            spans.append((m.start(), m.end(), "nombre-y-direccion"))
+    # Hex40 solo con etiqueta de secreto en la linea y sin etiqueta
+    # segura que lo explique como SHA/hash (limite declarado).
+    for m in _HEX40_RE.finditer(text):
+        line_start = text.rfind("\n", 0, m.start()) + 1
+        before = text[line_start:m.start()].lower()
+        if _label_in(before, _HEX40_SAFE_LABELS):
+            continue
+        if _label_in(before, _HEX40_SECRET_LABELS):
+            spans.append((m.start(), m.end(), "hex40-etiquetado"))
     # Hex largo generico (>=64: clave de firma y similares), salvo
     # checksum/etiqueta de hash en la misma linea. Un SHA de git
     # (40 hex) no llega al umbral.

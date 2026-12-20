@@ -2,8 +2,10 @@
 """Regresion auditoria Enjambre 2026-12-20, cluster auxiliares.
 
 seq 86-87 repo_map, 88-89 memory_search (primeros tests del script),
-90-91 check_branches.
+90-91 check_branches; ronda 2: seq 215/217 memory_search.
 """
+import contextlib
+import io
 import json
 import os
 import sqlite3
@@ -197,6 +199,92 @@ class MemorySearchTest(unittest.TestCase):
         self.assertEqual(
             len([f for f in files if f.endswith(("a.md", "alias.md"))]), 1)
 
+    def test_alias_symlink_a_skip_dirs_no_indexa(self):  # seq 215
+        write(os.path.join(self.dir, ".git", "secreto.md"),
+              "# Git\n\ngitsecreto unico.\n")
+        write(os.path.join(self.dir, "vendor", "lib.md"),
+              "# Vendor\n\nvendorsecreto unico.\n")
+        try:
+            os.symlink(os.path.join(self.dir, ".git"),
+                       os.path.join(self.dir, "aliasgit"))
+            os.symlink(os.path.join(self.dir, "vendor"),
+                       os.path.join(self.dir, "aliasvendor"))
+            # Tambien un symlink de archivo directo al contenido saltado.
+            os.symlink(os.path.join(self.dir, ".git", "secreto.md"),
+                       os.path.join(self.dir, "enlace.md"))
+        except OSError:
+            self.skipTest("sin symlinks")
+        files = memory_search.collect_files([self.dir])
+        self.assertEqual(sorted(os.path.basename(f) for f in files),
+                         ["a.md", "b.md"])
+        for term in ("gitsecreto", "vendorsecreto"):
+            out = self.run_cli(term)
+            self.assertEqual(out["resultados"], [], term)
+            self.assertEqual(out["stats"]["archivos"], 2, term)
+        # Defensa en index_files aunque collect se salte: con la raiz
+        # padre no entra; con .git como raiz pedida si.
+        alias_file = os.path.join(self.dir, "aliasgit", "secreto.md")
+        db = sqlite3.connect(":memory:")
+        try:
+            reindexed, _ = memory_search.index_files(
+                db, [alias_file], roots=[self.dir])
+            self.assertEqual(reindexed, 0)
+            reindexed, _ = memory_search.index_files(
+                db, [alias_file],
+                roots=[os.path.join(self.dir, ".git")])
+            self.assertEqual(reindexed, 1)
+        finally:
+            db.close()
+        # .git pedido explicitamente como raiz sigue funcionando, y al
+        # volver a la raiz padre lo indexado se poda y no sale.
+        git_dir = os.path.join(self.dir, ".git")
+        self.assertEqual(len(self.run_cli("gitsecreto", git_dir)
+                             ["resultados"]), 1)
+        self.assertEqual(self.run_cli("gitsecreto")["resultados"], [])
+        alias_dir = os.path.join(self.dir, "aliasvendor")
+        self.assertEqual(len(self.run_cli("vendorsecreto", alias_dir)
+                             ["resultados"]), 1)
+
+    def test_nombre_no_utf8_no_tumba_busqueda(self):  # seq 217
+        write(os.path.join(self.dir, "uni.md"),
+              "# Uni\n\nEl camión pasa.\n")
+        bad = os.fsencode(self.dir) + b"/mal\xff.md"
+        with open(bad, "wb") as fh:
+            fh.write("# Mal\n\nnoqutf8 unico.\n".encode("utf-8"))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            files = memory_search.collect_files([self.dir])
+        self.assertIn("UTF-8", err.getvalue())
+        self.assertEqual(sorted(os.path.basename(f) for f in files),
+                         ["a.md", "b.md", "uni.md"])
+        for extra in (["--cache", self.cache], ["--no-cache"]):
+            out = subprocess.run(
+                [sys.executable, os.path.join(SCRIPTS, "memory_search.py"),
+                 "camion", self.dir, *extra, "--json"],
+                capture_output=True, text=True, timeout=30)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertNotIn("Traceback", out.stderr)
+            self.assertIn("UTF-8", out.stderr)  # aviso del saltado
+            data = json.loads(out.stdout)  # JSON parseable
+            self.assertTrue(any(r["path"].endswith("uni.md")
+                                for r in data["resultados"]), data)
+            self.assertEqual(data["stats"]["archivos"], 3)
+        self.assertEqual(self.run_cli("noqutf8")["resultados"], [])
+        # Defensa en index_files/search directos con el path surrogate.
+        db = sqlite3.connect(":memory:")
+        try:
+            bad_str = os.fsdecode(bad)
+            uni = os.path.join(self.dir, "uni.md")
+            with contextlib.redirect_stderr(io.StringIO()):
+                reindexed, _ = memory_search.index_files(
+                    db, [bad_str, uni], roots=[self.dir])
+            self.assertEqual(reindexed, 1)
+            results = memory_search.search(
+                db, "camion", [bad_str, uni], 10)
+            self.assertEqual([r["path"] for r in results], [uni])
+        finally:
+            db.close()
+
     def test_fifo_md_no_cuelga(self):  # seq 89
         if not hasattr(os, "mkfifo"):
             self.skipTest("sin mkfifo")
@@ -253,7 +341,7 @@ class CheckBranchesAuxTest(unittest.TestCase):
 
     def git(self, *argv):
         r = subprocess.run(["git", "-C", self.repo, *argv],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r.stdout.strip()
 

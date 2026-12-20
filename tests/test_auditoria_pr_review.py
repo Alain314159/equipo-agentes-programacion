@@ -198,7 +198,7 @@ class RepoTemporal(unittest.TestCase):
 
     def git(self, *args):
         subprocess.run(["git", "-C", self.repo, *args], check=True,
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, timeout=30)
 
     def write(self, name, data):
         mode = "wb" if isinstance(data, bytes) else "w"
@@ -411,6 +411,240 @@ class Verde143Test(unittest.TestCase):
         self.assertTrue(result["verde"])
         self.assertTrue(result["refutacion_completa"])
         self.assertEqual(review.call_count, 2)
+
+
+class Redaccion198Test(unittest.TestCase):
+    """Ronda 2 seq 198: variantes residuales de redaccion."""
+
+    def assert_redacted(self, text, secret):
+        redacted, findings = pr.redact_secrets(text)
+        self.assertTrue(findings, text)
+        self.assertNotIn(secret, redacted)
+        self.assertNotIn(secret, repr(findings))
+
+    def test_variantes_seq198(self):
+        cases = [
+            ("API_TOKEN2=" + "abc123def456ghi789", "abc123def456"),
+            ("db_pass=" + "hunter2secreto", "hunter2secreto"),
+            ("pass=" + "hunter2secreto", "hunter2secreto"),
+            ("clave2=" + "abc123def456", "abc123def456"),
+            ("iban es91 2100 0418 4502 0005 1332", "es91 2100"),
+            ("es9121000418450200051332", "es9121000418"),
+            ("tarjeta 4111.1111.1111.1111", "4111.1111"),
+            ("telefono 51234567", "51234567"),
+            ("movil: 5123 4567", "5123 4567"),
+            ("hook https://example.com/hook/"
+             + "abc123def456ghi789jkl012", "abc123def456"),
+            ("hook https://example.com/hooks/"
+             + "abc123def456", "abc123def456"),
+            ("clave=" + "abc123", "abc123"),
+            ('clave = "abc123"', "abc123"),
+        ]
+        for text, secret in cases:
+            with self.subTest(text=text[:40]):
+                self.assert_redacted(text, secret)
+
+    def test_concatenacion_segunda_parte_no_sale(self):
+        for text in ('password="sec"+"retvalue123"',
+                     "password='s'+'ecretvalue123'",
+                     'password = "sec" +\n  "retvalue123"',
+                     'password="example"+"RealSecret123"'):
+            with self.subTest(text=text[:40]):
+                redacted, findings = pr.redact_secrets(text)
+                self.assertTrue(findings)
+                self.assertNotIn("retvalue123", redacted)
+                self.assertNotIn("ecretvalue123", redacted)
+                self.assertNotIn("RealSecret123", redacted)
+
+    def test_cola_corta_privkey_sin_end(self):
+        for text in ("+-----BEGIN PRIVATE KEY-----\n+short\n",
+                     "-----BEGIN PRIVATE KEY-----\nshort\n"
+                     "codigo normal\n",
+                     "-----BEGIN PRIVATE KEY-----abc123xyz"):
+            with self.subTest(text=text[:40]):
+                redacted, findings = pr.redact_secrets(text)
+                self.assertEqual(findings[0]["tipo"], "clave-privada")
+                self.assertNotIn("short", redacted)
+                self.assertNotIn("abc123xyz", redacted)
+        redacted, _ = pr.redact_secrets(
+            "-----BEGIN PRIVATE KEY-----\nshort\ncodigo normal\n")
+        self.assertIn("codigo normal", redacted)
+
+    def test_limpio_no_se_redacta_198(self):
+        clean = [
+            'key = "primary"',
+            "https://example.com/webhook/setup-guide",
+            "https://docs.example.com/hooks/getting-started",
+            "version = 2026.12.18",
+            "fecha 20261218",
+            "51234567",  # 8 digitos sin etiqueta no es telefono
+            "tarjeta 4111.1111.1111.1112",  # Luhn invalido
+            "iban es91 2100 0418 4502 0005 1333",  # mod-97 invalido
+            'val token = "Bearer " + session.token',
+            "pass = True",
+            'tokenizer = "bert-base-uncased"',
+            "hotel 12345678",
+        ]
+        for text in clean:
+            with self.subTest(text=text):
+                self.assertEqual(pr.scan_secrets(text), [])
+
+
+class Dedup199Test(unittest.TestCase):
+    """Ronda 2 seq 199: dedup idempotente y also al refutador."""
+
+    def test_tres_copias_identicas_quedan_una(self):
+        largo = finding(
+            title="export lost",
+            scenario=" ".join(f"palabra{i}" for i in range(300)))
+        for n in (2, 3, 4):
+            out = pr.dedup([dict(largo) for _ in range(n)])
+            self.assertEqual(len(out), 1, n)
+            self.assertEqual(out[0]["also"], [])
+            self.assertEqual(out[0]["scenario"], largo["scenario"])
+
+    def test_also_con_evidencia_llega_al_refutador(self):
+        a = finding(line=10, evidence="evidencia primera")
+        b = finding(line=900, evidence="evidencia segunda ubicacion",
+                    sources=["glm"])
+        out = pr.dedup([a, b, dict(b)])
+        self.assertEqual(len(out), 1)
+        self.assertEqual(len(out[0]["also"]), 1)  # sin duplicar also
+        self.assertEqual(out[0]["also"][0]["line"], 900)
+        prompts = []
+
+        def fake(script, prompt, timeout):
+            prompts.append(prompt)
+            return json.dumps({"verdicts": [{
+                "index": 0, "verdict": "rejected",
+                "reason": "A.kt:9 guarda el estado en rememberSaveable"
+            }]}), 0.1, None, False
+
+        out[0]["sources"] = ["gemini"]
+        with mock.patch.object(pr, "call_model", side_effect=fake):
+            info = pr.refute(out, "pkg", 10)
+        self.assertIn("900", prompts[0])
+        self.assertIn("evidencia segunda ubicacion", prompts[0])
+        self.assertEqual(out[0]["verdict"], "rejected")
+        self.assertTrue(info["glm"]["parse_ok"])
+
+    def test_main_p1_identico_tres_muestras_rechazado_verde(self):
+        p1 = finding(
+            title="export lost",
+            scenario=" ".join(f"palabra{i}" for i in range(300)))
+
+        def fake_review(name, script, pkg, files, timeout):
+            found = [dict(p1) for _ in range(3)] \
+                if name == "gemini" else []
+            return pr.ReviewResult(
+                (name, found, 0.1, None, True, False, 0), 0, {})
+
+        def fake_refute(script, prompt, timeout):
+            return json.dumps({"verdicts": [{
+                "index": 0, "verdict": "rejected",
+                "reason": "A.kt:9 guarda el estado en rememberSaveable"
+            }]}), 0.1, None, False
+
+        argv = ["pr_review.py", "--repo", "/repo", "--base", "main",
+                "--public", "--ci-evidence",
+                "gh run 123: success, 0 failed"]
+        out = io.StringIO()
+        with mock.patch.object(pr, "verify_visibility", return_value={
+                "estado": "verificada-publica", "repo_github": "o/r",
+                "detalle": "ok"}), \
+                mock.patch.object(pr, "build_package", return_value=
+                                  pr.PackageResult(
+                                      "pkg limpio", ["A.kt"],
+                                      {"binarios": [],
+                                       "diff_truncado": False})), \
+                mock.patch.object(pr, "review_one",
+                                  side_effect=fake_review), \
+                mock.patch.object(pr, "call_model",
+                                  side_effect=fake_refute), \
+                mock.patch.object(sys, "argv", argv), \
+                redirect_stdout(out):
+            with self.assertRaises(SystemExit) as ctx:
+                pr.main()
+        result = json.loads(out.getvalue())
+        self.assertEqual(result["tras_dedup"], 1)
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertTrue(result["verde"])
+
+
+class Visibilidad200Test(unittest.TestCase):
+    """Ronda 2 seq 200: www/ssh.github.com y host en mayusculas."""
+
+    def test_parse_hosts_github(self):
+        for url in ("https://www.github.com/o/r.git",
+                    "ssh://git@ssh.github.com:443/o/r.git",
+                    "git@GitHub.com:o/r.git",
+                    "https://WWW.GITHUB.COM/o/r",
+                    "www.github.com/o/r",
+                    "git@ssh.github.com:o/r"):
+            self.assertEqual(pr.parse_github_remote(url), "o/r", url)
+        for url in ("https://github.com.evil.com/o/r",
+                    "https://www.github.com.evil.com/o/r",
+                    "https://evilwww.github.com/o/r",
+                    "git@notgithub.com:o/r",
+                    "https://github.com@evil.com/o/r"):
+            self.assertIsNone(pr.parse_github_remote(url), url)
+
+    def test_privado_www_bloquea_publico_ssh_verifica(self):
+        runner = FakeRunner({"o/privado": "PRIVATE"})
+        with self.assertRaises(pr.PrivacyBlocked):
+            pr.verify_visibility(
+                "/repo", True, runner=runner,
+                which=lambda _: "/usr/bin/gh",
+                remotes=["https://www.github.com/o/privado.git"],
+                head="HEAD")
+        runner = FakeRunner({"o/publico": "PUBLIC"})
+        out = pr.verify_visibility(
+            "/repo", False, runner=runner,
+            which=lambda _: "/usr/bin/gh",
+            remotes=["ssh://git@ssh.github.com:443/o/publico.git"],
+            head="HEAD")
+        self.assertEqual(out["estado"], "verificada-publica")
+        self.assertTrue(out["commit_publicado"])
+
+
+class Ci201Test(unittest.TestCase):
+    """Ronda 2 seq 201: CI negado y archivo trivial no son verde."""
+
+    def test_texto_negado_no_verde(self):
+        for value in ("not success run 123", "no verde run 123",
+                      "success: false run 123",
+                      "verde: no run 123", "not passed run 123",
+                      "passed: false run 123", "0 passed run 123"):
+            ci = pr.ci_evidence_status(value)
+            self.assertFalse(ci["cuenta_como_verde"], value)
+            self.assertEqual(ci["estado"], "roja-aportada", value)
+        for value in ("success run 123",
+                      "gh run 123: success, 0 failed",
+                      "no failures, success run 1",
+                      "success: true run 123", "42 passed run 123"):
+            ci = pr.ci_evidence_status(value)
+            self.assertTrue(ci["cuenta_como_verde"], value)
+
+    def test_archivo_trivial_no_verde_estructurado_si(self):
+        cases = [("success\n", False), ("verde\n", False),
+                 ("success: false\n", False),
+                 ("not success run 123\n", False),
+                 ("tests passed\n", True),
+                 ("conclusion: success\n", True),
+                 ("run 123 success\n", True)]
+        for body, verde in cases:
+            with tempfile.NamedTemporaryFile(
+                    "w", suffix=".txt", delete=False) as fh:
+                fh.write(body)
+                path = fh.name
+            try:
+                ci = pr.ci_evidence_status(path)
+            finally:
+                os.unlink(path)
+            self.assertEqual(ci["cuenta_como_verde"], verde, body)
+            if body == "success\n":
+                self.assertFalse(ci["verificable"])
+                self.assertEqual(ci["estado"], "verde-no-verificable")
 
 
 if __name__ == "__main__":

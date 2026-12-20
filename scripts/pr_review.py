@@ -27,9 +27,11 @@ Uso:
                [--allow-unverified] [--ci-evidence TEXTO_O_ARCHIVO]
 
 --ci-evidence aporta evidencia de CI verificable: un archivo
-existente con la salida/estado, o texto con conclusion verde Y una
-referencia comprobable (run/check/build con numero, URL o SHA); un
-"success" suelto o una ruta inexistente NO cuentan. Sin ella la
+existente con referencia comprobable o conclusion estructurada, o
+texto con conclusion verde Y una referencia comprobable
+(run/check/build con numero, URL o SHA); un "success" suelto (en
+texto o solo en un archivo), una ruta inexistente o una conclusion
+negada ("not success", "success: false") NO cuentan como verde. Sin ella la
 salida lo refleja (ci.estado=sin-evidencia, verde=false). verde=true
 exige 2 revisores independientes distintos, refutacion independiente
 completa (o cero hallazgos con refutacion habilitada), revision
@@ -105,10 +107,16 @@ _SECRET_PATTERNS = [
         r"([A-Za-z0-9/._~-]{10,})"
         r"|https?://(?:discord(?:app)?\.com)/api/webhooks/"
         r"(\d+/[A-Za-z0-9._~-]{10,})")),
+    # Webhook generico: /webhook/, /webhooks/, /hook/ y /hooks/; se
+    # redacta TODA la cola tras el segmento (token puede ir primero
+    # y seguir ruta). Cola token-like: con digito y >=8, o mixta
+    # mayus/minus y >=20; una ruta de docs (setup-guide) no casa.
     ("webhook", re.compile(
-        r"(?i)\bhttps?://[^\s\"\'<>]*?/webhooks?/"
-        r"(?:[^/\s\"\'<>]+/)*"
-        r"([A-Za-z0-9._~%+/=-]{20,})")),
+        r"(?i)\bhttps?://[^\s\"\'<>]*?/(?:webhooks?|hooks?)/"
+        r"((?=[A-Za-z0-9._~%+/=-]*\d)[A-Za-z0-9._~%+/=-]{8,}"
+        r"|(?=[A-Za-z0-9._~%+/=-]*[a-z])"
+        r"(?=[A-Za-z0-9._~%+/=-]*[A-Z])"
+        r"[A-Za-z0-9._~%+/=-]{20,})")),
     ("token-url", re.compile(
         r"(?i)[?&](?:access_token|refresh_token|api[_-]?key|apikey|"
         r"client_secret|secret|token|password|passwd|auth|key|"
@@ -152,11 +160,11 @@ _XML_SECRET_RE = re.compile(
     r"(?i)<(password|passwd|secret|token|api[_-]?key|private[_-]?key)>"
     r"([^<]{4,})</\1>")
 _SENSITIVE_SEGMENTS = {
-    "password", "passwd", "pwd", "passphrase", "contrasena",
-    "contraseña", "secret", "secreto", "token", "apikey",
-    "credential", "credentials", "credencial", "credenciales",
-    "private", "auth", "session", "cookie", "key", "clave",
-    "encryption", "signing", "master",
+    "password", "passwd", "pass", "passcode", "pwd", "passphrase",
+    "contrasena", "contraseña", "secret", "secreto", "token",
+    "apikey", "credential", "credentials", "credencial",
+    "credenciales", "private", "auth", "session", "cookie", "key",
+    "clave", "encryption", "signing", "master",
 }
 _SENSITIVE_COMPOUNDS = (
     "apikey", "secretkey", "accesskey", "authtoken", "privatekey",
@@ -200,10 +208,13 @@ _EMAIL_ROLE_LOCALS = {
     "info", "ventas", "sales", "noreply", "no-reply", "admin",
     "webmaster", "postmaster", "hello", "hola", "abuse", "security",
 }
-_PHONE_LABELS = ("telefono", "teléfono", "phone", "movil", "móvil",
-                 "celular", "whatsapp", "cliente", "customer",
-                 "paciente", "patient", "usuario", "user")
-_PHONE_BROAD_RE = re.compile(r"(?<![\w.])\+?\d(?:[\s().-]*\d){8,14}(?![\w.])")
+_PHONE_LABEL_RE = re.compile(
+    r"(?i)(?<![a-záéíóúñ])(?:telefono|teléfono|tel|tlf|phone|movil|"
+    r"móvil|celular|cel|whatsapp|cliente|customer|paciente|patient|"
+    r"usuario|user)(?![a-záéíóúñ])")
+# Con etiqueta valen 8 digitos (movil Cuba 5xxxxxxx); sin etiqueta
+# se exigen 9+ (_PHONE_RES) para no cazar fechas/ids pelados.
+_PHONE_BROAD_RE = re.compile(r"(?<![\w.])\+?\d(?:[\s().-]*\d){7,14}(?![\w.])")
 _PHONE_RES = [
     # Internacional: +53 6123 4567, +34 612 34 56 78
     re.compile(r"(?<![\w.])\+\d{1,3}(?:[\s().-]*\d){7,14}(?![\w.])"),
@@ -216,9 +227,12 @@ _PHONE_RES = [
     # Movil ES pelado de 9 digitos empezando por 6/7.
     re.compile(r"(?<![\w.])[67]\d{8}(?![\w.])"),
 ]
+# IBAN tambien en minusculas/mixto y con guiones; manda el mod-97.
 _IBAN_RE = re.compile(
-    r"\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,3})?\b")
-_CARD_RE = re.compile(r"(?<![\w.])\d(?:[ -]?\d){12,18}(?![\w.])")
+    r"\b[A-Za-z]{2}\d{2}(?:[ -]?[A-Za-z0-9]{4}){2,7}"
+    r"(?:[ -]?[A-Za-z0-9]{1,3})?\b")
+# Tarjeta con espacios, guiones o puntos; manda Luhn.
+_CARD_RE = re.compile(r"(?<![\w.])\d(?:[ .-]?\d){12,18}(?![\w.])")
 
 
 def _is_placeholder(value):
@@ -244,11 +258,21 @@ def _name_segments(name):
     return [p.lower() for p in re.split(r"[^A-Za-z0-9ñ]+", s) if p]
 
 
+def _segment_base(seg):
+    """Segmento sin digitos pegados: token2/clave2/key2 -> base."""
+    return re.sub(r"^\d+|\d+$", "", seg or "")
+
+
 def _sensitive_name(name):
-    """(sensible, generico). Generico = solo key/clave pelado."""
+    """(sensible, generico). Generico = solo key/clave pelado.
+
+    API_TOKEN2, db_pass y pass= son sensibles igual que token/
+    password: los digitos pegados al segmento no lo disfrazan.
+    """
     segs = _name_segments(name)
-    joined = "".join(segs)
-    hits = [s for s in segs if s in _SENSITIVE_SEGMENTS]
+    bases = [_segment_base(s) for s in segs]
+    joined = "".join(bases)
+    hits = [b for b in bases if b in _SENSITIVE_SEGMENTS]
     compound = any(c in joined for c in _SENSITIVE_COMPOUNDS)
     if not hits and not compound:
         return False, False
@@ -265,14 +289,18 @@ def _assign_is_secret(name, sep, value, quoted):
     low = v.lower()
     if _is_placeholder(v) or low in _KEYWORDS:
         return False
-    segs = _name_segments(name)
+    segs = [_segment_base(s) for s in _name_segments(name)]
     # Metadato (password_label="Contraseña", token_type="Bearer"):
     # solo se salva si el valor no parece secreto de verdad.
     if segs and segs[-1] in _METADATA_SUFFIXES and not (
             len(v) >= 20 and any(c.isdigit() for c in v)):
         return False
     if generic:
-        # key="primary" es un identificador; key con entropia no.
+        # key="primary" es un identificador; clave=abc123 (corta pero
+        # mezcla letra+digito) es credencial y se redacta.
+        if len(v) >= 6 and any(c.isdigit() for c in v) \
+                and any(c.isalpha() for c in v):
+            return True
         return len(v) >= 8 and (
             any(c.isdigit() for c in v)
             or (any(c.islower() for c in v)
@@ -280,8 +308,9 @@ def _assign_is_secret(name, sep, value, quoted):
             or len(v) >= 16
             or any(not c.isalnum() and c not in "_-" for c in v))
     if quoted:
-        min_len = 3 if any(s in ("password", "passwd", "pwd",
-                                  "passphrase") for s in segs) else 4
+        min_len = 3 if any(s in ("password", "passwd", "pass",
+                                  "passcode", "pwd", "passphrase")
+                           for s in segs) else 4
         return len(v) >= min_len
     # Sin comillas: referencia a codigo no es literal secreto.
     if ("(" in v or "[" in v or v.startswith(
@@ -308,7 +337,7 @@ def _assign_is_secret(name, sep, value, quoted):
 
 
 def _iban_ok(candidate):
-    s = re.sub(r"\s+", "", candidate)
+    s = re.sub(r"[\s-]+", "", candidate).upper()
     if not 15 <= len(s) <= 34:
         return False
     rearranged = s[4:] + s[:4]
@@ -339,16 +368,58 @@ def _private_key_spans(text):
             spans.append((m.start(), end_m.end(), "clave-privada"))
             continue
         pos = m.end()
-        while True:
+        # Cola en la misma linea: -----BEGIN...-----abc123 / con
+        # un espacio. Sin END no se sabe donde acaba el cuerpo.
+        same = re.match(r"[ \t]?[A-Za-z0-9+/=_-]{1,}", text[pos:])
+        if same and not text[pos:pos + 1].isspace() or (
+                same and re.search(r"\d", same.group(0))):
+            pos += same.end()
+        while pos - m.end() <= 20000:
+            # Cuerpo contiguo de CUALQUIER longitud (cola corta
+            # 'short'/'+short' en diff tambien es clave), no solo
+            # lineas base64 de 12+: tras BEGIN sin END, una linea
+            # pelada base64-like se asume cuerpo, no codigo.
             nxt = re.match(
                 r"(?:\\n|\r?\n)[+\- ]?"
-                r"(?:[A-Za-z0-9+/=]{12,}|[A-Za-z-]+: [^\n]{1,80})",
+                r"(?:[A-Za-z0-9+/=_-]{1,}"
+                r"(?=[ \t]*(?:\\n|\r?\n|$))"
+                r"|[A-Za-z-]+: [^\n]{1,80})",
                 text[pos:])
             if not nxt:
                 break
             pos += nxt.end()
         spans.append((m.start(), pos, "clave-privada"))
     return spans
+
+
+_CONCAT_NEXT_RE = re.compile(
+    r"[ \t]*(?:\+|\|\|)[ \t]*(?:\r?\n[ \t]*\+?[ \t]*)?"
+    r"(?:\"(?P<dq>[^\"\n]*)\"|\'(?P<sq>[^\'\n]*)\'"
+    r"|`(?P<bq>[^`\n]*)`)")
+
+
+def _concat_chain(text, start, end):
+    """Cadena de literales "sec"+"ret..." desde el primer literal.
+
+    Devuelve (valor_combinado, fin_contenido_ultimo_literal). La
+    segunda parte de password="sec"+"retvalue123" es tan secreta
+    como la primera; tambien si la primera es corta/placeholder
+    (password="s"+"ecret123456"). Solo literales: + variable no
+    extiende (la referencia no es el valor).
+    """
+    parts = [text[start:end]]
+    pos = end + 1  # tras la comilla de cierre del primer literal
+    last_end = end
+    while True:
+        m = _CONCAT_NEXT_RE.match(text, pos)
+        if not m:
+            break
+        group = next(g for g in ("dq", "sq", "bq")
+                     if m.group(g) is not None)
+        parts.append(m.group(group))
+        last_end = m.end(group)
+        pos = m.end()
+    return "".join(parts), last_end
 
 
 def _scan_spans(text):
@@ -369,10 +440,15 @@ def _scan_spans(text):
                            and m.group(g) is not None), None)
             value = m.group(quoted) if quoted else m.group("uq")
             sep = m.groupdict().get("sep") or "="
-            if value is None or not _assign_is_secret(
-                    m.group("name"), sep, value, bool(quoted)):
+            if value is None:
                 continue
             start, end = m.span(quoted or "uq")
+            if quoted:
+                # El valor real puede ser la concatenacion entera.
+                value, end = _concat_chain(text, start, end)
+            if not _assign_is_secret(
+                    m.group("name"), sep, value, bool(quoted)):
+                continue
             spans.append((start, end, "secreto-asignado"))
     for m in _XML_SECRET_RE.finditer(text):
         if not _is_placeholder(m.group(2)):
@@ -404,11 +480,11 @@ def _scan_spans(text):
                 spans.append((m.start(), m.end(), "telefono-sensible"))
     line_starts = [0] + [m.end() for m in re.finditer("\n", text)]
     for lineno, line in enumerate(text.splitlines()):
-        if not any(w in line.lower() for w in _PHONE_LABELS):
+        if not _PHONE_LABEL_RE.search(line):
             continue
         for m in _PHONE_BROAD_RE.finditer(line):
             digits = sum(c.isdigit() for c in m.group(0))
-            if 9 <= digits <= 15:
+            if 8 <= digits <= 15:
                 base = line_starts[lineno]
                 spans.append((base + m.start(), base + m.end(),
                               "telefono-sensible"))
@@ -455,27 +531,39 @@ def _privacy_message(findings, origen):
             "imprime ni ha salido a ningun modelo.")
 
 
+_GITHUB_HOSTS = {"github.com", "www.github.com", "ssh.github.com"}
+
+
 def parse_github_remote(url):
     """'owner/repo' si la URL remota es de GitHub; si no, None.
 
     Cubre https, ssh:// con puerto, git:// y scp-like
-    git@github.com:owner/repo. El host debe ser exactamente
-    github.com (ni notgithub.com ni github.com.evil.com).
+    git@github.com:owner/repo, con host normalizado: www.github.com
+    y ssh.github.com (ssh sobre 443) son GitHub igual, y el host es
+    case-insensitive (git@GitHub.com:...). Sin normalizar, un remoto
+    privado asi caia en atestada-sin-verificar. Sigue sin casar
+    notgithub.com, github.com.evil.com ni www.github.com.evil.com.
     """
     u = (url or "").strip()
     if not u:
         return None
     path = None
-    m = re.match(r"^(?:[^@/]+@)?github\.com:(.+)$", u)
+    m = re.match(
+        r"^(?:[^@/]+@)?(?:www\.|ssh\.)?github\.com\.?:(.+)$",
+        u, re.IGNORECASE)
     if m:
         path = m.group(1)
     elif "://" in u:
         parsed = urllib.parse.urlparse(u)
-        if (parsed.hostname or "").lower() != "github.com":
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if host not in _GITHUB_HOSTS:
             return None
         path = parsed.path
-    elif u.lower().startswith("github.com/"):
-        path = u[len("github.com/"):]
+    else:
+        m = re.match(r"^(?:www\.|ssh\.)?github\.com/(.+)$", u,
+                     re.IGNORECASE)
+        if m:
+            path = m.group(1)
     if path is None:
         return None
     path = path.strip().strip("/")
@@ -1093,20 +1181,30 @@ def _same_issue(f, g):
 
     Dos P1 distintos cercanos con vocabulario parecido deben llegar
     los dos a refutacion; un solo veredicto no puede matar a ambos.
+    Se compara contra el titulo/escenario ORIGINAL del destino (y
+    contra cada also ya fusionado), nunca contra el escenario ya
+    mutado al anexar duplicados: si no, la 3a copia identica de las
+    3 muestras de Gemini ya no casa y dedup deja de ser idempotente.
     """
     if f["file"] != g["file"]:
         return False
-    if (norm_tokens(f.get("title")) == norm_tokens(g.get("title"))
-            and norm_tokens(f.get("scenario"))
-            == norm_tokens(g.get("scenario"))):
-        return True
+    orig_title = g.get("_titulo_original", g.get("title"))
+    orig_scenario = g.get("_escenario_original", g.get("scenario"))
+    candidates = [(orig_title, orig_scenario)] + [
+        (a.get("title"), a.get("scenario"))
+        for a in g.get("also") or []]
+    for title, scenario in candidates:
+        if (norm_tokens(f.get("title")) == norm_tokens(title)
+                and norm_tokens(f.get("scenario"))
+                == norm_tokens(scenario)):
+            return True
     if abs(int(f.get("line") or 0) - int(g.get("line") or 0)) > 10:
         return False
     sim = _jaccard(
         norm_tokens((f.get("title") or "") + " "
                     + (f.get("scenario") or "")),
-        norm_tokens((g.get("title") or "") + " "
-                    + (g.get("scenario") or "")))
+        norm_tokens((orig_title or "") + " "
+                    + (orig_scenario or "")))
     if f.get("severity") == "P1" and g.get("severity") == "P1":
         return sim >= 0.80
     return sim >= 0.65
@@ -1129,6 +1227,8 @@ def dedup(findings):
             item = dict(f)
             item["sources"] = sorted(set(f.get("sources") or []))
             item["also"] = []
+            item["_titulo_original"] = f.get("title")
+            item["_escenario_original"] = f.get("scenario")
             out.append(item)
             continue
         target["sources"] = sorted(set(target["sources"])
@@ -1138,17 +1238,39 @@ def dedup(findings):
         target["confidence"] = max(target["confidence"],
                                    f["confidence"])
         # Lo fusionado no se pierde: el refutador juzga tambien el
-        # escenario/titulo del duplicado.
-        target["also"].append(
-            {"title": f.get("title"), "scenario": f.get("scenario"),
-             "line": f.get("line"), "severity": f.get("severity"),
-             "sources": sorted(set(f.get("sources") or []))})
-        if f.get("scenario") and (f["scenario"] not in target["scenario"]
-                or f.get("title") not in target["scenario"]):
-            target["scenario"] = (
-                target["scenario"]
-                + f"\nTambien reportado ({f.get('title')}): "
-                + f["scenario"])[:2400]
+        # escenario/titulo/linea/evidencia del duplicado (also va en
+        # el payload de refute). Una copia identica en todo no se
+        # anota otra vez: dedup([F,F,F]) == 1, sin also repetidos.
+        entry = {"title": f.get("title"),
+                 "scenario": f.get("scenario"),
+                 "line": f.get("line"),
+                 "severity": f.get("severity"),
+                 "evidence": f.get("evidence"),
+                 "sources": sorted(set(f.get("sources") or []))}
+        original = {"title": target["_titulo_original"],
+                    "scenario": target["_escenario_original"],
+                    "line": target.get("line"),
+                    "severity": target.get("severity"),
+                    "evidence": target.get("evidence"),
+                    "sources": target["sources"]}
+        same_as_original = all(
+            entry[k] == original[k] for k in
+            ("title", "scenario", "line", "evidence"))
+        if not same_as_original and entry not in target["also"]:
+            target["also"].append(entry)
+            # Solo se anexa al escenario si aporta texto nuevo; una
+            # copia exacta no muta el escenario (idempotencia).
+            if (f.get("scenario")
+                    and (f.get("title"), f.get("scenario")) != (
+                        target["_titulo_original"],
+                        target["_escenario_original"])):
+                target["scenario"] = (
+                    target["scenario"]
+                    + f"\nTambien reportado ({f.get('title')}): "
+                    + f["scenario"])[:2400]
+    for item in out:
+        item.pop("_titulo_original", None)
+        item.pop("_escenario_original", None)
     out.sort(key=lambda f: (f["severity"], f["file"], f["line"],
                             f["title"]))
     return out
@@ -1331,10 +1453,15 @@ def refute(findings, pkg, timeout, reviewers=None):
         groups.setdefault(candidates[0], []).append(i)
     for name in sorted(groups):
         idxs = groups[name]
+        # also (otras ubicaciones/escenarios/evidencia fusionados en
+        # dedup) tambien se juzga: sin el, la 2a ubicacion era
+        # invisible al refutador y un rejected la mataba sin verla.
         payload = json.dumps(
-            [{"index": i, **{k: findings[i][k] for k in
-                             ("file", "line", "severity", "title",
-                              "scenario", "evidence")}}
+            [{"index": i,
+              **{k: findings[i][k] for k in
+                 ("file", "line", "severity", "title",
+                  "scenario", "evidence")},
+              "also": findings[i].get("also") or []}
              for i in idxs], ensure_ascii=False)
         text, secs, err, degraded_call = call_model(
             scripts[name],
@@ -1409,11 +1536,30 @@ def refute(findings, pkg, timeout, reviewers=None):
 _CI_VERDE = re.compile(
     r"(?i)\b(success|successful|passed|passing|green|verde)\b|✓|✔")
 _CI_ROJO = re.compile(
-    r"(?i)\b(failure|failed|failing|en rojo)\b|✗|✘")
+    r"(?i)\b(failure|failed|failing|unsuccessful|en rojo)\b|✗|✘")
 _CI_CERO_FALLOS = re.compile(
     r"(?i)\b0\s+(failed|failures|errors|fallos)\b"
     r"|\b(failed|failures|errors|fallos)\s*[:=]\s*0\b"
-    r"|no failures")
+    r"|\b(no|sin|not|never)\s+(failures|fallos|errors|errores|failed)\b")
+# Conclusion verde NEGADA: "not success", "no verde", "success:
+# false", "verde: no", "0 passed". Contiene la palabra verde pero
+# dice lo contrario: cuenta como roja, nunca como verde.
+_CI_VERDE_NEGADO = re.compile(
+    r"(?i)\b(?:not|no|never|nunca|sin|non|isn'?t|aren'?t|wasn'?t)\b"
+    r"(?:\s+\w+){0,3}?\s+"
+    r"(?:success|successful|passed|passing|green|verde)\b"
+    r"|\b(?:success|successful|passed|passing|green|verde)"
+    r"\s*[:=]\s*(?:false|no|0)\b"
+    r"|\b0\s+(?:passed|tests?\s+passed)\b")
+# Conclusion estructurada en archivo: sujeto + verde ("tests
+# passed", "conclusion: success"). Un "success" pelado en un
+# archivo no es evidencia verificable.
+_CI_ESTRUCTURADA = re.compile(
+    r"(?i)\b(tests?|checks?|build|ci|pipeline|workflow|job|suite|"
+    r"conclusion|status|result|resultado|estado)\b[^\n]{0,40}?"
+    r"\b(success|successful|passed|passing|green|verde)\b"
+    r"|\b(success|passed|green|verde)\s*[:=]\s*(true|yes|si|sí)\b"
+    r"|\b\d+\s+(passed|tests?)\b")
 # Referencia comprobable: run/check/build numerado, URL o SHA.
 _CI_REFERENCIA = re.compile(
     r"(?i)\b(run|workflow|check|job|build|ci|pipeline)\s*#?\s*\d+\b"
@@ -1426,11 +1572,15 @@ def ci_evidence_status(value):
     """Evidencia CI VERIFICABLE o no cuenta como verde.
 
     - Archivo: debe existir (una ruta inexistente con "success" en
-      el nombre no es evidencia); su contenido manda.
+      el nombre no es evidencia); su contenido manda y exige
+      referencia comprobable o conclusion estructurada ("tests
+      passed", "conclusion: success"): un archivo con solo
+      "success" es verde-no-verificable, no cuenta.
     - Texto: conclusion verde Y referencia comprobable (run/check/
       build con numero, URL, SHA o conteo de tests). "success" o
       "verde" sueltos = verde-no-verificable, no cuenta.
-    - Rojo manda sobre verde (salvo "0 failed"). Sin evidencia o
+    - Rojo y verde negado ("not success", "success: false") mandan
+      sobre verde (salvo "0 failed"/"no failures"). Sin evidencia o
       sin conclusion tampoco cuenta. El detalle va redactado.
     """
     if not value or not str(value).strip():
@@ -1455,13 +1605,15 @@ def ci_evidence_status(value):
                 body = fh.read(20000)
         except OSError:
             body = ""
-        detalle, verificable = f"archivo {path}", bool(body.strip())
+        detalle = f"archivo {path}"
+        verificable = bool(_CI_REFERENCIA.search(body)
+                           or _CI_ESTRUCTURADA.search(body))
     else:
         body = value
         detalle = redact_secrets(value[:200])[0]
         verificable = bool(_CI_REFERENCIA.search(body))
     limpio = _CI_CERO_FALLOS.sub("", body)
-    if _CI_ROJO.search(limpio):
+    if _CI_ROJO.search(limpio) or _CI_VERDE_NEGADO.search(limpio):
         estado, verde = "roja-aportada", False
     elif _CI_VERDE.search(limpio):
         if verificable:

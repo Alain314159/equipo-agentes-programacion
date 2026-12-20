@@ -1,0 +1,217 @@
+{
+  "version": 2,
+  "descripcion": "Perfiles de agente de seguridad: frente -> perfil -> skills (nombre logico, resuelto contra raices de skills) + permisos. SOLO-LECTURA POR CODIGO: permisos.write es la puerta de validate (tarea write fuera de write se rechaza) y el registro en pizarra; la pizarra NO puede impedir una escritura en el sistema de archivos de un proceso con shell y el mismo uid: prevenir exige frontera del sistema operativo (copia/montaje solo-lectura, uid distinto o sandbox). Sin esa frontera esto declara, valida el plan y registra; no previene.",
+  "perfiles": {
+    "auditor-superficie-privilegiada": {
+      "archivo": "perfiles/auditor-superficie-privilegiada.md",
+      "descripcion": "Mapea y audita la superficie que corre como root: autorización, D-Bus, setuid y fronteras de confianza.",
+      "frentes": [
+        "superficie-privilegiada",
+        "autorizacion",
+        "dbus",
+        "setuid"
+      ],
+      "skills": [
+        "source-code-review",
+        "taint-trace",
+        "static-analysis-sweep"
+      ],
+      "permisos": {
+        "fs": "solo-lectura",
+        "write": [
+          "lab/**",
+          "informe/**"
+        ],
+        "exec": "no",
+        "red": false,
+        "board": "publish"
+      }
+    },
+    "auditor-codigo-c": {
+      "archivo": "perfiles/auditor-codigo-c.md",
+      "descripcion": "Audita el código C de su zona: memoria, parsers de entrada no confiable, TOCTOU y fail-open.",
+      "frentes": [
+        "codigo-c",
+        "parsers",
+        "memoria"
+      ],
+      "skills": [
+        "source-code-review",
+        "semgrep",
+        "codeql",
+        "static-analysis-sweep"
+      ],
+      "permisos": {
+        "fs": "solo-lectura",
+        "write": [
+          "lab/**",
+          "informe/**"
+        ],
+        "exec": "no",
+        "red": false,
+        "board": "publish"
+      }
+    },
+    "auditor-historial-cve": {
+      "archivo": "perfiles/auditor-historial-cve.md",
+      "descripcion": "Cruza CVE conocidos, commits recientes y variantes de fallos pasados contra la versión fijada.",
+      "frentes": [
+        "historial-cve",
+        "variantes",
+        "commits-recientes"
+      ],
+      "skills": [
+        "performing-cve-prioritization-with-kev-catalog",
+        "bug-bounty-hunter",
+        "source-code-review"
+      ],
+      "permisos": {
+        "fs": "solo-lectura",
+        "write": [
+          "lab/**",
+          "informe/**"
+        ],
+        "exec": "no",
+        "red": false,
+        "board": "publish"
+      }
+    },
+    "fuzzing-laboratorio": {
+      "archivo": "perfiles/fuzzing-laboratorio.md",
+      "descripcion": "Fuzzing dirigido en laboratorio: harness, corpus, sanitizers y triaje de crashes reproducibles.",
+      "frentes": [
+        "fuzzing",
+        "parsers-fuzzing"
+      ],
+      "skills": [
+        "libfuzzer",
+        "aflpp",
+        "fuzzing-dictionary",
+        "fuzzing-obstacles"
+      ],
+      "permisos": {
+        "fs": "lab",
+        "write": [
+          "lab/**",
+          "informe/**"
+        ],
+        "exec": "lab",
+        "red": false,
+        "board": "publish"
+      }
+    },
+    "verificador-independiente": {
+      "archivo": "perfiles/verificador-independiente.md",
+      "descripcion": "Reality-checker: intenta refutar cada hallazgo; solo lo confirmado con evidencia entra al informe.",
+      "frentes": [
+        "verificacion",
+        "refutacion"
+      ],
+      "skills": [
+        "source-code-review",
+        "static-analysis-sweep",
+        "codeql"
+      ],
+      "permisos": {
+        "fs": "solo-lectura",
+        "write": [
+          "lab/**",
+          "informe/**"
+        ],
+        "exec": "no",
+        "red": false,
+        "board": "verdict"
+      }
+    },
+    "reproductor-poc": {
+      "archivo": "perfiles/reproductor-poc.md",
+      "descripcion": "Reproduce de forma segura e independiente el fallo confirmado, en laboratorio local desechable.",
+      "frentes": [
+        "poc",
+        "reproduccion"
+      ],
+      "skills": [
+        "libfuzzer",
+        "source-code-review"
+      ],
+      "permisos": {
+        "fs": "lab",
+        "write": [
+          "lab/**",
+          "informe/**"
+        ],
+        "exec": "lab",
+        "red": false,
+        "board": "publish"
+      }
+    },
+    "divulgacion-cve": {
+      "archivo": "perfiles/divulgacion-cve.md",
+      "descripcion": "Prepara la divulgación responsable y el borrador CVE; no envía nada sin el sí de Alain.",
+      "frentes": [
+        "divulgacion",
+        "reporte-cve"
+      ],
+      "skills": [
+        "bug-bounty-hunter",
+        "bug-report",
+        "equipo-programacion"
+      ],
+      "permisos": {
+        "fs": "solo-lectura",
+        "write": [
+          "informe/**"
+        ],
+        "exec": "no",
+        "red": false,
+        "board": "publish"
+      }
+    },
+    "coordinador-deduplicador": {
+      "archivo": "perfiles/coordinador-deduplicador.md",
+      "descripcion": "Reparte zonas sin duplicar en la pizarra, deduplica por causa raíz y mantiene la matriz de cobertura.",
+      "frentes": [
+        "coordinacion",
+        "pizarra",
+        "cobertura"
+      ],
+      "skills": [
+        "equipo-programacion",
+        "source-code-review",
+        "static-analysis-sweep"
+      ],
+      "permisos": {
+        "fs": "solo-lectura",
+        "write": [
+          "informe/**"
+        ],
+        "exec": "no",
+        "red": false,
+        "board": "coordinar"
+      }
+    }
+  },
+  "frentes": {
+    "superficie-privilegiada": "auditor-superficie-privilegiada",
+    "autorizacion": "auditor-superficie-privilegiada",
+    "dbus": "auditor-superficie-privilegiada",
+    "setuid": "auditor-superficie-privilegiada",
+    "codigo-c": "auditor-codigo-c",
+    "parsers": "auditor-codigo-c",
+    "memoria": "auditor-codigo-c",
+    "historial-cve": "auditor-historial-cve",
+    "variantes": "auditor-historial-cve",
+    "commits-recientes": "auditor-historial-cve",
+    "fuzzing": "fuzzing-laboratorio",
+    "parsers-fuzzing": "fuzzing-laboratorio",
+    "verificacion": "verificador-independiente",
+    "refutacion": "verificador-independiente",
+    "poc": "reproductor-poc",
+    "reproduccion": "reproductor-poc",
+    "divulgacion": "divulgacion-cve",
+    "reporte-cve": "divulgacion-cve",
+    "coordinacion": "coordinador-deduplicador",
+    "pizarra": "coordinador-deduplicador",
+    "cobertura": "coordinador-deduplicador"
+  }
+}

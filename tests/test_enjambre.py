@@ -17,6 +17,8 @@ class EnjambreTest(unittest.TestCase):
   p=json.loads(json.dumps(P)); p.update(mode="seguridad",level="profundo")
   assert any("scope" in e for e in enjambre.validate(p))
   p["tasks"].append({"id":"alc","agent":"a","kind":"scope","dentro":"d","fuera":"f","contrato":"c","evidencia":"e","parada":"p"})
+  assert enjambre.validate(p)  # seguridad sin perfil: rechazado (seq 11)
+  for a in p["agents"]: a["sin_perfil_motivo"]="excepcion registrada"
   assert enjambre.validate(p)==[]
   p["level"]="expres"; assert enjambre.validate(p)
  def test_crear_exige_phase0_y_review_exige_reviews(self):

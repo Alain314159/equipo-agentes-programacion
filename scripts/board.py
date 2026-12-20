@@ -218,7 +218,7 @@ SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 FAILURE_EVIDENCE = ("fallaron", "fallo", "fallos", "failed", "failure",
                     "failures", "failing", "en rojo", "tests rojos",
                     "no pasa", "no pasan", "sin probar", "no probado",
-                    "pendiente de probar", "errores", "errors",
+                    "pendiente de probar", "errores", "error", "errors",
                     "hubo errores", "broken", "roto", "rota")
 BUCKETS = {"hacer-ya", "planificar", "vigilar", "no-hacer"}
 VERDICT_TYPES = {"finding", "claim"}
@@ -449,6 +449,10 @@ _CONFUSABLES = {
 # corrientes de esos alfabetos e IPA.
 _CONFUSABLES.update({
     "ɑ": "a", "ɒ": "a", "ɐ": "a", "ə": "e", "ɛ": "e", "ɜ": "e",
+    # 596: latinas con barra/gancho que se leen como la letra base
+    "ƚ": "l", "ø": "o", "ħ": "h", "ŧ": "t", "đ": "d", "ƒ": "f", "ł": "l", "Ł": "l",
+    "ŋ": "n", "ʃ": "s", "ƀ": "b", "Ɨ": "i", "Ø": "o", "Ħ": "h",
+    "Ŧ": "t", "Đ": "d", "Ŋ": "n",
     "ɡ": "g", "ɥ": "y", "ɦ": "h", "ɨ": "i", "ɩ": "i", "ɫ": "l",
     "ɬ": "l", "ɭ": "l", "ɱ": "m", "ɳ": "n", "ɵ": "o", "ɶ": "o",
     "ɷ": "o", "ʂ": "s", "ʈ": "t", "ʉ": "u", "ʊ": "u", "ʋ": "v",
@@ -519,37 +523,113 @@ def _norm_word(s):
     return _skeleton(s)
 
 
-# Leet/lookalike solo-identidad (539): no se aplica al esqueleto
-# general (roles/evidencia), solo al nombre de agente.
-_AGENT_LEET = {"4": "a", "@": "a", "3": "e", "0": "o", "1": "l",
-               "5": "s", "$": "s", "7": "t", "8": "b", "|": "l",
-               "!": "l", "ł": "l", "ᶏ": "a", "ʌ": "a",
-               "ꮁ": "l", "Ꮁ": "l"}
-
-
+# Identidad exacta vs esqueleto anti-alias (595/596/605/622):
+# norm_agent RESUELVE identidad (registro/inbox/ack/agent-status/
+# publish): solo pliega case, acentos e invisibles. Numerados
+# (a01/a03, z01/z03, w01/w03 legado), lina/lena, separadores y
+# leet son agentes DISTINTOS que coexisten; registrar un raw
+# distinto que colisiona en norm_agent es error claro, nunca
+# sobrescribe en silencio. La ñ es letra propia (niño != nino).
+# El esqueleto confundeable (_alias_same) se usa SOLO en
+# comprobaciones anti-alias fail-closed: independencia
+# verdict/retest/PoC/answer, autoria de cadena, rol lider
+# (Iider/ƚider no es lider) y supersede de autor. Ahi un alias
+# registrado distinto sigue sin contar como otro agente.
 def norm_agent(name):
-    """Identidad de agente: esqueleto confundeable completo. ' ANA ',
-    'ána', 'аna' (cirilica), small-cap, cherokee, armenio y 'ana'
-    con invisibles (ZW/VS/hangul/braille/CGJ) son el mismo agente.
-    Un nombre legitimo con acento funciona igual siempre: se
-    registra una vez y se encuentra con o sin tilde.
-    Default-deny (539): los separadores/puntuacion no distinguen
-    ('ana.'='a-na'='ana', 'ana-maria'='anamaria'), el leet se pliega
-    (4/@->a, 3->e, 0->o, 1->l, 5/$->s, 7->t, 8->b, ł->l) y e/i/l se
-    pliegan en TODA posicion ('llder'='l3der'='lid3r'='lider',
-    'aiicia'='alicia': con 3->e, l3der y lid3r solo fusionan ambos
-    si e/i/l son un mismo esqueleto).
-    Colision aceptada fail-closed y documentada: dos agentes cuyos
-    nombres solo difieran en e/i/l, separadores o leet son el mismo
-    agente ('alia'='aiia', 'beto'='bito'); los nombres deben diferir
-    en esqueleto. La ñ sigue siendo letra propia (niño != nino)."""
-    # Pre-mapeo: el esqueleto general pliega ʌ->v y cherokee a su
-    # mayuscula; en identidad esos glifos se leen a/l (539).
-    raw = "".join(_AGENT_LEET.get(c, c) for c in str(name or ""))
+    """Identidad exacta normalizada: invisibles fuera, acentos
+    plegados (ñ conservada), casefold, espacios colapsados.
+    'ÁNA', 'ana' y 'ana<ZW>' resuelven al mismo agente; 'ana.',
+    'a-na', '4na', 'аna' (cirilica) y 'z03' son otros agentes."""
+    t = _strip_format(name)
+    t = _fold_accents(t.casefold(), keep_enye=True)
+    return " ".join(t.split())
+
+
+# Pre-mapeo anti-alias: glifos que el esqueleto general lee de
+# otra forma (ʌ->v) pero como nombre se leen a/l.
+_ALIAS_PRE = {"ᶏ": "a", "ʌ": "a", "ꮁ": "l", "Ꮁ": "l", "æ": "a",
+              "Æ": "a", "œ": "o", "Œ": "o"}
+# Leet ambiguo por clases: 3 puede ser e o i (l3der y lid3r son
+# lider), 1 es i/l, 6 es b/g, 9 es g/q. La i/l literal tambien
+# es una clase (Iider = lider); la e literal no se pliega con
+# i/l (lina != lena, beto != bito).
+_ALIAS_LEET = {"0": "o", "1": "il", "2": "z", "3": "ei", "4": "a",
+               "5": "s", "6": "bg", "7": "t", "8": "b", "9": "gq"}
+_ALIAS_SYMBOLS = {"@": "a", "$": "s", "|": "il", "!": "il", "+": "t"}
+
+
+def _alias_tokens(name):
+    """Tokens del esqueleto confundeable: cada token es el conjunto
+    de letras que ese glifo puede ser. Confundeables (cirilico,
+    griego, armenio, cherokee, small-cap, ƚ/ø/ħ/ŧ...), rn->m,
+    vv->w, separadores/puntuacion/emoji fuera, leet entre letras
+    o inicial (4na, 20e, 9abi, 6eto). Digitos finales: una
+    numeracion de >=2 digitos es identidad tambien en esqueleto
+    (a01 != a03); un solo digito final es ambiguo con su leet
+    (bet0 = beto, an4 = ana) pero ana1 != ana."""
+    raw = "".join(_ALIAS_PRE.get(c, c) for c in str(name or ""))
     t = _skeleton(raw, keep_enye=True)
-    t = "".join(_AGENT_LEET.get(c, c) for c in t)
-    t = t.replace("i", "l").replace("e", "l")
-    return "".join(c for c in t if c.isalnum())
+    chars = [c for c in t if c.isalnum() or c in _ALIAS_SYMBOLS]
+    merged, i = [], 0
+    while i < len(chars):
+        if chars[i:i + 2] == ["r", "n"]:
+            merged.append("m"); i += 2
+        elif chars[i:i + 2] == ["v", "v"]:
+            merged.append("w"); i += 2
+        else:
+            merged.append(chars[i]); i += 1
+    chars = merged
+    trailing = 0
+    while trailing < len(chars) and chars[-1 - trailing].isdigit():
+        trailing += 1
+    tokens = []
+    for idx, c in enumerate(chars):
+        if c.isdigit():
+            if idx >= len(chars) - trailing and trailing >= 2:
+                tokens.append(frozenset(c))
+            elif idx >= len(chars) - trailing:
+                tokens.append(frozenset(c + _ALIAS_LEET.get(c, "")))
+            else:
+                tokens.append(frozenset(_ALIAS_LEET.get(c, c)))
+        elif c in _ALIAS_SYMBOLS:
+            tokens.append(frozenset(_ALIAS_SYMBOLS[c]))
+        elif c in "il":
+            tokens.append(frozenset("il"))
+        else:
+            tokens.append(frozenset(c))
+    return tokens
+
+
+def _alias_same(a, b):
+    """Mismo esqueleto confundeable (anti-alias, fail-closed)."""
+    ta, tb = _alias_tokens(a), _alias_tokens(b)
+    return bool(ta) and len(ta) == len(tb) and all(
+        x & y for x, y in zip(ta, tb))
+
+
+def _independence_same(a, b):
+    """No independiente: mismo esqueleto, o mismo tallo con
+    numeracion final distinta (z01 no verifica a z03 ni ana1 a
+    ana: el tallo numerado es el mismo puesto, no otro agente
+    independiente; pero coexisten con inbox/ack separados)."""
+    if _alias_same(a, b):
+        return True
+    def stem(name):
+        t = _skeleton(str(name or ""), keep_enye=True)
+        return re.sub(r"\d+$", "", t), bool(re.search(r"\d+$", t))
+    sa, da = stem(a)
+    sb, db = stem(b)
+    return bool(sa and sb and (da or db) and _alias_same(sa, sb))
+
+
+def _in_chain(name, chain_names):
+    return any(_independence_same(name, other)
+               for other in chain_names)
+
+
+def _authors_overlap(names_a, names_b):
+    return any(_independence_same(a, b)
+               for a in names_a for b in names_b)
 
 
 def _visible_text(s):
@@ -633,6 +713,11 @@ def _clean_text(v, minimum=2):
     # frases de relleno cubren >= mitad de los tokens: un texto real
     # largo que las menciona una vez ('prueba de concepto en VM',
     # 'ejemplo de uso del canal') no se bloquea.
+    # Palabras para frases de relleno: el guion tambien separa
+    # ('en-construccion' = en construccion).
+    words = []
+    for tok in bare:
+        words.extend(w for w in re.split(r"[^0-9a-zñ]+", tok) if w)
     filler_phrases = (
         ("texto", "de", "relleno"), ("esto", "es", "relleno"),
         ("es", "relleno"), ("relleno", "total"),
@@ -651,26 +736,62 @@ def _clean_text(v, minimum=2):
         ("this", "is", "filler"), ("this", "is", "a", "test"),
         ("this", "is", "an", "example"), ("nothing", "to", "say"),
         ("no", "real", "content"), ("insert", "text"),
-        ("your", "text", "here"), ("text", "here"))
+        ("your", "text", "here"), ("text", "here"),
+        # 599: vacio/pendiente/en-construccion semanticos ES/EN
+        ("contenido", "vacio"), ("contenido", "vacia"),
+        ("sin", "informacion"), ("sin", "descripcion"),
+        ("sin", "datos"), ("no", "hay", "nada"),
+        ("no", "dice", "nada"), ("nada", "escrito"),
+        ("pendiente", "de", "completar"),
+        ("pendiente", "de", "escribir"),
+        ("pendiente", "de", "rellenar"),
+        ("por", "completar"), ("en", "construccion"),
+        ("under", "construction"), ("coming", "soon"),
+        ("texto", "generico"), ("descripcion", "pendiente"),
+        ("escribe", "algo", "aqui"), ("escribir", "algo", "aqui"),
+        ("insertar", "descripcion"), ("no", "disponible"),
+        ("not", "available"), ("empty", "content"),
+        ("no", "information"), ("no", "description"),
+        ("to", "be", "completed"), ("to", "be", "written"),
+        ("pending", "completion"), ("palabras", "vacias"))
     covered = set()
     for phrase in filler_phrases:
         n = len(phrase)
-        for i in range(len(bare) - n + 1):
-            if tuple(bare[i:i + n]) == phrase:
-                covered.update(range(i, i + n))
+        for i in range(len(words) - n + 1):
+            if tuple(words[i:i + n]) != phrase:
+                continue
+            # 'esto es una prueba de concepto...' es texto real
+            # (599): la frase de relleno no cubre ese caso.
+            if phrase in (("esto", "es", "una", "prueba"),
+                          ("esto", "es", "un", "prueba")) and \
+                    tuple(words[i + n:i + n + 2]) == ("de", "concepto"):
+                continue
+            covered.update(range(i, i + n))
     # Token suelto de relleno tambien cubre ('relleno' a secas).
-    covered.update(i for i, tok in enumerate(bare)
-                   if tok in ("relleno", "filler", "placeholder"))
-    if covered and len(covered) * 2 >= len(bare):
+    covered.update(i for i, tok in enumerate(words)
+                   if tok in ("relleno", "filler", "placeholder",
+                              "vacio", "vacia", "pendiente"))
+    if covered and len(covered) * 2 >= len(words):
         return False
     # Secuencia alfabetica ('abcd efgh ijkl', 'abc def ghi'): la
     # concatenacion de tokens alfa es tramo del alfabeto (o inverso).
+    alphabet = "abcdefghijklmnopqrstuvwxyz"
     if all(tok.isalpha() for tok in bare):
         joined = "".join(bare)
-        alphabet = "abcdefghijklmnopqrstuvwxyz"
         if len(joined) >= 4 and (joined in alphabet
                                  or joined in alphabet[::-1]):
             return False
+    # 603: secuencia alfabetica corta suelta tambien placeholder
+    # en este contexto (phase0/protocol clean=3: scope='abc',
+    # decision='def', options=['ghi','jkl'], reuse=['mno']).
+    # Ninguna palabra real ES/EN de >=3 letras es tramo asi; un
+    # texto real que la menciona con mas palabras no se bloquea.
+    def _alpha_seq(tok):
+        return len(tok) >= 3 and tok.isalpha() and (
+            tok in alphabet or tok in alphabet[::-1])
+    if bare and all(_alpha_seq(tok) or tok in PLACEHOLDERS
+                    or len(set(tok)) == 1 for tok in bare):
+        return False
     if minimum >= 10:
         letter_tokens = {tok for tok in tokens
                          if any(c.isalpha() for c in tok)}
@@ -690,16 +811,29 @@ def _clean_text(v, minimum=2):
 _ID_PARAMS = {"id", "page", "pag", "p", "doi", "pmid", "pmcid",
               "arxiv", "isbn", "issn", "slug", "article", "post",
               "doc", "document", "paper", "item", "product", "sku",
-              "name", "title", "key", "refid", "objectid"}
+              "name", "title", "key", "refid", "objectid", "chapter"}
 _VERSION_PARAMS = {"v", "version", "ver", "_v", "rev"}
 # Subdominios de presentacion/idioma/cdn/api (542): no son otra raiz.
 _PRESENTATION_SUBDOMAINS = {"www", "m", "amp", "mobile", "cdn",
                             "api", "static", "assets", "media",
                             "img", "images"}
-# Extension de documento/formato del mismo recurso (542).
+# Idiomas reales (598): un subdominio/segmento de 2 letras que no
+# es idioma ('io', 'ai', 'go') si es otra raiz.
+_LANG_CODES = {"es", "en", "fr", "de", "pt", "it", "ca", "gl",
+               "eu", "nl", "ja", "zh", "ko", "ru", "ar", "hi",
+               "sv", "da", "no", "fi", "pl", "tr", "uk", "cs",
+               "el", "he", "id", "vi", "th", "ro", "hu", "bg"}
+# Segmentos de presentacion en la ruta (598): /mobile/, /m/,
+# /print/, /amp/ no son otro recurso.
+_PRESENTATION_SEGMENTS = {"amp", "mobile", "m", "print", "desktop",
+                          "tablet"}
+# Extension de documento/formato/servidor del mismo recurso
+# (542/598: .do/.cgi/.action/.pl/.py son el mismo paper).
 _DOC_EXTENSIONS = (".html", ".htm", ".shtml", ".xhtml", ".php",
                    ".asp", ".aspx", ".jsp", ".jspx", ".cfm", ".pdf",
-                   ".amp", ".xml", ".json", ".txt", ".md")
+                   ".amp", ".xml", ".json", ".txt", ".md", ".do",
+                   ".action", ".cgi", ".pl", ".py", ".rb", ".ashx",
+                   ".asmx", ".docx", ".epub")
 
 
 def _is_identifier_param(key, value):
@@ -746,9 +880,12 @@ def norm_url(url):
         if "." not in rest:
             break
         if (label in _PRESENTATION_SUBDOMAINS
-                or re.fullmatch(r"(?:cdn|api|www|static|assets|media)\d+",
-                                label)
-                or re.fullmatch(r"[a-z]{2}(?:-[a-z]{2})?", label)):
+                or re.fullmatch(
+                    r"(?:www|m|amp|mobile|cdn|api|static|assets|"
+                    r"media|img|images)\d+", label)
+                or label in _LANG_CODES
+                or re.fullmatch(r"([a-z]{2})-[a-z]{2}", label)
+                and label.split("-")[0] in _LANG_CODES):
             host = rest
         else:
             break
@@ -759,14 +896,28 @@ def norm_url(url):
     # userinfo nunca distingue la raiz (542).
     netloc = host + (f":{port}" if port else "")
     raw_path = urllib.parse.unquote(parts.path or "/").casefold()
+    # Ruta SPA en fragmento (#/paper-a) si identifica el recurso;
+    # el fragmento de seccion (#seccion) no.
+    frag = urllib.parse.unquote(parts.fragment or "").casefold()
+    if frag.startswith("/"):
+        frag_path = frag.split("?", 1)[0]
+        raw_path = (frag_path if raw_path in ("", "/")
+                    else raw_path.rstrip("/") + frag_path)
     segments = []
     for seg in raw_path.split("/"):
         seg = seg.split(";", 1)[0]
-        if seg in ("", ".", "amp"):
+        if seg in ("", ".") or seg in _PRESENTATION_SEGMENTS:
             continue
         if seg == "..":
             if segments:
                 segments.pop()
+            continue
+        # Segmento de idioma inicial (/es/paper, /pt-br/paper):
+        # misma raiz; un segmento de idioma en otra posicion es
+        # contenido y se conserva.
+        if not segments and (seg in _LANG_CODES or (
+                re.fullmatch(r"[a-z]{2}-[a-z]{2}", seg)
+                and seg.split("-")[0] in _LANG_CODES)):
             continue
         segments.append(seg)
     if segments:
@@ -1733,12 +1884,64 @@ def _write_marker(path):
         pass
 
 
+def _norun_with_data(db):
+    """623: esquema de pizarra (uv>=2) sin fila run pero con datos:
+    el run fue borrado; adoptarla huerfana eventos/entregas del
+    run anterior. Sin datos (pizarra recien creada) no aplica."""
+    tables = _tables(db)
+    if "run" not in tables:
+        return False
+    if db.execute("SELECT 1 FROM run WHERE id=1").fetchone():
+        return False
+    for table in sorted(SCHEMA_TABLES - {"run"}):
+        if table in tables and db.execute(
+                f"SELECT 1 FROM {table} LIMIT 1").fetchone():
+            return True
+    return False
+
+
+def _validate_board(db, path, strict):
+    """Validacion sin mutar: version futura, db ajena y, en modo
+    estricto (apertura RW), esquema actual incompleto y sin-run
+    con datos. En read_only (integrity) lo incompleto/sin-run lo
+    reporta _integrity como ok=False, no como excepcion."""
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version > SCHEMA_VERSION:
+        raise SystemExit(
+            f"pizarra de version futura (user_version={version} >"
+            f" {SCHEMA_VERSION}); downgrade rechazado, actualiza board.py")
+    if not _is_board_schema(db):
+        raise SystemExit(
+            f"no es una pizarra: {path} (faltan tablas/columnas del"
+            " esquema); no se migra ni se adopta una db ajena")
+    if strict and _tables(db) and version >= 2:
+        # uv actual incompleto = datos borrados: no recrear vacio.
+        # uv=2 legado 791e8f0: solo faltan columnas post-791 y
+        # migra aditivo; tabla/columna nucleo caida se rechaza.
+        migrable, miss_t, miss_c = _legacy_migratable_gaps(
+            db, version)
+        if not migrable:
+            raise SystemExit(
+                f"pizarra actual incompleta: faltan tablas {miss_t}"
+                f" columnas {miss_c}; no se recrea vacio en"
+                " silencio: restaura un backup integro")
+        if _norun_with_data(db):
+            raise SystemExit(
+                f"pizarra sin fila run pero con datos: {path}; el"
+                " run fue borrado y no se adopta en ninguna via"
+                " (init/snapshot/report la huerfanarian): restaura"
+                " un backup integro o crea otra pizarra")
+
+
 def connect(path, allow_create=False, read_only=False):
     """Abre la pizarra. Una db borrada/vaciada NO renace en silencio;
     una db ajena (tablas que no son de pizarra) se rechaza sin
     migrarla ni adoptarla; corrupta o de version futura: error claro.
-    read_only: sin migrar, sin marcador, sin WAL (integrity)."""
+    Validacion ANTES de journal_mode=WAL (624): una db ajena
+    rechazada queda byte a byte intacta. read_only: sin migrar,
+    sin marcador, sin WAL (integrity)."""
     recreated = False
+    exists = empty = marker = False
     if path != ":memory:":
         if os.path.isdir(path):
             raise SystemExit(f"la ruta de pizarra es un directorio: {path}")
@@ -1762,6 +1965,25 @@ def connect(path, allow_create=False, read_only=False):
                 raise SystemExit(f"no se puede crear el directorio de la"
                                  f" pizarra {parent}: {e}")
     try:
+        # Pre-validacion readonly de un archivo existente: la db
+        # ajena/incompleta/sin-run se rechaza sin abrirla RW ni
+        # tocar su journal (624). Si readonly no puede por WAL
+        # sin -shm, se valida en la conexion RW antes del WAL.
+        if path != ":memory:" and exists and not empty:
+            uri = "file:" + urllib.parse.quote(
+                os.path.abspath(path)) + "?mode=ro"
+            try:
+                vdb = sqlite3.connect(uri, uri=True, timeout=5,
+                                      isolation_level=None)
+                try:
+                    vdb.row_factory = sqlite3.Row
+                    _validate_board(vdb, path, strict=not read_only)
+                finally:
+                    vdb.close()
+            except sqlite3.OperationalError as e:
+                if "unable to open" not in str(e).lower() \
+                        and "readonly" not in str(e).lower():
+                    raise
         if read_only and path != ":memory:":
             uri = "file:" + urllib.parse.quote(
                 os.path.abspath(path)) + "?mode=ro"
@@ -1773,34 +1995,17 @@ def connect(path, allow_create=False, read_only=False):
         db.row_factory = sqlite3.Row
         db.db_path = path
         db.recreated = recreated
+        db.execute("PRAGMA busy_timeout=5000")
+        db.execute("PRAGMA foreign_keys=ON")
+        # Revalidar en esta conexion ANTES de WAL/migrar.
+        try:
+            _validate_board(db, path, strict=not read_only)
+        except BaseException:
+            db.close()
+            raise
         if not read_only:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA synchronous=NORMAL")
-        db.execute("PRAGMA busy_timeout=5000")
-        db.execute("PRAGMA foreign_keys=ON")
-        version = db.execute("PRAGMA user_version").fetchone()[0]
-        if version > SCHEMA_VERSION:
-            db.close()
-            raise SystemExit(
-                f"pizarra de version futura (user_version={version} >"
-                f" {SCHEMA_VERSION}); downgrade rechazado, actualiza board.py")
-        if not _is_board_schema(db):
-            db.close()
-            raise SystemExit(
-                f"no es una pizarra: {path} (faltan tablas/columnas del"
-                " esquema); no se migra ni se adopta una db ajena")
-        if _tables(db) and not read_only and version >= 2:
-            # uv actual incompleto = datos borrados: no recrear vacio.
-            # uv=2 legado 791e8f0: solo faltan columnas post-791 y
-            # migra aditivo; tabla/columna nucleo caida se rechaza.
-            migrable, miss_t, miss_c = _legacy_migratable_gaps(
-                db, version)
-            if not migrable:
-                db.close()
-                raise SystemExit(
-                    f"pizarra actual incompleta: faltan tablas {miss_t}"
-                    f" columnas {miss_c}; no se recrea vacio en"
-                    " silencio: restaura un backup integro")
         if not read_only and _migration_needed(db):
             with write_txn(db):
                 if _migration_needed(db):
@@ -1931,13 +2136,20 @@ def require_open_run(db, action="mutar"):
 
 
 def find_agent(db, name):
+    """Resolucion por identidad exacta normalizada (case/acentos/
+    invisibles). Si un legado tuviera dos filas que colisionan en
+    norm_agent, manda el raw exacto pedido."""
     target = norm_agent(name)
     if not target:
         return None
+    raw = str(name or "").strip()
+    fallback = None
     for row in db.execute("SELECT * FROM agents"):
-        if norm_agent(row["name"]) == target:
+        if row["name"] == raw:
             return row
-    return None
+        if fallback is None and norm_agent(row["name"]) == target:
+            fallback = row
+    return fallback
 
 
 def require_agent(db, name, what="agente"):
@@ -1953,16 +2165,23 @@ def canon_agent(db, name, what="agente"):
     return require_agent(db, name, what)["name"]
 
 
+LEAD_NAMES = ("lider", "coordinador", "coordinadora")
+
+
 def is_lead(row):
-    """Lider solo por rol exacto normalizado del conjunto cerrado
-    o nombre lider/coordinador. Nada de substring: 'no-lider',
-    'sin liderazgo' o 'principalmente verificador' no lideran."""
+    """Lider por nombre exacto lider/coordinador(a) o rol exacto
+    normalizado del conjunto cerrado. Anti-alias fail-closed: un
+    nombre confundeable con lider/coordinador (Iider, ƚider,
+    l1der, l3der) NO lidera aunque se registre con rol lead.
+    Nada de substring: 'no-lider', 'sin liderazgo' o
+    'principalmente verificador' no lideran."""
     if row is None:
         return False
-    return (norm_agent(row["name"]) in {
-                norm_agent(n) for n in
-                ("lider", "coordinador", "coordinadora")}
-            or _norm_word(row["role"] or "") in LEAD_ROLES)
+    if norm_agent(row["name"]) in {norm_agent(n) for n in LEAD_NAMES}:
+        return True
+    if any(_alias_same(row["name"], n) for n in LEAD_NAMES):
+        return False
+    return _norm_word(row["role"] or "") in LEAD_ROLES
 
 
 def require_active_agent(db, name, what="agente"):
@@ -3002,7 +3221,10 @@ def _event_chain(db, event):
 
 
 def _chain_authors(db, event):
-    return {norm_agent(e["author"]) for e in _event_chain(db, event)}
+    """Nombres de autor de la cadena supersedes (original incluido).
+    La independencia se mide con _in_chain/_authors_overlap
+    (esqueleto anti-alias + tallo numerado), no por identidad."""
+    return [e["author"] for e in _event_chain(db, event)]
 
 
 def _object_fingerprint(db, kind, ident, extra=None):
@@ -3110,8 +3332,8 @@ def _approval_for(db, scope, exclude_author=None, lead_or=None):
         exp = _expiry_dt(m.get("expires"))
         if exp is None or exp <= datetime.now(timezone.utc):
             continue
-        if exclude_author and norm_agent(exclude_author) in \
-                _chain_authors(db, e):
+        if exclude_author and _in_chain(exclude_author,
+                                        _chain_authors(db, e)):
             continue
         lead_stamp = (m.get("_board") or {}).get("author_lead")
         es_lider = lead_stamp is True or (
@@ -3142,11 +3364,21 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
     """Criterios de un modo. hard_only: solo puertas con pendientes
     reales (para modos visitados y abandonados por mode-change)."""
     checks = {}
+    # 602: artefacto pendiente de un modo visitado dispara su
+    # puerta aunque el mode-change lo abandone: el tipo de
+    # artefacto manda, no solo el modo vigente.
+    vigente_types = {e["type"] for e in _vigente_events(db)}
+
+    def _has(*types):
+        return bool(vigente_types & set(types))
+
     if mode == "crear":
         has = bool(_vigente_events(db, "phase0"))
         if not hard_only or db.execute(
                 "SELECT 1 FROM tasks WHERE run_id=? LIMIT 1",
-                (run["run_id"],)).fetchone():
+                (run["run_id"],)).fetchone() or _has(
+                    "contract", "phase0", "delivery",
+                    "interface-change", "integration"):
             checks["phase0"] = has
     elif mode == "auditar":
         fv = findings_view(db)
@@ -3167,11 +3399,12 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
                     "SELECT * FROM events WHERE seq=?",
                     (d["seq"],)).fetchone()
                 chain_authors = _chain_authors(db, finding_row) \
-                    if finding_row else {norm_agent(d["author"])}
+                    if finding_row else [d["author"]]
                 def _retest_ok(e, d=d, m=m, chain_authors=chain_authors):
                     if meta_of(e).get("retest_of") != d["seq"]:
                         return False
-                    if _chain_authors(db, e) & chain_authors:
+                    if _authors_overlap(_chain_authors(db, e),
+                                        chain_authors):
                         return False
                     after = m.get("verdict_after_seq")
                     if isinstance(after, int):
@@ -3225,7 +3458,9 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
                     for nueva in (tm.get("zone") or "-", "-"))
                 if not dropped:
                     declared_missing.append((t["id"], zone))
-        if not hard_only or zv["total"] or exempt_tasks or all_tasks:
+        if not hard_only or zv["total"] or exempt_tasks or all_tasks \
+                or _has("parity-result", "interface-change",
+                        "contract"):
             checks["paridad_completa"] = \
                 (zv["total"] + len(exempt)) >= 1 and \
                 zv["migrated"] == zv["total"] and \
@@ -3233,7 +3468,7 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
                 not declared_missing and not no_zone
     elif mode == "optimizar":
         pair = _measurement_pair(db, None)
-        if not hard_only or _vigente_events(db, "measurement"):
+        if not hard_only or _has("measurement", "attempt"):
             checks["baseline_y_after"] = pair is not None
     elif mode == "arreglar":
         ok_test = any(meta_of(e).get("exit_code") == 0
@@ -3243,14 +3478,20 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
         ea = errors_after if errors_after is not None else \
             (run["errors_after"] if run else None)
         errors_ok = eb is not None and ea is not None and ea < eb
-        checks["evidencia_test_o_errores"] = bool(ok_test or errors_ok)
+        if not hard_only or _has("test-result", "finding",
+                                 "reproduction") or db.execute(
+                "SELECT 1 FROM tasks WHERE run_id=? LIMIT 1",
+                (run["run_id"],)).fetchone():
+            checks["evidencia_test_o_errores"] = bool(
+                ok_test or errors_ok)
     elif mode == "investigar":
         rv = research_view(db)
         # Artefactos pendientes de un modo visitado bloquean (556):
         # pregunta abierta en estandar tambien, no solo claims o
         # profundo. En hard_only cada puerta solo si su artefacto
         # existe; sin preguntas ni claims reclasificar sigue libre.
-        if not hard_only or rv["claims"]:
+        if not hard_only or rv["claims"] or _has(
+                "hypothesis", "experiment"):
             confirmed = [c for c in rv["claims"]
                          if c["state"] == "confirmed"]
             checks["claims_con_2_fuentes"] = bool(confirmed) and all(
@@ -3258,13 +3499,15 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
                 for c in confirmed) and all(
                 c["state"] in ("confirmed", "rejected")
                 for c in rv["claims"])
-        if not hard_only or rv["questions_total"]:
+        if not hard_only or rv["questions_total"] or _has(
+                "hypothesis", "experiment"):
             checks["preguntas_respondidas"] = \
                 rv["questions_total"] > 0 and \
                 rv["questions_answered"] == rv["questions_total"]
         if level == "profundo" and (not hard_only or rv["claims"]
                                     or rv["questions_total"]
-                                    or rv["protocols"]):
+                                    or rv["protocols"] or _has(
+                                        "hypothesis", "experiment")):
             checks["protocol"] = bool(rv["protocols"]) and \
                 rv["protocol_pre_registered"]
     elif mode == "campana":
@@ -3280,7 +3523,8 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
         sv = security_view(db)
         if not hard_only or sv["scope"] or sv["confirmed"] \
                 or sv["pending"] or sv["uncertain"] \
-                or sv["disclosures"]:
+                or sv["disclosures"] or _has(
+                    "poc", "disclosure", "security-scope", "finding"):
             checks["alcance_autorizado"] = sv["scope"]
             checks["alcance_previo"] = sv["scope_before_findings"]
             checks["findings_con_verdict"] = \
@@ -3318,32 +3562,73 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
                     stamp is None
                     and is_lead(find_agent(db, e["author"]))):
                 return False
-            # Scope negado no aprueba (541/558): un token de
-            # despliegue con negacion/denegacion en su ventana
-            # (4 antes, 3 despues; ES/EN) no cuenta: 'no-prod',
-            # 'sin aprobacion para deploy', 'deploy denegado',
-            # 'not approved for deploy'...
+            # Scope negado no aprueba (541/558/597): la negacion/
+            # denegacion/espera en TODA la frase del scope cuenta
+            # ('no se autoriza en ningun caso el despliegue',
+            # 'prod: approval withheld', 'deploy on hold',
+            # 'despliegue aplazado'), no solo en una ventana.
+            # Unico FP evitado: negacion de OTRO objeto como
+            # adjunto ('sin staging, despliegue aprobado',
+            # 'deploy without downtime approved'): se retira el
+            # adjunto sin/no/without/not + objeto ajeno (que no
+            # sea despliegue ni aprobacion) antes de escanear.
             tokens = [tok for tok in re.split(
                 r"[^0-9a-zñ]+", _skeleton(str(m.get("scope") or "")))
                 if tok]
             deploy = {"prod", "production", "produccion", "deploy",
                       "deployment", "despliegue", "desplegar",
                       "release", "publicacion", "publicar",
-                      "lanzamiento"}
-            neg = {"no", "sin", "not", "never", "nunca", "jamas",
-                   "anti", "vetado", "vetada", "blocked", "denied",
-                   "forbidden", "banned"}
+                      "lanzamiento", "lanzar"}
+            if not any(tok in deploy for tok in tokens) and not (
+                    "go" in tokens and "live" in tokens):
+                return False
+            approval_words = {
+                "aprobacion", "aprobado", "aprobada", "aprobar",
+                "autorizacion", "autorizado", "autorizada",
+                "autorizar", "autoriza", "approval", "approved",
+                "approve", "authorization", "authorized",
+                "authorize", "permiso", "permitido", "permission",
+                "permitted"}
+            function_words = {
+                "se", "queda", "quedan", "hay", "es", "esta",
+                "estan", "fue", "sera", "ser", "el", "la", "los",
+                "las", "un", "una", "para", "por", "en", "de", "a",
+                "al", "del", "que", "mas", "ya", "todavia", "aun",
+                "ni", "o", "y", "the", "for", "to", "of", "in",
+                "on", "at", "yet", "still", "be", "is", "are",
+                "was", "were", "been", "have", "has", "had", "do",
+                "does", "did", "will", "would", "can", "could",
+                "should", "may", "might", "must", "shall", "go"}
+            kept, i = [], 0
+            while i < len(tokens):
+                if tokens[i] in ("sin", "without", "no", "not") \
+                        and i + 1 < len(tokens) \
+                        and tokens[i + 1] not in deploy \
+                        and tokens[i + 1] not in approval_words \
+                        and tokens[i + 1] not in function_words:
+                    i += 2  # adjunto de otro objeto: fuera
+                    continue
+                kept.append(tokens[i]); i += 1
+            denial = {"no", "sin", "not", "never", "nunca", "jamas",
+                      "ningun", "ninguna", "ninguno", "anti",
+                      "without", "non", "vetado", "vetada", "veto",
+                      "blocked", "denied", "forbidden", "banned",
+                      "withheld", "hold", "freeze", "frozen",
+                      "refused", "disallowed", "revoked",
+                      "postponed", "suspended", "pending",
+                      "awaiting", "espera", "esperando",
+                      "pendiente", "aplazado", "aplazada",
+                      "suspendido", "suspendida", "revocado",
+                      "revocada", "congelado", "congelada",
+                      "detenido", "detenida", "parado", "parada",
+                      "pausado", "pausada", "paused", "delayed",
+                      "retrasado", "retrasada", "delay"}
             stems = ("deneg", "rechaz", "cancel", "prohib", "negad",
-                     "bloque", "reject")
-            for i, tok in enumerate(tokens):
-                if tok not in deploy:
-                    continue
-                ventana = tokens[max(0, i - 4):i] + tokens[i + 1:i + 4]
-                if any(w in neg or w.startswith(stems)
-                       for w in ventana):
-                    continue
-                return True
-            return False
+                     "bloque", "reject", "refus", "revoc",
+                     "suspend", "aplaz", "pospon", "postpon",
+                     "vetad", "congel", "deten", "paus")
+            return not any(tok in denial or tok.startswith(stems)
+                           for tok in kept)
         approvals = [e for e in _vigente_events(db, "approval")
                      if _deploy_approval(e)]
         # Approval-request pendiente (556): sin approval del mismo
@@ -3354,8 +3639,9 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
             e for e in _vigente_events(db, "approval-request")
             if meta_of(e).get("scope") not in approval_scopes]
         if not hard_only or incidents or approvals \
-                or pending_requests \
-                or _vigente_events(db, "approval"):
+                or pending_requests or _has(
+                    "delivery", "approval", "approval-request",
+                    "incident"):
             checks["sin_incidentes_abiertos"] = all(
                 s != "open" for s in incidents.values())
             checks["aprobacion_vigente"] = bool(approvals)
@@ -3365,7 +3651,7 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
         pair = _measurement_pair(db, None)
         split = any(_clean_text(meta_of(e).get("split"), 5)
                     for e in _vigente_events(db))
-        if not hard_only or _vigente_events(db, "measurement"):
+        if not hard_only or _has("measurement") or split:
             checks["baseline_y_after"] = pair is not None
             checks["split_declarado"] = split
     # Integracion profunda: dos done con solape de archivos (glob
@@ -3384,8 +3670,7 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
                        for f1 in jlist(t1["files"])
                        for f2 in jlist(t2["files"])):
                     overlap_owners.update(
-                        norm_agent(t["owner"] or "")
-                        for t in (t1, t2) if t["owner"])
+                        t["owner"] for t in (t1, t2) if t["owner"])
         if overlap_owners:
             test_shas = {str(meta_of(e).get("sha", "")).casefold()
                          for e in _vigente_events(db, "test-result")
@@ -3394,8 +3679,8 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
                       if meta_of(e).get("state") == "merged"
                       and str(meta_of(e).get("merged_sha", ""))
                       .casefold() in test_shas
-                      and not (_chain_authors(db, e)
-                               & overlap_owners)]
+                      and not _authors_overlap(
+                          _chain_authors(db, e), overlap_owners)]
             checks["integracion_profunda"] = bool(merged)
     return checks
 
@@ -3796,13 +4081,21 @@ def cmd_agent(db, a):
     require_open_run(db, "registrar agentes")
     if a.status not in {"planned", "active"}:
         raise SystemExit("estado de agente invalido: planned | active")
-    if not norm_agent(a.name) or not _visible_text(a.role):
+    if not any(c.isalnum() for c in norm_agent(a.name)) \
+            or not _visible_text(a.role):
         raise SystemExit(
             "agente y rol con caracteres visibles obligatorios")
     validate_patterns(norm_topics(csv(a.topics)), "topic")
     validate_patterns(norm_files(csv(a.files)), "file")
     with write_txn(db):
         existing = find_agent(db, a.name)
+        if existing and existing["name"] != a.name.strip():
+            raise SystemExit(
+                f"agente {a.name.strip()!r} colisiona con el ya"
+                f" registrado {existing['name']!r} (misma identidad"
+                " normalizada por case/acentos/invisibles): usa el"
+                " nombre exacto registrado para re-registrarlo o"
+                " elige otro nombre; no se sobrescribe en silencio")
         name = existing["name"] if existing else a.name.strip()
         # Sin --topics/--files en re-registro: conservar, no borrar
         # en silencio. Limpiar es explicito: --clear-topics /
@@ -4324,20 +4617,24 @@ def _evidence_declares_failure(evidence):
            r"no se detectaron|no se encontraron|no se observo|"
            r"no se observaron|nunca hubo|jamas hubo|libre de|"
            r"no|zero|without|never|not|none|free of)")
-    t = re.sub(r"\b" + neg + r"\s+"
-               r"(?:fallos?|failures?|errores|errors?|failing|failed)\b",
+    noun = r"(?:fallos?|failures?|errores|error|errors|failing|failed)"
+    t = re.sub(r"\b" + neg + r"\s+(?:ningun\w*\s+)?" + noun + r"\b",
                " ", t)
-    t = re.sub(r"\b(?:ni|or|nor)\s+"
-               r"(?:fallos?|failures?|errores|errors?)\b", " ", t)
-    t = re.sub(r"\b(?:no|nunca|jamas|tampoco|never|not)\s+"
-               r"(?:fallaron|fallo|failed|failing)\b", " ", t)
-    t = re.sub(r"\b(?:fallos?|failures?|errores|errors?)\s+free\b",
+    t = re.sub(r"\b(?:ni|or|nor)\s+" + noun + r"\b", " ", t)
+    # 'no tests failed' / 'none failed' / 'did not fail' (600)
+    t = re.sub(r"\b(?:no|not|never|nunca|jamas|ningun\w*|none)\s+"
+               r"(?:tests?|pruebas?)\s+(?:failed|fallaron|failing)\b",
                " ", t)
-    # Negacion postpuesta (497/526): 'fallos: ninguno', 'errores
-    # cero', 'failures: none', 'failing: 0' (puntuacion = espacio).
-    t = re.sub(r"\b(?:fallos?|failures?|errores|errors?|failing|"
-               r"failed)\s+(?:ninguno|ninguna|ningun|cero|0|none|"
-               r"zero)\b", " ", t)
+    t = re.sub(r"\b(?:did|does|do)\s+not\s+(?:fail|failed)\b",
+               " ", t)
+    t = re.sub(r"\b(?:no|nunca|jamas|tampoco|never|not|none)\s+"
+               r"(?:fallaron|fallo|failed|failing|fail)\b", " ", t)
+    t = re.sub(r"\b" + noun + r"\s+free\b", " ", t)
+    # Negacion postpuesta (497/526/600): 'fallos: ninguno',
+    # 'failure count: 0', 'error count zero' (puntuacion = espacio).
+    t = re.sub(r"\b" + noun + r"\s+(?:(?:count|total|numero)\s+)?"
+               r"(?:(?:is|es)\s+)?"
+               r"(?:ninguno|ninguna|ningun|cero|0|none|zero)\b", " ", t)
     # Palabra completa, no substring: 'roto' dentro de 'protocolo'
     # y 'rota' dentro de 'rotacion' no declaran fallo (497).
     return any(re.search(r"\b" + re.escape(w) + r"\b", t)
@@ -4503,7 +4800,7 @@ def apply_verdict(db, seq, by, status, final_severity, reason,
                 raise SystemExit(
                     f"reject de {e['type']} ajeno: solo su autor"
                     f" ({e['author']}) o lider/coordinador")
-        elif norm_agent(by) in _chain_authors(db, e):
+        elif _in_chain(by, _chain_authors(db, e)):
             raise SystemExit(
                 f"verdict prohibido: {by} es autor (o de la cadena"
                 f" supersedes) del {e['type']} #{seq}; verifica otro"
@@ -4521,7 +4818,7 @@ def apply_verdict(db, seq, by, status, final_severity, reason,
                 and _norm_word(final_severity)
                 != prev.get("final_severity")) or (
                 status == "rejected"
-                and norm_agent(by) != norm_agent(prev["by"]))
+                and not _independence_same(by, prev["by"]))
             if changes and not _clean_text(evidence, 2):
                 raise SystemExit(
                     "re-verdict sobre veredicto terminal exige"
@@ -4533,7 +4830,7 @@ def apply_verdict(db, seq, by, status, final_severity, reason,
                 and sev_order[_norm_word(final_severity)]
                 < sev_order[prev["final_severity"]])
             if (status != prev["status"] or downgrade) and \
-                    norm_agent(by) == norm_agent(prev["by"]):
+                    _independence_same(by, prev["by"]):
                 raise SystemExit(
                     "re-verdict terminal (cambio de estado o bajada"
                     " de severidad) exige otro verificador distinto"
@@ -4611,7 +4908,7 @@ def cmd_answer(db, a):
     if q["status"] == "rejected" or q["seq"] in _superseded_seqs(db):
         raise SystemExit("pregunta rechazada/superada no se responde")
     author = canon_agent(db, a.author)
-    if norm_agent(author) in _chain_authors(db, q):
+    if _in_chain(author, _chain_authors(db, q)):
         raise SystemExit("auto-respuesta no cuenta: responde otro agente")
     out(publish(db, author, "note", a.text, severity="important",
                 confidence="verified", topics=jlist(q["topics"]),
@@ -4848,8 +5145,9 @@ def board_state(db):
         "open_questions": [dict(r) for r in _vigente_events(db, "question")
                            if not any(
                                n["seq"] not in _superseded_seqs(db)
-                               and norm_agent(n["author"]) not in
-                               _chain_authors(db, r)
+                               and not _in_chain(
+                                   n["author"],
+                                   _chain_authors(db, r))
                                and _clean_text(n["summary"], 2)
                                for n in db.execute(
                                    "SELECT * FROM events WHERE"
@@ -4940,39 +5238,63 @@ def audit_view(db):
 # una lista cerrada dejaba lavar sample_size/alpha/dataset o
 # allowed_techniques/max_targets tras ver resultados. Comparacion
 # via _meta_key.
-# Primer trabajo default-deny (538): CUALQUIER evento sustantivo
-# cuenta (note/blocker/phase0/approval/finding/tarea creada...),
-# con exenciones minimas explicitas: el propio protocol/scope
-# (artefactos de pre-registro) y mode-change (reclasificacion).
-# El registro de agentes no crea evento y no cuenta.
-_FIRST_WORK_EXEMPT = ("protocol", "security-scope", "mode-change")
+# Primer trabajo default-deny (538/594): CUALQUIER evento
+# sustantivo cuenta (note/blocker/phase0/approval/finding/tarea
+# creada...), con exenciones NO cruzadas: solo el propio tipo
+# (protocol para protocol, security-scope para scope) y el
+# mode-change que ENTRA en el modo del artefacto (a investigar
+# para protocol, a seguridad para scope). Un scope previo no
+# exime un protocol tardio ni al reves, y un mode-change que
+# sale y vuelve tampoco. El registro de agentes no crea evento.
+_PREREG_TARGET_MODE = {"protocol": "investigar",
+                       "security-scope": "seguridad"}
 
 
 def _pre_registered(db, vigente, type_):
-    """La version sustantiva vigente ya existia antes del primer
-    trabajo historico del run (eventos no exentos, rechazados y
-    superados incluidos, y tareas creadas). Enmienda tras el
-    trabajo que cambia cualquier campo pierde el pre-registro;
-    aclarar solo amendment_reason/date superior, o enmendar antes
-    del trabajo, lo conserva."""
+    """La version sustantiva vigente (summary/detail/evidence +
+    toda la meta, 594: el summary tambien es sustantivo) ya
+    existia antes del primer trabajo historico del run (eventos
+    no exentos, rechazados y superados incluidos, y tareas
+    creadas). Enmienda tras el trabajo que cambia cualquier
+    campo pierde el pre-registro; aclarar solo
+    amendment_reason/date superior, o enmendar antes del
+    trabajo, lo conserva."""
     run = current_run(db)
-    first_seq = min(
-        [e["seq"] for e in _current_events(
-            db, "type NOT IN (?,?,?)", _FIRST_WORK_EXEMPT)],
-        default=None)
+    target_mode = _PREREG_TARGET_MODE.get(type_)
+    work_seqs = []
+    for e in _current_events(db):
+        if e["type"] == type_:
+            continue
+        if e["type"] == "mode-change" and target_mode:
+            try:
+                to_mode, _lvl = _parse_mode_level(
+                    meta_of(e).get("to"), "mode-change to")
+            except SystemExit:
+                to_mode = None
+            if to_mode == target_mode:
+                continue
+        work_seqs.append(e["seq"])
+    first_seq = min(work_seqs, default=None)
     task_time = None
     if run:
         row = db.execute(
             "SELECT MIN(created_at) t FROM tasks WHERE run_id=?",
             (run["run_id"],)).fetchone()
         task_time = row["t"] if row else None
-    vigente_sub = _meta_key(meta_of(vigente), type_)
+
+    def substantive(e):
+        return (_skeleton(e["summary"] or ""),
+                _skeleton(e["detail"] or ""),
+                _skeleton(e["evidence"] or ""),
+                _meta_key(meta_of(e), type_))
+
+    vigente_sub = substantive(vigente)
     for e in _event_chain(db, vigente):
         if first_seq is not None and e["seq"] >= first_seq:
             continue
         if task_time is not None and not e["ts"] < task_time:
             continue
-        if _meta_key(meta_of(e), type_) == vigente_sub:
+        if substantive(e) == vigente_sub:
             return True
     return False
 
@@ -4988,7 +5310,8 @@ def research_view(db):
         # sea autor de la cadena de la pregunta ('ok' no responde).
         d["answered"] = any(
             r["seq"] not in superseded
-            and not (_chain_authors(db, r) & chain_authors)
+            and not _authors_overlap(_chain_authors(db, r),
+                                     chain_authors)
             and _clean_text(r["summary"], 2)
             for r in db.execute(
                 "SELECT * FROM events WHERE reply_to=? AND type='note'"
@@ -5172,13 +5495,13 @@ def security_view(db):
         f_row = db.execute("SELECT * FROM events WHERE seq=?",
                            (f["seq"],)).fetchone()
         f_authors = _chain_authors(db, f_row) if f_row else \
-            {norm_agent(f["author"])}
+            [f["author"]]
         def _poc_independiente(p, f_authors=f_authors):
             row = db.execute("SELECT * FROM events WHERE seq=?",
                              (p["seq"],)).fetchone()
-            autores = _chain_authors(db, row) if row else {
-                norm_agent(p["author"])}
-            return not (autores & f_authors)
+            autores = _chain_authors(db, row) if row else \
+                [p["author"]]
+            return not _authors_overlap(autores, f_authors)
         ok = [p for p in pocs
               if p["reply_to"] == f["seq"]
               and _poc_independiente(p)
@@ -6410,6 +6733,10 @@ def cmd_restore(db, a):
                         "backup actual incompleto: faltan tablas"
                         f" {miss_t} columnas {miss_c}; no se restaura"
                         " perdiendo datos en silencio")
+                if _norun_with_data(sdb):
+                    raise SystemExit(
+                        "backup sin fila run pero con datos: no se"
+                        " restaura huerfanando el run borrado")
             tdb = sqlite3.connect(tmp)
             try:
                 sdb.backup(tdb)

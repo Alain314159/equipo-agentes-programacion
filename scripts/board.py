@@ -2276,7 +2276,7 @@ def _subscriptions(db):
     return subs
 
 
-def _event_recipients(db, e, subs):
+def _event_recipients(db, e, subs, ignore_backfill_from=False):
     """Destinatarios que deberia tener un evento ya publicado, segun su
     routing registrado (meta._board) o, en legado, suscripciones.
     Solo agentes activos; el backfill respeta since_seq de cada
@@ -2297,7 +2297,8 @@ def _event_recipients(db, e, subs):
         return {r for r in base if isinstance(r, str)
                 and r in subs and r != e["author"]
                 and subs[r]["status"] == "active"
-                and e["seq"] > subs[r]["backfill_from"]}
+                and (ignore_backfill_from
+                     or e["seq"] > subs[r]["backfill_from"])}
     if e["severity"] == "info":
         return set()
     topics, files = jlist(e["topics"]), jlist(e["files"])
@@ -2305,7 +2306,8 @@ def _event_recipients(db, e, subs):
     for name, s in subs.items():
         if name == e["author"] or s["status"] != "active":
             continue
-        if e["seq"] <= s["backfill_from"]:
+        if e["seq"] <= s["backfill_from"] \
+                and not ignore_backfill_from:
             continue
         if not topics and not files:
             out.add(name)
@@ -2324,7 +2326,8 @@ def _event_recipients(db, e, subs):
     return out
 
 
-def _backfill_deliveries(db, only_agent=None):
+def _backfill_deliveries(db, only_agent=None,
+                         historical_unresolved=False):
     """Entregas que faltan SOLO del run vigente. Idempotente.
     Con only_agent (claim/agent/wait/reclaim) el trabajo es solo
     de ese agente: suscripciones filtradas, eventos desde su
@@ -2341,11 +2344,15 @@ def _backfill_deliveries(db, only_agent=None):
         subs = {only_agent: subs[only_agent]}
     superseded = _superseded_by_vigente(db, rid)
     floor = subs[only_agent]["backfill_from"] if only_agent else 0
+    # 577: agente nuevo no hereda deuda historica ya ack-eada por
+    # el equipo: de antes de su registro solo critical o
+    # important aun sin ack de nadie (salvo eso, desde registro).
+    query_floor = 0 if historical_unresolved else floor
     q = ("SELECT * FROM events WHERE status<>'rejected' AND seq>?"
          " AND (run_id IS NULL OR run_id=?)"
          " AND (severity IN ('important','critical')"
          " OR meta LIKE '%\"recipients\"%')")
-    params = [floor, rid]
+    params = [query_floor, rid]
     if only_agent:
         q += (" AND author<>? AND NOT EXISTS(SELECT 1 FROM deliveries d"
               " WHERE d.event_seq=events.seq AND d.recipient=?)")
@@ -2383,7 +2390,17 @@ def _backfill_deliveries(db, only_agent=None):
     for e in db.execute(q + " ORDER BY seq", params).fetchall():
         if e["seq"] in superseded:
             continue
-        for name in sorted(_event_recipients(db, e, subs)):
+        historical = historical_unresolved and e["seq"] <= floor
+        if historical and e["severity"] != "critical":
+            if e["severity"] != "important" or db.execute(
+                    "SELECT 1 FROM deliveries WHERE event_seq=?"
+                    " AND ack_at IS NOT NULL AND COALESCE"
+                    "(ack_impact,'') NOT IN"
+                    " ('rechazado','superado','bloqueado')"
+                    " LIMIT 1", (e["seq"],)).fetchone():
+                continue
+        for name in sorted(_event_recipients(
+                db, e, subs, ignore_backfill_from=historical)):
             if (e["seq"], name) in have:
                 continue
             cur = db.execute(
@@ -4205,6 +4222,33 @@ def _fanout(db, author, severity, topics, files, recipients):
     return delivered, routing, warnings
 
 
+def _piggyback_heartbeat(db, agent, run_id):
+    """572: liveness sin comando extra: publish/ack/claim del
+    dueno renuevan heartbeat y el lease (no caducado) de sus
+    tareas vivas + reservas de esas tareas, en la misma
+    transaccion. Identidad ya comprobada por el llamante (token
+    si hay hash). Lease caducado no resucita: claim/reclaim."""
+    db.execute("UPDATE agents SET heartbeat_at=? WHERE name=?"
+               " AND status='active'", (now(), agent))
+    live = [r[0] for r in db.execute(
+        "SELECT id FROM tasks WHERE owner=? AND run_id=?"
+        " AND status IN ('running','blocked','review')"
+        " AND (lease_expires_at IS NULL OR lease_expires_at>=?)",
+        (agent, run_id, now()))]
+    if live:
+        ph = ",".join("?" * len(live))
+        db.execute(
+            f"UPDATE tasks SET lease_expires_at=? WHERE id IN ({ph})",
+            (lease_until(), *live))
+        db.execute(
+            "UPDATE reservations SET expires_at=MAX(expires_at,?)"
+            f" WHERE owner=? AND task_id IN ({ph})"
+            " AND expires_at>=?",
+            (_plus_minutes(RESERVATION_TTL_MINUTES), agent,
+             *live, now()))
+    return live
+
+
 def publish(db, author, type_, summary, severity="info",
             confidence="suspected", detail="", evidence="", topics=None,
             files=None, task_id=None, recipients=None, supersedes=None,
@@ -4272,6 +4316,24 @@ def publish(db, author, type_, summary, severity="info",
                          for r in (recipients or []) if str(r).strip()})
     if task_id:
         task_id = require_task_run(db, task_id, run)["id"]
+    # 573: herencia task/files desde la unica tarea viva del
+    # autor si no se pasa --task (73-100% eventos sin task).
+    # Con varias vivas no se adivina: aviso en el resultado.
+    inherited_task = False
+    ambiguous_live = []
+    if not task_id:
+        live = db.execute(
+            "SELECT id,files FROM tasks WHERE owner=? AND run_id=?"
+            " AND status IN ('running','blocked','review')"
+            " ORDER BY id", (author, run["run_id"])).fetchall()
+        if len(live) == 1:
+            task_id = live[0]["id"]
+            inherited_task = True
+            if not files:
+                files = norm_files(jlist(live[0]["files"]))
+                validate_patterns(files, "file")
+        elif len(live) > 1:
+            ambiguous_live = [r["id"] for r in live]
     reply_event = None
     if reply_to is not None:
         reply_event = require_event(db, reply_to, "reply-to")
@@ -4502,11 +4564,13 @@ def publish(db, author, type_, summary, severity="info",
             approval_stamp = {**approval_stamp, "sha256": fp}
         delivered, routing, warnings = _fanout(
             db, author, severity, topics, files, recipients)
+        _piggyback_heartbeat(db, author, run["run_id"])
         stored_meta = dict(meta)
         stored_meta["_board"] = {
             "routing": routing, "recipients": recipients or None,
             "delivered_to": delivered,
-            "author_lead": bool(is_lead(author_row))}
+            "author_lead": bool(is_lead(author_row)),
+            **({"inherited_task": True} if inherited_task else {})}
         if approval_stamp is not None:
             stored_meta["_board"]["approval_object"] = approval_stamp
         cur = db.execute(
@@ -4555,7 +4619,13 @@ def publish(db, author, type_, summary, severity="info",
         db.execute("UPDATE run SET reconciled_seq=? WHERE id=1", (seq,))
     result = {"seq": seq, "delivered_to": delivered, "severity": severity,
               "status": status, "meta": meta, "routing": routing,
+              "task_id": task_id, "inherited_task": inherited_task,
               "run_id": run["run_id"]}
+    if ambiguous_live:
+        warnings.append(
+            f"publish sin --task con {len(ambiguous_live)} tareas"
+            f" vivas {ambiguous_live}: evento sin tarea (pasa"
+            " --task para trazabilidad)")
     if severity in ("important", "critical") and not delivered:
         warnings.append(
             "evento important/critical sin destinatarios: nadie activo"
@@ -5571,8 +5641,11 @@ def _cost_coverage(db, run):
         " AND agent IS NOT NULL"
         " AND (input_tokens+output_tokens>0 OR cost_usd>0)",
         (rid,))} if rid else set()
-    declared = sum(1 for t in done
-                   if (t["cost_unknown_reason"] or "").strip())
+    # 633: declared NO doble-cuenta tareas que ya tienen usage:
+    # declared = done sin usage pero con motivo; with+declared
+    # nunca supera tasks_done.
+    declared = sum(1 for t in done if t["id"] not in with_usage
+                   and (t["cost_unknown_reason"] or "").strip())
     covered = sum(1 for t in done if t["id"] in with_usage)
     return {
         "tasks_done": len(done),
@@ -5580,6 +5653,10 @@ def _cost_coverage(db, run):
         "tasks_pct": (round(covered / len(done) * 100, 1)
                       if done else None),
         "tasks_cost_unknown_declared": declared,
+        "tasks_covered_or_declared": covered + declared,
+        "tasks_covered_or_declared_pct": (
+            round((covered + declared) / len(done) * 100, 1)
+            if done else None),
         "tasks_without_cost_or_reason": sum(
             1 for t in done if t["id"] not in with_usage
             and not (t["cost_unknown_reason"] or "").strip()),
@@ -5900,7 +5977,45 @@ def cmd_close(db, a):
              now(), a.errors_before, a.errors_after,
              1 if close_cost else 0, cost_reason, cost_reason,
              json.dumps(history)))
+        # 575: reconciliacion de agentes al cerrar: sin tareas
+        # vivas pasan a done (lider incluido: ya no queda active
+        # tras success); con tareas vivas quedan active y se
+        # declaran, nunca success silencioso con 90/90 active.
+        live_owners = {r[0] for r in db.execute(
+            "SELECT DISTINCT owner FROM tasks WHERE run_id=?"
+            " AND owner IS NOT NULL AND status IN"
+            " ('running','blocked','review')", (run["run_id"],))}
+        reconciled = [r[0] for r in db.execute(
+            "SELECT name FROM agents WHERE status IN"
+            " ('active','planned') ORDER BY name")
+            if r[0] not in live_owners]
+        if reconciled:
+            db.executemany(
+                "UPDATE agents SET status='done',"
+                "backfill_from_seq=(SELECT COALESCE(MAX(seq),0)"
+                " FROM events) WHERE name=?",
+                [(n,) for n in reconciled])
+        still_active = sorted(live_owners)
         run = current_run(db)
+        coverage = _cost_coverage(db, run)
+        if coverage["tasks_done"] and (
+                coverage["tasks_without_cost_or_reason"]
+                or (coverage["tasks_pct"] or 0) < 100):
+            # 633: total de close sin atribucion a tarea no lava
+            # la cobertura: queda declarada en el resultado (y
+            # advisory en verify/next-actions), no verde silencioso.
+            aviso_cov = (
+                "cobertura de coste por tarea "
+                f"{coverage['tasks_pct']}% "
+                f"({coverage['tasks_with_usage']}/"
+                f"{coverage['tasks_done']} con usage, "
+                f"{coverage['tasks_cost_unknown_declared']}"
+                " declarado desconocido, "
+                f"{coverage['tasks_without_cost_or_reason']}"
+                " sin coste ni motivo): el total de close no"
+                " atribuye coste a tareas")
+            cost_warning = (cost_warning + "; " + aviso_cov
+                            if cost_warning else aviso_cov)
         result = {"ok": True, "mode": run["mode"], "level": run["level"],
                   "run_id": run["run_id"], "outcome": a.outcome,
                   "reason": run["outcome_reason"],
@@ -5914,8 +6029,21 @@ def cmd_close(db, a):
                   **({"cost_warning": cost_warning}
                      if cost_warning else {}),
                   "cost_unknown_reason": run["cost_unknown_reason"],
+                  "cost_coverage": coverage,
+                  "agents_reconciled_done": reconciled,
+                  "agents_still_active": still_active,
                   "report_seq": report_seq,
                   "close_history": history}
+    # 575/578: backup automatico + registro longitudinal tras el
+    # commit (un fallo aqui no deshace el cierre: se declara).
+    try:
+        result["backup"] = _auto_backup(db, "close")
+    except Exception as e:  # noqa: BLE001 - declarado, no silencioso
+        result["backup_error"] = str(e)[:500]
+    try:
+        result["longitudinal_log"] = _append_runs_log(db, result)
+    except Exception as e:  # noqa: BLE001
+        result["longitudinal_error"] = str(e)[:500]
     out(result)
 
 
@@ -6177,9 +6305,23 @@ def cmd_agent(db, a):
             if existing and not (by and _is_leader_name(db, by)):
                 raise SystemExit("acunar token sobre agente legado"
                                  " exige --by <lider>")
+            if existing and by:
+                _check_agent_token(db, by,
+                                   getattr(a, "by_token", None))
             if getattr(a, "mint_token", False):
                 minted = secrets.token_hex(32)
                 token_hash = _hash_agent_token(minted)
+        elif existing is None and by \
+                and norm_agent(by) != norm_agent(name) \
+                and _is_leader_name(db, by):
+            # 571 camino manual: el coordinador registra a cada
+            # agente con --by <lider> y la pizarra acuna su token,
+            # entregado una sola vez en esta salida para pasarlo
+            # solo en su prompt/brief. Sin launch ya no nace
+            # tokenless en silencio; legado existente no se toca.
+            _check_agent_token(db, by, getattr(a, "by_token", None))
+            minted = secrets.token_hex(32)
+            token_hash = _hash_agent_token(minted)
         elif has_hash:
             # Cambiar rol/estado de un agente con token exige su
             # token o un lider autenticado.
@@ -6242,8 +6384,9 @@ def cmd_agent(db, a):
                 " registrado (identidad local sin credencial)")
         db.execute(
             "INSERT INTO agents(name,role,topics,files,status,"
-            "heartbeat_at,created_at,token_hash)"
-            " VALUES(?,?,?,?,?,?,?,?)"
+            "heartbeat_at,created_at,token_hash,backfill_from_seq)"
+            " VALUES(?,?,?,?,?,?,?,?,"
+            "(SELECT COALESCE(MAX(seq),0) FROM events))"
             " ON CONFLICT(name) DO UPDATE SET role=excluded.role,"
             " topics=excluded.topics, files=excluded.files,"
             " status=excluded.status,"
@@ -6254,8 +6397,16 @@ def cmd_agent(db, a):
              a.status, now(), now(), token_hash))
         _set_subscriptions(db, name, topics, files,
                            new_agent=existing is None)
-        backfilled = _backfill_deliveries(db, only_agent=name) \
+        backfilled = _backfill_deliveries(
+            db, only_agent=name,
+            historical_unresolved=existing is None) \
             if a.status == "active" else 0
+    if existing is None and not token_hash:
+        warnings.append(
+            "agente nuevo sin token: registralo con --by <lider>"
+            " (acuna y entrega una vez) o --mint-token; sin token"
+            " la identidad es etiqueta y next-actions lo marca"
+            " agente-sin-token")
     result = {"ok": True, "agent": name, "status": a.status,
               "topics": topics, "files": files, "backfilled": backfilled}
     if minted:
@@ -6299,7 +6450,9 @@ def cmd_agent_status(db, a):
         else:
             db.execute("UPDATE agents SET status=?,heartbeat_at=?"
                        " WHERE name=?", (a.status, now(), name))
-        backfilled = _backfill_deliveries(db, only_agent=name) \
+        backfilled = _backfill_deliveries(
+            db, only_agent=name,
+            historical_unresolved=row["status"] == "planned") \
             if a.status == "active" else 0
         running = [r[0] for r in db.execute(
             "SELECT id FROM tasks WHERE owner=? AND status IN"
@@ -6636,7 +6789,7 @@ def cmd_claim(db, a):
         new_status = status if status in ("blocked", "review") \
             else "running"
         cur = db.execute(
-            "UPDATE tasks SET owner=?,status=?,started_at=?,"
+            "UPDATE tasks SET owner=?,status=?,started_at=COALESCE(started_at,?),"
             "lease_expires_at=?,lease_token=?,finished_at=NULL"
             " WHERE id=? AND status=?",
             (agent, new_status, now(), lease_until(), token,
@@ -7019,7 +7172,8 @@ def cmd_task_status(db, a):
             token = new_token()
             cur = db.execute(
                 "UPDATE tasks SET status='running',"
-                "reopens=reopens+?,started_at=?,lease_expires_at=?,"
+                "reopens=reopens+?,started_at=COALESCE(started_at,?),"
+                "lease_expires_at=?,"
                 "lease_token=?,finished_at=NULL WHERE id=? AND owner=?"
                 " AND lease_token IS ? AND status=?",
                 (reopen, now(), lease_until(), token, a.task, owner,
@@ -7322,7 +7476,7 @@ def cmd_reclaim(db, a):
                 released += _release_task_reservations(
                     db, task["owner"], task["id"])
                 cur = db.execute(
-                    "UPDATE tasks SET owner=?,started_at=?,"
+                    "UPDATE tasks SET owner=?,started_at=COALESCE(started_at,?),"
                     "lease_expires_at=?,lease_token=?"
                     " WHERE id=? AND lease_token IS ?",
                     (by, now(), lease_until(), token, task["id"],
@@ -7427,6 +7581,7 @@ def cmd_ack(db, a):
         if not cur.rowcount:
             raise SystemExit(
                 f"sin entrega pendiente de #{a.seq} para {agent}")
+        _piggyback_heartbeat(db, agent, run_now["run_id"])
     out({"ok": True, "acked": cur.rowcount})
 
 
@@ -9117,9 +9272,13 @@ def cmd_next_actions(db, a):
                                       " registra con cost (incremento,"
                                       " --idempotency-key) o declara el"
                                       " total/motivo al cerrar"})
-    if run and not run["finished_at"]:
+    if run:
+        # 633: tambien tras close (advisory visible en verify):
+        # total sin atribucion no deja tasks_pct 0 en silencio.
         cov = _cost_coverage(db, run)
-        if cov["tasks_without_cost_or_reason"]:
+        if cov["tasks_without_cost_or_reason"] or (
+                run["finished_at"] and cov["tasks_done"]
+                and (cov["tasks_pct"] or 0) < 100):
             actions.append({
                 "action": "coste-cobertura-parcial",
                 "tasks_done": cov["tasks_done"],
@@ -9138,6 +9297,36 @@ def cmd_next_actions(db, a):
         actions.append({"action": "impuesto-coordinacion",
                         "deliveries": n_del, "tasks": n_tasks,
                         "deliveries_per_task": round(n_del / n_tasks, 2)})
+    # 573/571: agente activo sin tarea viva y agente sin token
+    # visibles (advisory en verify, no bloquean cierre legitimo:
+    # coordinador sin tarea y pizarra legada siguen valiendo).
+    if run and not run["finished_at"]:
+        live_owners = {t["owner"] for t in tasks
+                       if t["status"] in ("running", "blocked",
+                                          "review") and t["owner"]}
+        sin_token = []
+        for r in db.execute(
+                "SELECT name,role,status,token_hash FROM agents"
+                " ORDER BY name"):
+            if r["status"] == "active" \
+                    and r["name"] not in live_owners \
+                    and not is_lead(r):
+                actions.append({
+                    "action": "agente-sin-tarea", "agent": r["name"],
+                    "detail": "activo sin tarea viva: reclama una"
+                              " tarea, pasa a planned/done o el"
+                              " coordinador lo reasigna"})
+            if r["status"] in ("active", "planned") \
+                    and not r["token_hash"]:
+                sin_token.append(r["name"])
+        if sin_token:
+            actions.append({
+                "action": "agente-sin-token",
+                "agents": sin_token[:cap], "count": len(sin_token),
+                "detail": "sin token: identidad etiqueta; el"
+                          " lider acuna con agent --by <lider>"
+                          " al registrar o"
+                          " --mint-token/--rotate-token"})
     actions.extend(stuck_actions(db))
     counts, capped = {}, []
     for act in actions:
@@ -9263,12 +9452,21 @@ def cmd_cost(db, a):
                 " AND idempotency_key=?",
                 (run["run_id"], key)).fetchone()
             if prev:
+                # 631: la clave tambien ata agent/model/phase:
+                # misma session con otro agente no es duplicate
+                # silencioso que pierde su usage, es error.
                 same = (prev["input_tokens"] == a.input_tokens
                         and prev["output_tokens"] == a.output_tokens
                         and prev["cost_usd"] == a.usd
                         and (prev["task_id"] or None) == task_id
                         and _norm_word(prev["provider"] or "")
-                        == provider)
+                        == provider
+                        and norm_agent(prev["agent"] or "")
+                        == norm_agent(agent or "")
+                        and _norm_word(prev["model"] or "")
+                        == (model or "")
+                        and _norm_word(prev["phase"] or "")
+                        == (phase or ""))
                 if not same:
                     raise SystemExit(
                         f"--idempotency-key {key!r} ya usada en este"
@@ -9688,8 +9886,8 @@ def _cleanup_tmp(tmp):
         os.unlink(_marker_path(tmp))
 
 
-def cmd_backup(db, a):
-    dest = os.path.expanduser(a.path)
+def _backup_to(db, dest, force=False):
+    dest = os.path.expanduser(dest)
     if not dest:
         raise SystemExit("backup destino vacio")
     if os.path.isdir(dest):
@@ -9708,7 +9906,7 @@ def cmd_backup(db, a):
                 raise SystemExit(
                     f"backup destino es la propia pizarra o su"
                     f" sidecar/marcador: {dest}; elige otro archivo")
-    if os.path.lexists(dest) and not a.force:
+    if os.path.lexists(dest) and not force:
         raise SystemExit(f"backup ya existe: {dest} (usa --force)")
     result = _integrity(db)
     if not result["ok"]:
@@ -9736,7 +9934,7 @@ def cmd_backup(db, a):
                 f"backup generado no pasa integridad: {tresult}")
         with open(tmp, "rb") as f:
             digest = hashlib.sha256(f.read()).hexdigest()
-        if a.force:
+        if force:
             os.replace(tmp, dest)
         else:
             # Publicacion sin pisar: si el destino aparecio durante
@@ -9755,8 +9953,63 @@ def cmd_backup(db, a):
         raise SystemExit(f"backup no puede escribir en {dest}: {e}")
     finally:
         _cleanup_tmp(tmp)
-    out({"ok": True, "backup": dest, "sha256": digest,
-         "bytes": os.path.getsize(dest), "counts": tresult["counts"]})
+    return {"ok": True, "backup": dest, "sha256": digest,
+            "bytes": os.path.getsize(dest),
+            "counts": tresult["counts"]}
+
+
+def cmd_backup(db, a):
+    out(_backup_to(db, a.path, a.force))
+
+
+def _auto_backup(db, kind):
+    """575: backup automatico junto a la pizarra
+    (<db>.bak-auto-<kind>-<ts>-<hex>) con rotacion de los 3
+    ultimos .bak-auto-* de esa db. Sin ruta de db (memoria)
+    devuelve None declarado, no inventa destino."""
+    db_path = getattr(db, "db_path", None)
+    if not db_path or db_path == ":memory:":
+        return None
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    dest = (f"{db_path}.bak-auto-{kind}-{stamp}-"
+            f"{secrets.token_hex(3)}")
+    info = _backup_to(db, dest)
+    import glob as _glob
+    autos = sorted(_glob.glob(db_path + ".bak-auto-*"),
+                   key=lambda f: os.path.getmtime(f)
+                   if os.path.exists(f) else 0)
+    for old in autos[:-3]:
+        with contextlib.suppress(OSError):
+            os.unlink(old)
+    return info["backup"]
+
+
+def _append_runs_log(db, result):
+    """578: registro longitudinal runs.jsonl junto a la pizarra:
+    una linea por cierre (re-cierre incluido, marcado en
+    close_history) con outcome/cobertura/reconciliacion/backup,
+    para serie entre runs sin depender de cada .db."""
+    db_path = getattr(db, "db_path", None)
+    if not db_path or db_path == ":memory:":
+        return None
+    path = os.path.join(os.path.dirname(os.path.abspath(db_path)),
+                        "runs.jsonl")
+    line = {"ts": now(), "db": os.path.basename(db_path),
+            "run_id": result.get("run_id"),
+            "mode": result.get("mode"),
+            "level": result.get("level"),
+            "outcome": result.get("outcome"),
+            "finished_at": result.get("finished_at"),
+            "cost_known": result.get("cost_known"),
+            "cost_coverage": result.get("cost_coverage"),
+            "agents_reconciled_done":
+                result.get("agents_reconciled_done"),
+            "agents_still_active":
+                result.get("agents_still_active"),
+            "backup": result.get("backup")}
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(line, ensure_ascii=False) + "\n")
+    return path
 
 
 def _stat_fingerprint(path):

@@ -5,8 +5,15 @@
 Solo si hay >=2 frentes. Hechos, no pensamientos; severidad disciplinada
 (critical interrumpe, important cambia trabajo ajeno, resto info).
 
-**Identidad: residual declarado, sin autenticacion.** La pizarra es
-local y el nombre de agente es una etiqueta, no una credencial: quien
+**Identidad: token por agente si lo tiene; sin token, el
+nombre es etiqueta, no una credencial.**
+Launch acuña token por agente (brief 0600, `ENJAMBRE_AGENT_TOKEN`);
+en el camino manual el coordinador se registra con `--mint-token`
+y registra a cada agente con `--by <lider> --by-token <token>`
+(acuña y entrega una vez, solo para su prompt). Board exige el
+token si el agente tiene hash; legado sin hash sigue como antes
+y sale en `next-actions` como `agente-sin-token`. Residual: la
+pizarra es local y quien
 tenga shell/CLI con el mismo uid puede actuar con cualquier nombre
 registrado. Las puertas de lider/independencia/ack son integridad de
 proceso frente a agentes que usan la CLI, no seguridad frente a un

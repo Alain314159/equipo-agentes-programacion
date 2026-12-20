@@ -108,7 +108,7 @@ class PrivacyBlocked(Exception):
     """Bloqueo de privacidad: nada salio a ningun modelo."""
 
 
-# --- Escaner comun (ronda 3, seq 350-352) ---------------------------
+# --- Escaner comun (ronda 4, seq 455) -------------------------------
 # gemini_worker y pr_review llevan ESTE MISMO bloque duplicado a
 # proposito: son scripts que se copian sueltos y un import entre
 # hermanos romperia la ejecucion suelta. La asimetria entre ambos
@@ -129,7 +129,8 @@ _SECRET_PATTERNS = [
         r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b"
         r"|\bwhsec_[A-Za-z0-9]{16,}\b")),
     ("clave-api", re.compile(
-        r"\bsk-(?:proj-|ant-|live-)?[A-Za-z0-9_-]{20,}\b")),
+        r"\bsk-(?:proj-|ant-|live-)?[A-Za-z0-9_-]{20,}\b"
+        r"|\bgsk_[A-Za-z0-9]{20,}\b|\bxai-[A-Za-z0-9]{20,}\b")),
     ("clave-sendgrid", re.compile(
         r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b")),
     ("token-npm", re.compile(r"\bnpm_[A-Za-z0-9]{20,}\b")),
@@ -137,7 +138,9 @@ _SECRET_PATTERNS = [
     ("token-docker", re.compile(r"\bdckr_pat_[A-Za-z0-9_-]{16,}\b")),
     ("clave-api-google", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
     ("clave-aws", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
-    ("token-slack", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
+    ("token-slack", re.compile(
+        r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"
+        r"|\bxapp-[A-Za-z0-9-]{10,}\b")),
     # Telegram bot: <id numerico>:<35 caracteres>.
     ("token-telegram", re.compile(
         r"(?<![\w:])\d{8,10}:[A-Za-z0-9_-]{30,}(?![\w-])")),
@@ -146,9 +149,24 @@ _SECRET_PATTERNS = [
     ("token-supabase", re.compile(
         r"\b(?:sbp|sb_secret)_[A-Za-z0-9]{20,}\b")),
     ("token-digitalocean", re.compile(r"\bdop_v1_[a-f0-9]{32,}\b")),
-    ("token-shopify", re.compile(r"\bshpat_[a-fA-F0-9]{20,}\b")),
+    ("token-shopify", re.compile(
+        r"\b(?:shpat|shpss|shppa|shpca)_[a-fA-F0-9]{20,}\b")),
     ("token-linear", re.compile(r"\blin_api_[A-Za-z0-9]{20,}\b")),
     ("clave-age", re.compile(r"\bAGE-SECRET-KEY-1[0-9A-Z]{20,}\b")),
+    # Twilio API key (SK+32hex; el SID AC+32hex es identificador),
+    # Mailgun (key-+32hex; pubkey- es publica y no casa) y bot de
+    # Discord (id.timestamp.hmac; tambien mfa.).
+    ("token-twilio", re.compile(r"\bSK[0-9a-f]{32}\b")),
+    ("clave-mailgun", re.compile(
+        r"\bkey-[0-9a-f]{32}(?:-[0-9a-f]{8}-[0-9a-f]{8})?\b")),
+    ("token-discord", re.compile(
+        r"\b(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{24,}\."
+        r"[A-Za-z0-9_-]{6}\.(?=[A-Za-z0-9_-]*\d)"
+        r"[A-Za-z0-9_-]{27,}\b|\bmfa\.[A-Za-z0-9_-]{60,}\b")),
+    # Telefono en enlace de WhatsApp: wa.me/<numero> es PII sola.
+    ("telefono-sensible", re.compile(
+        r"(?i)\bwa\.me/(\+?\d{8,15})\b"
+        r"|whatsapp\.com/send\?phone=(\+?\d{8,15})")),
     ("webhook", re.compile(
         r"(?i)https?://hooks\.slack\.com/services/"
         r"([A-Za-z0-9/._~-]{10,})"
@@ -166,6 +184,8 @@ _SECRET_PATTERNS = [
         r"[A-Za-z0-9._~%+/=-]{20,})")),
     ("token-url", re.compile(
         r"(?i)[?&](?:access_token|refresh_token|api[_-]?key|apikey|"
+        r"api[_-]?token|auth[_-]?token|session[_-]?id|"
+        r"access[_-]?key|private[_-]?key|"
         r"client_secret|secret|token|password|passwd|auth|key|"
         r"signature|sig)=([^&\s\"\'<>]{4,})")),
     ("cookie", re.compile(
@@ -173,7 +193,11 @@ _SECRET_PATTERNS = [
         r"([A-Za-z0-9._~+/=-]{12,})")),
     ("jwt", re.compile(
         r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\."
-        r"[A-Za-z0-9_-]{5,}\b")),
+        r"[A-Za-z0-9_-]{5,}\b"
+        # alg=none: firma vacia o casi, pero cabecera y payload
+        # son JSON base64 (eyJ...); el punto final es del token.
+        r"|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\."
+        r"(?:[A-Za-z0-9_-]{2,})?(?![A-Za-z0-9_-])")),
     ("bearer", re.compile(r"(?i)\bBearer\s+([A-Za-z0-9._~+/=-]{12,})")),
     ("autorizacion", re.compile(
         r"(?i)\bauthorization\s*:\s*(?:bearer|token|basic)\s+"
@@ -184,7 +208,9 @@ _SECRET_PATTERNS = [
     # mes en palabra: "nacio el 12 de marzo de 1990").
     ("fecha-nacimiento", re.compile(
         r"(?i)\b(?:nacido|nacida|nacimiento|fecha de nacimiento|"
-        r"naci[oó]|date of birth|born|dob)\b[^\n]{0,24}?"
+        r"fecha_de_nacimiento|cumpleanos|cumpleaños|"
+        r"naci[oó]|date of birth|date-of-birth|birthdate|"
+        r"birth_date|birthday|born|dob)\b[^\n]{0,24}?"
         r"(\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{2,4}"
         r"|\d{1,2}\s+de\s+(?:enero|febrero|marzo|abril|mayo|junio|"
         r"julio|agosto|septiembre|setiembre|octubre|noviembre|"
@@ -228,7 +254,7 @@ _ASSIGN_RE = re.compile(
     r"(?:\"(?P<dq>[^\"\n]{0,500})\""
     r"|\'(?P<sq>[^\'\n]{0,500})\'"
     r"|`(?P<bq>[^`\n]{0,500})`"
-    r"|(?P<uq>[^\s,;)\]}<>]{1,500}))")
+    r"|(?P<uq>(?![{\[])[^\s,;)\]}<>]{1,500}))")
 # Declaracion con tipo: val password: String = "secreto" (el valor
 # tras el tipo tambien es asignacion del nombre sensible).
 _TYPED_ASSIGN_RE = re.compile(
@@ -236,19 +262,59 @@ _TYPED_ASSIGN_RE = re.compile(
     r"[A-Za-z_][\w<>\[\]?., ]{0,60}?\s*=\s*\(?\s*"
     r"(?:\"(?P<dq>[^\"\n]{0,500})\""
     r"|\'(?P<sq>[^\'\n]{0,500})\'"
-    r"|(?P<uq>[^\s,;)\]}<>]{1,500}))")
+    r"|(?P<uq>(?![{\[])[^\s,;)\]}<>]{1,500}))")
+# XML: la etiqueta se captura entera (api-token, client-secret,
+# secretKey, access-code) y la sensibilidad la decide
+# _sensitive_name por segmentos, igual que en asignaciones.
 _XML_SECRET_RE = re.compile(
-    r"(?i)<(password|passwd|pass|contrasena|contraseña|clave|"
-    r"secreto|secret|token|api[_-]?key|private[_-]?key|session|"
-    r"credencial|credential|pin|cvv|cvc|otp)(?:\s[^>]*)?>"
-    r"([^<]{3,})</\1>")
+    r"<([A-Za-z][\w.-]*)(?:\s[^>]*)?>([^<]{3,})</\1>", re.I)
+# Asignacion por corchete: config["password"] = "...",
+# os.environ['API_TOKEN'] = '...', headers["Authorization"] = ...
+_BRACKET_ASSIGN_RE = re.compile(
+    r"\[\s*(?P<q>[\"'])(?P<name>[A-Za-z_][\w .-]{0,79}?)"
+    r"(?P=q)\s*\]\s*(?P<sep>:=|=>|\+=|=)\s*\(?\s*"
+    r"(?:\"(?P<dq>[^\"\n]{0,500})\""
+    r"|\'(?P<sq>[^\'\n]{0,500})\'"
+    r"|`(?P<bq>[^`\n]{0,500})`"
+    r"|(?P<uq>[^\s,;)\]}<>]{1,500}))")
+# Llamada con nombre sensible literal y valor literal:
+# config.setdefault("password", "..."), os.putenv("API_TOKEN",
+# "...") y el default de getenv/environ.get/config.get, que es
+# un secreto de reserva escrito en el codigo.
+_CALL_ASSIGN_RE = re.compile(
+    r"(?<![\w.])(?:[A-Za-z_][\w.]*\s*\.\s*)?"
+    r"(?:setdefault|putenv|setenv|getenv|get)\s*\(\s*"
+    r"(?P<q>[\"'])(?P<name>[A-Za-z_][\w .-]{0,79}?)(?P=q)"
+    r"\s*,\s*\(?\s*"
+    r"(?:\"(?P<dq>[^\"\n]{0,500})\""
+    r"|\'(?P<sq>[^\'\n]{0,500})\'"
+    r"|`(?P<bq>[^`\n]{0,500})`"
+    r"|(?P<uq>[^\s,;)\]}<>]{1,500}))")
+# Atributo key/name + value (.NET appSettings, JSON name/value):
+# <add key="password" value="..."/> en cualquier orden.
+_ATTR_KEY_VALUE_RE = re.compile(
+    r"\b[\"']?(?:key|name)[\"']?\s*[:=]\s*(?P<q>[\"'])"
+    r"(?P<name>[A-Za-z_][\w .-]{0,79}?)(?P=q)"
+    r"[^>\n]{0,80}?\b[\"']?value[\"']?\s*[:=]\s*"
+    r"(?:\"(?P<dq>[^\"\n]{0,500})\""
+    r"|\'(?P<sq>[^\'\n]{0,500})\')")
+_ATTR_VALUE_KEY_RE = re.compile(
+    r"\b[\"']?value[\"']?\s*[:=]\s*"
+    r"(?:\"(?P<dq>[^\"\n]{0,500})\""
+    r"|\'(?P<sq>[^\'\n]{0,500})\')"
+    r"[^>\n]{0,80}?\b[\"']?(?:key|name)[\"']?\s*[:=]\s*(?P<q>[\"'])"
+    r"(?P<name>[A-Za-z_][\w .-]{0,79}?)(?P=q)")
 # Prosa ES/EN: "mi contrasena es <valor>", "the password is
 # <valor>". El valor se valida en _scan_spans (placeholder y
 # adjetivos comunes no bloquean).
 _PROSA_SECRET_RE = re.compile(
-    r"(?i)\b(?:mi|la|el|su|tu|the|my|your)?\s*"
+    r"(?i)(?:\b(?:mi|la|el|su|tu|the|my|your)\s+"
     r"(contraseña|contrasena|clave|secreto|password|passwd|"
-    r"passcode|pin|cvv|cvc|otp|token)\s+(?:es|is)\s+[:=]?\s*"
+    r"passcode|pin|cvv|cvc|otp|token)"
+    r"(\s+(?:es|is)\s+[:=]?\s*|\s+[-–—]\s+|\s+)"
+    r"|\b(contraseña|contrasena|clave|secreto|password|passwd|"
+    r"passcode|pin|cvv|cvc|otp|token)"
+    r"(\s+(?:es|is)\s+[:=]?\s*|\s+[-–—]\s+))"
     r"[\"']?([^\s\"',;]{3,})")
 _PROSA_NO_VALOR = {
     "required", "empty", "invalid", "incorrect", "correct",
@@ -260,13 +326,19 @@ _PROSA_NO_VALOR = {
     "personal", "privada", "privado", "unica", "única", "nueva",
     "nuevo", "antigua", "antiguo", "debil", "débil", "fuerte",
     "corta", "corto", "larga", "largo", "oculta", "oculto",
+    "length", "policy", "field", "label", "reset", "change",
+    "expiry", "visibility", "strength", "requirements",
+    "requirement", "format", "error", "message", "help",
+    "longitud", "politica", "política", "campo", "etiqueta",
+    "formato", "ayuda", "requisitos", "actual", "nueva",
 }
 _SENSITIVE_SEGMENTS = {
     "password", "passwd", "pass", "passcode", "pwd", "passphrase",
     "contrasena", "contraseña", "secret", "secreto", "token",
     "apikey", "credential", "credentials", "credencial",
-    "credenciales", "private", "auth", "session", "cookie", "key",
-    "clave", "pin", "cvv",
+    "credenciales", "private", "privada", "privado", "auth",
+    "authorization", "session", "cookie", "key", "clave", "llave",
+    "pin", "cvv",
     "cvc", "otp", "pasaporte", "passport", "ssn", "dni", "nie",
 }
 _SENSITIVE_COMPOUNDS = (
@@ -275,8 +347,34 @@ _SENSITIVE_COMPOUNDS = (
     "passwd", "contrasena", "contraseña", "accesstoken",
     "refreshtoken", "sessionkey", "sessionid", "signingkey",
     "encryptionkey", "masterkey", "clavedeacceso", "claveacceso",
+    "sshkey", "gpgkey", "pgpkey", "deploykey", "claveprivada",
+    "llaveprivada", "accesscode", "verificationcode",
+    "recoverycode", "securitycode", "authcode", "mfacode",
 )
-_GENERIC_SEGMENTS = {"key", "clave"}
+# *_code solo con prefijo de credencial (access/mfa/security/
+# recovery/verification/auth/...): status_code y country_code
+# son metadatos. En espanol al reves: codigo_verificacion.
+_CODE_PREFIXES = {
+    "access", "mfa", "security", "recovery", "verification",
+    "auth", "login", "confirmation", "reset", "backup", "otp",
+    "pin", "totp", "factor", "secret", "private",
+}
+_CODIGO_SUFFIXES = {
+    "acceso", "verificacion", "verificación", "seguridad",
+    "recuperacion", "recuperación", "autenticacion",
+    "autenticación", "confirmacion", "confirmación",
+}
+# Clave SSH PUBLICA: public_key/ssh_public_key/clave_publica con
+# formato ssh-... es material publico y pasa; la misma forma con
+# nombre private/privada sigue bloqueando, y un public_key con
+# un valor que no es clave SSH publica tambien.
+_SSH_PUBLIC_RE = re.compile(
+    r"^(?:ssh-rsa|ssh-dss|ssh-ed25519|"
+    r"ecdsa-sha2-nistp(?:256|384|521)|"
+    r"sk-ssh-ed25519@openssh\.com|"
+    r"sk-ecdsa-sha2-nistp256@openssh\.com)"
+    r"\s+[A-Za-z0-9+/=]{16,}(?:\s+\S.*)?$", re.S)
+_GENERIC_SEGMENTS = {"key", "clave", "llave"}
 _METADATA_SUFFIXES = {
     "length", "len", "count", "type", "field", "label", "text",
     "title", "hint", "placeholder", "required", "enabled", "visible",
@@ -301,6 +399,7 @@ _PLACEHOLDER_SEGMENTS = {
     "for", "the", "a", "my", "own", "local", "dev", "development",
     "xxx", "xxxx", "xxxxx", "value", "string", "put", "add", "fill",
     "this", "that", "some", "any", "valid", "yours", "passwd",
+    "ejemplo", "ejemplos",
 }
 _TYPE_WORDS = {
     "string", "str", "int", "integer", "long", "short", "byte",
@@ -337,8 +436,9 @@ _PHONE_BROAD_RE = re.compile(r"(?<![\w.])\+?\d(?:[\s().-]*\d){7,14}(?![\w.])")
 _PHONE_RES = [
     # Internacional: +53 6123 4567, +34 612 34 56 78
     re.compile(r"(?<![\w.])\+\d{1,3}(?:[\s().-]*\d){7,14}(?![\w.])"),
-    # Agrupado: 612 345 678 / 555-123-4567 / 612.345.678
-    re.compile(r"(?<![\w.])\d{3}[\s.-]\d{3}[\s.-]\d{3,4}(?![\w.])"),
+    # Agrupado: 612 345 678 / 555-123-4567 / 612.345.678 /
+    # 612/345/678
+    re.compile(r"(?<![\w.])\d{3}[\s./-]\d{3}[\s./-]\d{3,4}(?![\w.])"),
     # Agrupado 3-2-2-2: 612 34 56 78
     re.compile(r"(?<![\w.])\d{3}[\s.-]\d{2}[\s.-]\d{2}[\s.-]\d{2}"
                r"(?![\w.])"),
@@ -348,8 +448,8 @@ _PHONE_RES = [
 ]
 # IBAN tambien en minusculas/mixto y con guiones; manda el mod-97.
 _IBAN_RE = re.compile(
-    r"(?<![A-Za-z0-9])[A-Za-z]{2}\d{2}(?:[ -]?[A-Za-z0-9]{4}){2,7}"
-    r"(?:[ -]?[A-Za-z0-9]{1,3})?(?![A-Za-z0-9])")
+    r"(?<![A-Za-z0-9])[A-Za-z]{2}\d{2}(?:[ .-]?[A-Za-z0-9]{4}){2,7}"
+    r"(?:[ .-]?[A-Za-z0-9]{1,3})?(?![A-Za-z0-9])")
 _HEX_LONG_RE = re.compile(r"(?<![0-9A-Za-z])[0-9a-fA-F]{64,}(?![0-9A-Za-z])")
 _HEX_SAFE_LABELS = ("sha256", "sha-256", "checksum", "integrity",
                     "hash", "digest", "fingerprint", "huella")
@@ -364,17 +464,19 @@ _HEX40_SECRET_LABELS = ("clave", "secreto", "secret", "token",
                         "firma", "signing", "private", "privada")
 _HEX40_SAFE_LABELS = _HEX_SAFE_LABELS + ("commit", "sha1", "sha-1",
                                          "git", "revision", "rev")
-# Tarjeta con espacios, guiones, puntos o barras; decide Luhn +
+# Tarjeta con espacios, guiones, puntos, barras o guion bajo;
+# decide Luhn +
 # contexto (grupos clasicos / IIN conocido / etiqueta).
-_CARD_RE = re.compile(r"(?<![\w+.-])\d(?:[ ./-]?\d){12,18}(?![\w.-])")
+_CARD_RE = re.compile(
+    r"(?<![\w+.-])\d(?:[ ./_-]?\d){12,18}(?![\w.-])")
 _CARD_LABELS = ("tarjeta", "card", "visa", "mastercard", "amex",
                 "american express", "credito", "crédito", "debito",
                 "débito", "pago", "payment")
 # DNI (8 digitos+letra) y NIE (X/Y/Z+7 digitos+letra), con o sin
 # separador; decide la letra de control oficial.
 _DNI_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?:\d{8}|[XYZxyz]\d{7})[ -]?[A-Za-z]"
-    r"(?![A-Za-z0-9])")
+    r"(?<![A-Za-z0-9])(?:\d{8}|\d{2}[. ]\d{3}[. ]\d{3}"
+    r"|[XYZxyz][ -]?\d{7})[ -]?[A-Za-z](?![A-Za-z0-9])")
 _DNI_LETTERS = "TRWAGMYFPDXBNJZSQVHLCKE"
 # Nombre completo + direccion postal juntos sin etiqueta: nombre y
 # apellidos, calle con numero, codigo postal y ciudad. Cada parte
@@ -480,6 +582,31 @@ def _segment_base(seg):
     return re.sub(r"^\d+|\d+$", "", seg or "")
 
 
+def _code_sensitive(bases, joined=""):
+    """access_code/mfa_code/... y codigo_verificacion."""
+    if bases[-3:] == ["one", "time", "code"]:
+        return True
+    for a, b in zip(bases, bases[1:]):
+        if b == "code" and a in _CODE_PREFIXES:
+            return True
+        if a == "codigo" and b in _CODIGO_SUFFIXES:
+            return True
+    return any(c in joined for c in (
+        "accesscode", "verificationcode", "recoverycode",
+        "securitycode", "authcode", "mfacode"))
+
+
+def _es_clave_publica_ssh(name, value):
+    bases = [_segment_base(s) for s in _name_segments(name)]
+    joined = "".join(bases)
+    publica = any(s in ("public", "publica", "publico", "pública",
+                        "público") for s in bases) or any(
+        c in joined for c in ("publickey", "clavepublica",
+                              "llavepublica"))
+    return publica and bool(
+        _SSH_PUBLIC_RE.match((value or "").strip()))
+
+
 def _sensitive_name(name):
     """(sensible, generico). Generico = solo key/clave pelado.
 
@@ -491,10 +618,11 @@ def _sensitive_name(name):
     joined = "".join(bases)
     hits = [b for b in bases if b in _SENSITIVE_SEGMENTS]
     compound = any(c in joined for c in _SENSITIVE_COMPOUNDS)
-    if not hits and not compound:
+    code = _code_sensitive(bases, joined)
+    if not hits and not compound and not code:
         return False, False
     generic = bool(hits) and all(s in _GENERIC_SEGMENTS for s in hits) \
-        and not compound
+        and not compound and not code
     return True, generic
 
 
@@ -531,6 +659,8 @@ def _assign_is_secret(name, sep, value, quoted):
     if _is_placeholder(v) or low in _KEYWORDS:
         return False
     segs = [_segment_base(s) for s in _name_segments(name)]
+    if _es_clave_publica_ssh(name, v):
+        return False
     # Metadato (password_label="Contraseña", token_url="https://…",
     # secret_name, password_hint): solo se salva si el valor no
     # parece secreto de verdad.
@@ -538,8 +668,17 @@ def _assign_is_secret(name, sep, value, quoted):
             s in ("session", "cookie") for s in segs) and not (
             len(v) >= 20 and any(c.isdigit() for c in v)):
         return False
-    # Codigos cortos: pin/cvv/cvc/otp numericos de 3+ digitos.
-    if any(s in ("pin", "cvv", "cvc", "otp") for s in segs):
+    # Codigos cortos: pin/cvv/cvc/otp y *_code de credencial
+    # (access_code=987654, security_code="123") numericos de 3+
+    # digitos o valor de 4+. Una referencia no es el codigo.
+    if any(s in ("pin", "cvv", "cvc", "otp") for s in segs) \
+            or _code_sensitive(segs, "".join(segs)):
+        if quoted and re.fullmatch(
+                r"[A-Z][A-Z0-9]*(_[A-Z0-9]+)+", v):
+            return False  # nombre de variable, no el valor
+        if not quoted and not v.isdigit() and (
+                "(" in v or _unquoted_es_referencia(v)):
+            return False
         return bool(re.fullmatch(r"\d{3,}", v)) or len(v) >= 4
     if generic:
         # key="primary" es un identificador; clave=abc123 (corta
@@ -547,6 +686,9 @@ def _assign_is_secret(name, sep, value, quoted):
         if len(v) >= 6 and any(c.isdigit() for c in v) \
                 and any(c.isalpha() for c in v):
             return True
+        if not quoted and len(v) >= 12 and v.isalpha() \
+                and v.islower():
+            return True  # clave=abcdefghijkl en config
         return len(v) >= 8 and (
             any(c.isdigit() for c in v)
             or (any(c.islower() for c in v)
@@ -590,11 +732,20 @@ def _assign_is_secret(name, sep, value, quoted):
         or any(not c.isalnum() and c not in "_-." for c in v)
         or len(v) >= 16
         or (len(v) >= 10 and any(c.islower() for c in v)
-            and any(c.isupper() for c in v)))
+            and any(c.isupper() for c in v))
+        # Literal todo-minusculas sin comillas (config/.env):
+        # db_password=correcthorse, api_token=abcdefghijkl. Una
+        # referencia seria snake_case/camelCase/PascalCase y ya
+        # salio arriba; una palabra pelada larga con nombre
+        # sensible compuesto es el valor, no una variable.
+        or (v.isalpha() and v.islower()
+            and (len(v) >= 12 or (len(v) >= 8 and len(segs) >= 2)))
+        or (len(segs) >= 2 and len(v) >= 10 and bool(
+            re.fullmatch(r"[a-z]+(?:-[a-z]+)+", v))))
 
 
 def _iban_ok(candidate):
-    s = re.sub(r"[\s-]+", "", candidate).upper()
+    s = re.sub(r"[\s.-]+", "", candidate).upper()
     if not 15 <= len(s) <= 34 or not re.fullmatch(
             r"[A-Z]{2}\d{2}[A-Z0-9]+", s):
         return False
@@ -613,9 +764,9 @@ def _iban_span(candidate):
     mod-97.
     """
     ends = [len(candidate)]
-    ends += [m.start() for m in re.finditer(r"[ -]", candidate)]
+    ends += [m.start() for m in re.finditer(r"[ .-]", candidate)]
     for end in sorted(set(ends), reverse=True):
-        sub = candidate[:end].rstrip(" -")
+        sub = candidate[:end].rstrip(" .-")
         if _iban_ok(sub):
             return len(sub)
     return None
@@ -648,9 +799,9 @@ def _card_ok(candidate, line_low=""):
         alt = not alt
     if total % 10 != 0:
         return False
-    if re.fullmatch(r"\d{4}(?:[ ./-]\d{4}){2,3}(?:[ ./-]\d{1,4})?",
+    if re.fullmatch(r"\d{4}(?:[ ./_-]\d{4}){2,3}(?:[ ./_-]\d{1,4})?",
                     candidate) or \
-            re.fullmatch(r"\d{4}[ ./-]\d{6}[ ./-]\d{5}", candidate):
+            re.fullmatch(r"\d{4}[ ./_-]\d{6}[ ./_-]\d{5}", candidate):
         return True  # grupos clasicos 4-4-4-4 / Amex 4-6-5
     iin = digits[:1] in "46" or digits[:2] in (
         "34", "37", "51", "52", "53", "54", "55") or \
@@ -662,7 +813,7 @@ def _card_ok(candidate, line_low=""):
 
 def _dni_valido(candidate):
     """DNI/NIE solo con la letra de control oficial correcta."""
-    s = re.sub(r"[ -]", "", candidate or "").upper()
+    s = re.sub(r"[ .-]", "", candidate or "").upper()
     m = re.fullmatch(r"(\d{8}|[XYZ]\d{7})([A-Z])", s)
     if not m:
         return False
@@ -721,20 +872,35 @@ def _private_key_spans(text):
 # + . || (PHP usa punto), tambien con el operador al inicio de la
 # linea siguiente o el literal en la siguiente, parentesis
 # alrededor de cada parte e implicita ('sec' 'ret', Python).
+# Comentario entre literales/operador: "sec" /* nota */ + "ret",
+# "sec" + // nota\n "ret", "sec" # nota\n + "ret" no cortan la
+# cadena; la segunda parte sigue siendo el secreto.
+_COMMENT_RE = r"(?:(?s:/\*.*?\*/)|//[^\n]*(?:\n|$)|#[^\n]*(?:\n|$))"
 _CONCAT_NEXT_RE = re.compile(
     r"(?:[ \t]*\)[ \t]*)?"
-    r"(?:[ \t]*(?:\+|\|\||\.)[ \t]*(?:\r?\n[ \t]*)?"
-    r"|[ \t]*\r?\n[ \t]*(?:\+|\|\||\.)[ \t]*"
-    r"|[ \t]+)"
+    r"(?:[ \t]*(?:" + _COMMENT_RE + r"[ \t]*)*"
+    r"(?:\+|\|\||\.)[ \t]*(?:" + _COMMENT_RE + r"[ \t]*)*"
+    r"(?:\r?\n[ \t]*)?(?:" + _COMMENT_RE + r"[ \t]*)*"
+    r"|[ \t]*\r?\n[ \t]*(?:" + _COMMENT_RE + r"[ \t]*)*"
+    r"(?:\+|\|\||\.)[ \t]*(?:" + _COMMENT_RE + r"[ \t]*)*"
+    r"|[ \t]+(?:" + _COMMENT_RE + r"[ \t]*)*"
+    r"|[ \t]*(?:" + _COMMENT_RE + r"[ \t]*)+)"
     r"\(?[ \t]*"
     r"(?:\"(?P<dq>[^\"\n]*)\"|\'(?P<sq>[^\'\n]*)\'"
     r"|`(?P<bq>[^`\n]*)`)")
 # Implicita con salto de linea dentro de parentesis:
-# password = ('sec'\n 'retvalue123').
+# password = ('sec'\n 'retvalue123'), tambien con comentarios.
 _CONCAT_NL_RE = re.compile(
-    r"[ \t]*\r?\n[ \t]*\(?[ \t]*"
+    r"(?:[ \t]*\r?\n[ \t]*|(?:" + _COMMENT_RE + r"[ \t]*)+)+"
+    r"\(?[ \t]*"
     r"(?:\"(?P<dq>[^\"\n]*)\"|\'(?P<sq>[^\'\n]*)\'"
     r"|`(?P<bq>[^`\n]*)`)")
+# "sec".concat("retvalue123") y .concat(parte, "retvalue123"):
+# los argumentos literales son fragmentos del secreto.
+_CONCAT_METHOD_RE = re.compile(r"[ \t]*\.\s*concat\s*\(")
+
+
+_LITERAL_RE = re.compile(r"\"([^\"\n]*)\"|'([^'\n]*)'|`([^`\n]*)`")
 
 
 def _concat_chain(text, start, end):
@@ -759,6 +925,46 @@ def _concat_chain(text, start, end):
     sentencia = before.rsplit(";", 1)[-1]
     en_parentesis = sentencia.count("(") > sentencia.count(")")
     while True:
+        mm = _CONCAT_METHOD_RE.match(text, pos)
+        if mm:
+            pos2, literales, fin = mm.end(), [], None
+            while pos2 < len(text):
+                salto = re.match(
+                    r"(?:\s|" + _COMMENT_RE + r")+", text[pos2:])
+                if salto:
+                    pos2 += salto.end()
+                lit = _LITERAL_RE.match(text, pos2)
+                if lit:
+                    literales.append(next(
+                        g for g in lit.groups() if g is not None))
+                    fin = lit.end(next(
+                        i + 1 for i, g in enumerate(lit.groups())
+                        if g is not None))
+                    pos2 = lit.end()
+                elif pos2 < len(text) and text[pos2] == ")":
+                    pos2 += 1
+                    break
+                else:
+                    otro = re.match(r"[^,()]+", text[pos2:])
+                    if not otro:
+                        break
+                    pos2 += otro.end()
+                salto = re.match(
+                    r"(?:\s|" + _COMMENT_RE + r")+", text[pos2:])
+                if salto:
+                    pos2 += salto.end()
+                if pos2 < len(text) and text[pos2] == ",":
+                    pos2 += 1
+                    continue
+                if pos2 < len(text) and text[pos2] == ")":
+                    pos2 += 1
+                break
+            if not literales:
+                break
+            parts.extend(literales)
+            last_end = fin
+            pos = pos2
+            continue
         m = _CONCAT_NEXT_RE.match(text, pos)
         if not m and en_parentesis:
             m = _CONCAT_NL_RE.match(text, pos)
@@ -767,8 +973,10 @@ def _concat_chain(text, start, end):
         # La implicita con solo espacios no debe cruzar a un
         # literal que en realidad es otro argumento/statement:
         # exige que entre comillas no haya coma ni ; (el regex ya
-        # no los admite) y que el hueco sea corto.
-        if m.end() - pos > 80:
+        # no los admite). El hueco puede ser un comentario largo
+        # si hay operador; sin operador el regex solo admite
+        # espacios/comentarios pegados al literal siguiente.
+        if m.end() - pos > 2000:
             break
         group = next(g for g in ("dq", "sq", "bq")
                      if m.group(g) is not None)
@@ -781,18 +989,24 @@ def _concat_chain(text, start, end):
 # ''.join(['sec', 'retvalue123']) y f'sec{parte}retvalue123' en
 # asignacion sensible: los fragmentos literales son el secreto
 # aunque haya variables entre medias.
+_CONCAT_TAIL = (r"(?P<tail>(?:[ \t]*\+[ \t]*"
+                r"(?:\"[^\"\n]*\"|'[^'\n]*'|`[^`\n]*`))*)")
 _JOIN_ASSIGN_RE = re.compile(
     r"(?<![\w.])(?P<name>[A-Za-z_][\w .-]{0,79}?)\s*"
     r"(?:[:=]|:=|=>)\s*"
     r"(?P<sepq>[\"'])(?P<sep>[^\"'\n]{0,8})(?P=sepq)\s*\.\s*join\s*"
-    r"\(\s*[\[(]\s*(?P<body>[^\])]{0,500})[\])]\s*\)")
+    r"\(\s*[\[(]\s*(?P<body>[^\])]{0,500})[\])]\s*\)"
+    + _CONCAT_TAIL)
+# Join inverso JS/Java: ["sec", "retvalue123"].join("") / .join("-")
+_JOIN_INVERSO_RE = re.compile(
+    r"(?<![\w.])(?P<name>[A-Za-z_][\w .-]{0,79}?)\s*"
+    r"(?:[:=]|:=|=>)\s*(?P<open>[\[(])\s*"
+    r"(?P<body>[^\])]{0,500})[\])]\s*\.\s*join\s*"
+    r"\(\s*(?P<sep>[^)]{0,40})\)" + _CONCAT_TAIL)
 _FSTRING_ASSIGN_RE = re.compile(
     r"(?<![\w.])(?P<name>[A-Za-z_][\w .-]{0,79}?)\s*"
     r"(?:[:=]|:=|=>)\s*[fF](?P<q>[\"'])(?P<body>[^\"'\n]{0,500})"
-    r"(?P=q)")
-_LITERAL_RE = re.compile(r"\"([^\"\n]*)\"|'([^'\n]*)'|`([^`\n]*)`")
-
-
+    r"(?P=q)" + _CONCAT_TAIL)
 def _scan_spans(text):
     """[(inicio, fin, tipo, linea)] sin solapes; nunca el valor."""
     text = text or ""
@@ -802,9 +1016,13 @@ def _scan_spans(text):
             # El secreto es el ultimo grupo que caso (webhook/url).
             group = next((i for i in range(len(m.groups()), 0, -1)
                           if m.group(i) is not None), None)
+            if group and _is_placeholder(m.group(group).strip()):
+                continue  # ?api_token=example, Bearer placeholder
             start, end = m.span(group) if group else m.span()
             spans.append((start, end, kind))
-    for regex in (_ASSIGN_RE, _TYPED_ASSIGN_RE):
+    for regex in (_ASSIGN_RE, _TYPED_ASSIGN_RE,
+                  _BRACKET_ASSIGN_RE, _CALL_ASSIGN_RE,
+                  _ATTR_KEY_VALUE_RE, _ATTR_VALUE_KEY_RE):
         for m in regex.finditer(text):
             quoted = next((g for g in ("dq", "sq", "bq")
                            if g in m.groupdict()
@@ -828,9 +1046,25 @@ def _scan_spans(text):
             continue
         parts = [next(g for g in lit.groups() if g is not None)
                  for lit in _LITERAL_RE.finditer(m.group("body"))]
-        combinado = m.group("sep").join(parts)
+        cola = [next(g for g in lit.groups() if g is not None)
+                for lit in _LITERAL_RE.finditer(m.group("tail"))]
+        combinado = m.group("sep").join(parts) + "".join(cola)
         if len(combinado) >= 4 and not _is_placeholder(combinado):
             spans.append((m.start("sepq"), m.end(),
+                          "secreto-asignado"))
+    for m in _JOIN_INVERSO_RE.finditer(text):
+        if not _sensitive_name(m.group("name"))[0]:
+            continue
+        parts = [next(g for g in lit.groups() if g is not None)
+                 for lit in _LITERAL_RE.finditer(m.group("body"))]
+        cola = [next(g for g in lit.groups() if g is not None)
+                for lit in _LITERAL_RE.finditer(m.group("tail"))]
+        sep_lit = _LITERAL_RE.fullmatch(m.group("sep").strip())
+        sep = next((g for g in sep_lit.groups() if g is not None),
+                   "") if sep_lit else ""
+        combinado = sep.join(parts) + "".join(cola)
+        if len(combinado) >= 4 and not _is_placeholder(combinado):
+            spans.append((m.start("open"), m.end(),
                           "secreto-asignado"))
     for m in _FSTRING_ASSIGN_RE.finditer(text):
         if not _sensitive_name(m.group("name"))[0]:
@@ -839,25 +1073,55 @@ def _scan_spans(text):
         # f'Bearer {token}' no bloquean; f'sec{x}retvalue123' si,
         # y se redacta el f-string entero (la cola tras } tambien).
         literal = re.sub(r"\{[^{}]*\}", "", m.group("body"))
-        if len(literal) >= 3 and not _is_placeholder(literal):
-            spans.append((m.start("body"), m.end("body"),
+        cola = "".join(
+            next(g for g in lit.groups() if g is not None)
+            for lit in _LITERAL_RE.finditer(m.group("tail")))
+        if len(literal + cola) >= 3 and not _is_placeholder(
+                literal + cola):
+            spans.append((m.start("body"), m.end(),
                           "secreto-asignado"))
     for m in _XML_SECRET_RE.finditer(text):
-        if not _is_placeholder(m.group(2).strip()):
-            spans.append((m.start(2), m.end(2), "secreto-asignado"))
+        tag, valor = m.group(1), m.group(2).strip()
+        sensible, generico = _sensitive_name(tag)
+        if not sensible or _is_placeholder(valor):
+            continue
+        if _es_clave_publica_ssh(tag, valor):
+            continue
+        segs = [_segment_base(s) for s in _name_segments(tag)]
+        if segs and segs[-1] in _METADATA_SUFFIXES and not (
+                len(valor) >= 20
+                and any(c.isdigit() for c in valor)):
+            continue
+        if generico:
+            if not _assign_is_secret(tag, "=", valor, True):
+                continue
+        elif len(valor) < 3:
+            continue
+        spans.append((m.start(2), m.end(2), "secreto-asignado"))
     for m in _PROSA_SECRET_RE.finditer(text):
-        valor = m.group(2).rstrip(".,;:!?)]")
+        valor = m.group(5).rstrip(".,;:!?)]")
         low = valor.lower()
         if low in _PROSA_NO_VALOR or _is_placeholder(valor):
             continue
-        etiqueta = m.group(1).lower()
+        etiqueta = (m.group(1) or m.group(3)).lower()
+        separador = m.group(2) or m.group(4) or ""
+        # Sin separador ("mi password abc123XYZ9") solo bloquea
+        # si el valor parece credencial: "mi contrasena actual"
+        # es prosa, no un secreto.
+        sin_separador = not re.search(
+            r"es|is|[-–—:=]", separador)
+        if sin_separador and not (
+                any(c.isdigit() for c in valor) or any(
+                    not c.isalnum() and c not in "_-."
+                    for c in valor)):
+            continue
         if any(c.isdigit() for c in valor) or any(
                 not c.isalnum() and c not in "_-." for c in valor) \
                 or (etiqueta in ("contraseña", "contrasena",
                                   "password", "passwd", "passcode")
                     and len(valor) >= 6) \
                 or len(valor) >= 12:
-            spans.append((m.start(2), m.start(2) + len(valor),
+            spans.append((m.start(5), m.start(5) + len(valor),
                           "secreto-asignado"))
     for m in _IBAN_RE.finditer(text):
         largo = _iban_span(m.group(0))

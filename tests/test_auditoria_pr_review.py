@@ -647,7 +647,7 @@ class Ci201Test(unittest.TestCase):
                 self.assertEqual(ci["estado"], "verde-no-verificable")
 
 class CorpusCruzadoRonda3Test(unittest.TestCase):
-    """Seq 350-353: MISMO corpus contra AMBOS escaneos.
+    """Seq 350-353 y 455: MISMO corpus contra AMBOS escaneos.
 
     Este bloque es identico en test_auditoria_gemini.py y
     test_auditoria_pr_review.py (solo cambia _MOD): la asimetria
@@ -712,6 +712,79 @@ class CorpusCruzadoRonda3Test(unittest.TestCase):
         ("password = ('sec'\n 'retvalue123')", "retvalue123"),
         ("password = f'sec{parte}retvalue123'", "retvalue123"),
         ('password="sec"+"retvalue123"', "retvalue123"),
+        # Ronda 4 (seq 455): corchete/llamadas, *_code, XML
+        # guion/camel, sin comillas minusculas, concat con
+        # comentario/join inverso/.concat, PII y tokens nuevos.
+        ('config["password"] = "abc123XYZ9secreto"', "abc123XYZ9"),
+        ("os.environ['API_TOKEN'] = 'abc123XYZ9secreto'",
+         "abc123XYZ9"),
+        ('config.setdefault("password", "abc123XYZ9secreto")',
+         "abc123XYZ9"),
+        ('os.putenv("API_TOKEN", "abc123XYZ9secreto")',
+         "abc123XYZ9"),
+        ('os.getenv("API_TOKEN", "abc123XYZ9secreto")',
+         "abc123XYZ9"),
+        ('headers = {"Authorization": "Token abc123XYZ9secreto"}',
+         "abc123XYZ9"),
+        ('config = {"password": "abc123XYZ9secreto"}',
+         "abc123XYZ9"),
+        ('<add key="password" value="abc123XYZ9secreto"/>',
+         "abc123XYZ9"),
+        ('access_code = "987654"', "987654"),
+        ('mfa_code = "123456"', "123456"),
+        ('security_code = "123"', "123"),
+        ('recovery_code = "abc123XYZ9secreto"', "abc123XYZ9"),
+        ('verification_code = "123456"', "123456"),
+        ('auth_code = "123456"', "123456"),
+        ('codigo_verificacion = "123456"', "123456"),
+        ("<api-token>abc123XYZ9secreto</api-token>", "abc123XYZ9"),
+        ("<client-secret>abc123XYZ9secreto</client-secret>",
+         "abc123XYZ9"),
+        ("<access-token>abc123XYZ9secreto</access-token>",
+         "abc123XYZ9"),
+        ("<secretKey>abc123XYZ9secreto</secretKey>", "abc123XYZ9"),
+        ("<access-code>123456</access-code>", "123456"),
+        ("db_password=correcthorse", "correcthorse"),
+        ("api_token=abcdefghijkl", "abcdefghijkl"),
+        ("https://example.com/x?api_token=abcdefghijkl",
+         "abcdefghijkl"),
+        ('ssh_key = "abcdefgh"', "abcdefgh"),
+        ('password = "sec" /* nota */ + "retvalue123"',
+         "retvalue123"),
+        ('password = "sec" + // nota\n    "retvalue123"',
+         "retvalue123"),
+        ('password = "sec" # nota\n    + "retvalue123"',
+         "retvalue123"),
+        ('password = ["sec", "retvalue123"].join("")',
+         "retvalue123"),
+        ('password = ["sec", "retvalue123"].join("-")',
+         "retvalue123"),
+        ('password = "sec".concat("retvalue123")', "retvalue123"),
+        ('password = "sec".concat(parte, "retvalue123")',
+         "retvalue123"),
+        ("https://wa.me/5351234567", "5351234567"),
+        ("612/345/678", "612/345/678"),
+        ("12.345.678-Z", "12.345.678-Z"),
+        ("ES91.2100.0418.4502.0005.1332", "ES91.2100"),
+        ("4111_1111_1111_1111", "4111_1111"),
+        ("cumpleanos: 12/03/1990", "12/03/1990"),
+        ("birthdate: 1990-03-12", "1990-03-12"),
+        ("SK" + "0123456789abcdef" * 2, "SK0123456789abcdef"),
+        ("key-" + "0123456789abcdef" * 2, "0123456789abcdef"),
+        ("MTIzNDU2Nzg5MDEyMzQ1Njc4OTA.Gabcde."
+         + "abc123XYZ9secretoABC123xyz789", "abc123XYZ9secreto"),
+        ("eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjM0NTY3ODkwIn0.",
+         "eyJzdWIiOiIxMjM0NTY3ODkwIn0"),
+        ("xapp-" + "1-A0abc123XYZ9secreto", "abc123XYZ9"),
+        ('private_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5"',
+         "AAAAC3NzaC1lZDI1NTE5"),
+        ('public_key = "abc123XYZ9secreto"', "abc123XYZ9"),
+        ("password - abc123XYZ9", "abc123XYZ9"),
+        ("mi password abc123XYZ9", "abc123XYZ9"),
+        ('{"name":"password","value":"abc123XYZ9secreto"}',
+         "abc123XYZ9"),
+        ('one_time_code = "123456"', "123456"),
+        ("clave=abcdefghijkl", "abcdefghijkl"),
     ]
 
     LIMPIOS = [
@@ -754,6 +827,32 @@ class CorpusCruzadoRonda3Test(unittest.TestCase):
         "passport is required",
         "Juan Perez Garcia vino ayer",
         "la Calle Mayor 5 es peatonal",
+        # Ronda 4: clave SSH publica pasa (la privada no),
+        # metadatos y referencias siguen pasando.
+        'public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5"',
+        'ssh_public_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA"',
+        'clave_publica = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5"',
+        'publicKey = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQAB"',
+        "authorized_keys: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA",
+        "<publicKey>ssh-rsa AAAAB3NzaC1yc2EAAAADAQAB</publicKey>",
+        'token_name = "api-token-principal"',
+        'os.getenv("API_TOKEN")',
+        'os.getenv("API_TOKEN", "example")',
+        'config["password_label"] = "Contrasena"',
+        'access_code_label = "Codigo de acceso"',
+        'status_code = "200"',
+        'country_code = "ES"',
+        "<name>Juan Perez</name>",
+        'password = ["example", "placeholder"].join("")',
+        'password = "example".concat("placeholder")',
+        "pubkey-" + "0123456789abcdef" * 2,
+        "12.345.678-A",
+        "ES00.2100.0418.4502.0005.1332",
+        "https://example.com/x?api_token=example",
+        'api_key = "API_TOKEN"',
+        "password = getpass()",
+        "password - required",
+        "mi contrasena actual no funciona",
     ]
 
     def test_secretos_detectados_y_redactados(self):
@@ -826,6 +925,42 @@ class Ci354Test(unittest.TestCase):
             finally:
                 os.unlink(path)
             self.assertTrue(ci["cuenta_como_verde"], body)
+
+
+class Ci455Test(unittest.TestCase):
+    """Ronda 4 seq 455: CI negado postpuesto/largo no es verde."""
+
+    def test_negados_r4_no_verde(self):
+        for value in ("success was not achieved run 123",
+                      "it was not in any way shape or form a "
+                      "success run 123",
+                      "zero passed run 123",
+                      "verde: aun no run 123",
+                      "success: todavia no run 123",
+                      "success: awaiting run 123",
+                      "success: tbd run 123",
+                      "all tests passed except 2 run 123",
+                      "verde todavia no run 123",
+                      "success awaiting run 123",
+                      "awaiting success run 123",
+                      "cero aprobados run 123",
+                      "42 passed, 2 failures run 123"):
+            ci = pr.ci_evidence_status(value)
+            self.assertFalse(ci["cuenta_como_verde"], value)
+            self.assertEqual(ci["estado"], "roja-aportada", value)
+
+    def test_legitimos_siguen_verdes(self):
+        for value in ("success run 123",
+                      "gh run 123: success, 0 failed",
+                      "10 passed, 0 failed run 123",
+                      "42 tests passed run 123",
+                      "no failures, success run 1",
+                      "success, no issues run 123",
+                      "not only fast but successful run 123",
+                      "conclusion: success run 123",
+                      "success: true run 123"):
+            ci = pr.ci_evidence_status(value)
+            self.assertTrue(ci["cuenta_como_verde"], value)
 
 
 class Dedup355Test(unittest.TestCase):

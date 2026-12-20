@@ -467,6 +467,8 @@ _CONFUSABLES.update({
     "ч": "4", "Ч": "4", "ш": "w", "Ш": "w", "щ": "w", "Щ": "w",
     "ъ": "b", "Ъ": "b", "ы": "b", "Ы": "b", "ь": "b", "Ь": "b",
     "э": "e", "Э": "e", "я": "r", "Я": "r",
+    # 675: palochka e iota cirilica/latina, glifo de l/i
+    "Ӏ": "l", "ӏ": "l", "Ꙇ": "l", "ꙇ": "l", "ɩ": "l",
 })
 # Minusculas cherokee (U+AB70..) pliegan igual que sus mayusculas.
 for _i in range(0x13A0, 0x13F5):
@@ -558,27 +560,21 @@ _ALIAS_LEET = {"0": "o", "1": "il", "2": "z", "3": "ei", "4": "a",
 _ALIAS_SYMBOLS = {"@": "a", "$": "s", "|": "il", "!": "il", "+": "t"}
 
 
-def _alias_tokens(name):
-    """Tokens del esqueleto confundeable: cada token es el conjunto
-    de letras que ese glifo puede ser. Confundeables (cirilico,
-    griego, armenio, cherokee, small-cap, ƚ/ø/ħ/ŧ...), rn->m,
-    vv->w, separadores/puntuacion/emoji fuera, leet entre letras
-    o inicial (4na, 20e, 9abi, 6eto). Digitos finales: una
-    numeracion de >=2 digitos es identidad tambien en esqueleto
-    (a01 != a03); un solo digito final es ambiguo con su leet
-    (bet0 = beto, an4 = ana) pero ana1 != ana."""
+def _alias_units(name):
+    """(chars, tokens) del esqueleto confundeable: cada token es
+    el conjunto de letras que ese glifo puede ser.
+    Confundeables (cirilico, griego, armenio, cherokee,
+    small-cap, ƚ/ø/ħ/ŧ...), separadores/puntuacion/emoji fuera,
+    leet entre letras o inicial (4na, 20e, 9abi, 6eto). Digitos
+    finales: una numeracion de >=2 digitos es identidad tambien
+    en esqueleto (a01 != a03); un solo digito final es ambiguo
+    con su leet (bet0 = beto, an4 = ana) pero ana1 != ana. Los
+    digrafos rn/vv/cl no se fusionan aqui: son ambiguos
+    (rn=m o r+n, cl=d o c+l en alicla) y los resuelve el DP de
+    _alias_same."""
     raw = "".join(_ALIAS_PRE.get(c, c) for c in str(name or ""))
     t = _skeleton(raw, keep_enye=True)
     chars = [c for c in t if c.isalnum() or c in _ALIAS_SYMBOLS]
-    merged, i = [], 0
-    while i < len(chars):
-        if chars[i:i + 2] == ["r", "n"]:
-            merged.append("m"); i += 2
-        elif chars[i:i + 2] == ["v", "v"]:
-            merged.append("w"); i += 2
-        else:
-            merged.append(chars[i]); i += 1
-    chars = merged
     trailing = 0
     while trailing < len(chars) and chars[-1 - trailing].isdigit():
         trailing += 1
@@ -597,14 +593,49 @@ def _alias_tokens(name):
             tokens.append(frozenset("il"))
         else:
             tokens.append(frozenset(c))
-    return tokens
+    return chars, tokens
+
+
+# Digrafos que se leen como una letra (675: cl=d, como rn=m y
+# vv=w), ambiguos con su lectura letra a letra.
+_ALIAS_DIGRAPHS = {("r", "n"): "m", ("v", "v"): "w",
+                   ("c", "l"): "d"}
 
 
 def _alias_same(a, b):
-    """Mismo esqueleto confundeable (anti-alias, fail-closed)."""
-    ta, tb = _alias_tokens(a), _alias_tokens(b)
-    return bool(ta) and len(ta) == len(tb) and all(
-        x & y for x, y in zip(ta, tb))
+    """Mismo esqueleto confundeable (anti-alias, fail-closed):
+    alineacion DP donde cada lado puede consumir un digrafo
+    rn/vv/cl como una letra o letra a letra (clara=dara y
+    alicla=alicia a la vez)."""
+    ca, ta = _alias_units(a)
+    cb, tb = _alias_units(b)
+    if not ta or not tb:
+        return False
+
+    def digraph(chars, i):
+        if i + 1 < len(chars):
+            letter = _ALIAS_DIGRAPHS.get((chars[i], chars[i + 1]))
+            if letter:
+                return frozenset(letter)
+        return None
+
+    # dp[i][j]: prefijos ca[:i] y cb[:j] casan
+    dp = [[False] * (len(tb) + 1) for _ in range(len(ta) + 1)]
+    dp[0][0] = True
+    for i in range(len(ta) + 1):
+        for j in range(len(tb) + 1):
+            if not dp[i][j]:
+                continue
+            da, db = digraph(ca, i), digraph(cb, j)
+            if i < len(ta) and j < len(tb) and ta[i] & tb[j]:
+                dp[i + 1][j + 1] = True
+            if da and j < len(tb) and da & tb[j]:
+                dp[i + 2][j + 1] = True
+            if db and i < len(ta) and db & ta[i]:
+                dp[i + 1][j + 2] = True
+            if da and db and da & db:
+                dp[i + 2][j + 2] = True
+    return dp[len(ta)][len(tb)]
 
 
 def _independence_same(a, b):
@@ -644,7 +675,7 @@ def _finite_number(v):
     return math.isfinite(v)
 
 
-def _clean_text(v, minimum=2):
+def _clean_text(v, minimum=2, numeric_placeholder=False):
     """Texto real, no placeholder ni relleno repetido: tokens
     normalizados sin acentos/confundeables ('sí.', 'nó', 'tódo',
     'ningún' no valen), sin token/frase repetida ('aviso aviso
@@ -753,8 +784,21 @@ def _clean_text(v, minimum=2):
         ("not", "available"), ("empty", "content"),
         ("no", "information"), ("no", "description"),
         ("to", "be", "completed"), ("to", "be", "written"),
-        ("pending", "completion"), ("palabras", "vacias"))
+        ("pending", "completion"), ("palabras", "vacias"),
+        # 677: variantes EN/ES con coartada generica
+        ("rellenar", "aqui"), ("por", "rellenar"),
+        ("sin", "rellenar"), ("pagina", "vacia"),
+        ("pagina", "vacio"), ("descripcion", "vacia"),
+        ("descripcion", "generica"), ("generica", "de", "relleno"),
+        ("ejemplo", "de", "relleno"), ("solo", "un", "ejemplo"),
+        ("check", "back", "later"), ("come", "back", "soon"),
+        ("come", "back", "later"), ("no", "description", "yet"),
+        ("fill", "in"), ("description", "here"),
+        ("pagina", "en", "blanco"), ("blank", "page"),
+        ("empty", "page"), ("falta", "descripcion"),
+        ("falta", "contenido"), ("contenido", "pendiente"))
     covered = set()
+    phrase_covered = set()
     for phrase in filler_phrases:
         n = len(phrase)
         for i in range(len(words) - n + 1):
@@ -767,11 +811,18 @@ def _clean_text(v, minimum=2):
                     tuple(words[i + n:i + n + 2]) == ("de", "concepto"):
                 continue
             covered.update(range(i, i + n))
+            phrase_covered.update(range(i, i + n))
     # Token suelto de relleno tambien cubre ('relleno' a secas).
     covered.update(i for i, tok in enumerate(words)
                    if tok in ("relleno", "filler", "placeholder",
                               "vacio", "vacia", "pendiente"))
     if covered and len(covered) * 2 >= len(words):
+        return False
+    # 677: una frase autorreferente de relleno es fuerte: con
+    # coartada generica ('coming soon, check back later') basta
+    # que cubra un tercio; mencionarla en un texto real largo
+    # (menos de un tercio) sigue valiendo.
+    if phrase_covered and len(phrase_covered) * 3 >= len(words):
         return False
     # Secuencia alfabetica ('abcd efgh ijkl', 'abc def ghi'): la
     # concatenacion de tokens alfa es tramo del alfabeto (o inverso).
@@ -791,6 +842,13 @@ def _clean_text(v, minimum=2):
             tok in alphabet or tok in alphabet[::-1])
     if bare and all(_alpha_seq(tok) or tok in PLACEHOLDERS
                     or len(set(tok)) == 1 for tok in bare):
+        return False
+    # 680: secuencia numerica ('123', '456 789') igual que la
+    # alfabetica, solo en campos phase0/protocol que lo piden
+    # (numeric_placeholder): una version '124' de security-scope
+    # o un umbral con unidad/operador ('mejora >=10%') valen.
+    if numeric_placeholder and tokens and all(
+            tok.isdigit() for tok in tokens):
         return False
     if minimum >= 10:
         letter_tokens = {tok for tok in tokens
@@ -823,10 +881,16 @@ _LANG_CODES = {"es", "en", "fr", "de", "pt", "it", "ca", "gl",
                "eu", "nl", "ja", "zh", "ko", "ru", "ar", "hi",
                "sv", "da", "no", "fi", "pl", "tr", "uk", "cs",
                "el", "he", "id", "vi", "th", "ro", "hu", "bg"}
-# Segmentos de presentacion en la ruta (598): /mobile/, /m/,
-# /print/, /amp/ no son otro recurso.
+# Segmentos de presentacion en la ruta (598/682): /mobile/, /m/,
+# /print/, /amp/, /img/, /cdn1/, /static1/ no son otro recurso;
+# misma clase que los subdominios de presentacion, con digito
+# opcional (img1 = img = mobile1 en la raiz de la fuente).
 _PRESENTATION_SEGMENTS = {"amp", "mobile", "m", "print", "desktop",
-                          "tablet"}
+                          "tablet", "www", "cdn", "api", "static",
+                          "assets", "media", "img", "images"}
+_PRESENTATION_SEGMENT_RE = re.compile(
+    r"(?:amp|mobile|m|print|desktop|tablet|www|cdn|api|static|"
+    r"assets|media|img|images)(?:[-_]?\d{1,3})?")
 # Extension de documento/formato/servidor del mismo recurso
 # (542/598: .do/.cgi/.action/.pl/.py son el mismo paper).
 _DOC_EXTENSIONS = (".html", ".htm", ".shtml", ".xhtml", ".php",
@@ -906,7 +970,7 @@ def norm_url(url):
     segments = []
     for seg in raw_path.split("/"):
         seg = seg.split(";", 1)[0]
-        if seg in ("", ".") or seg in _PRESENTATION_SEGMENTS:
+        if seg in ("", ".") or _PRESENTATION_SEGMENT_RE.fullmatch(seg):
             continue
         if seg == "..":
             if segments:
@@ -2241,25 +2305,32 @@ def board_version(db):
     return seq + state
 
 
-def _req_str(meta, type_, *keys, clean=0):
+def _req_str(meta, type_, *keys, clean=0,
+             numeric_placeholder=False):
     """clean>0: texto real _clean_text(clean), no placeholder (557:
     phase0 scope/decision TODO/x no publican)."""
     for k in keys:
         if not isinstance(meta.get(k), str) or not meta[k].strip() \
-                or (clean and not _clean_text(meta[k], clean)):
+                or (clean and not _clean_text(
+                    meta[k], clean,
+                    numeric_placeholder=numeric_placeholder)):
             raise SystemExit(
                 f"evento {type_}: meta.{k} obligatorio (texto real"
                 " no vacio ni placeholder)")
 
 
-def _req_list(meta, type_, key, minimum=1, clean=0):
+def _req_list(meta, type_, key, minimum=1, clean=0,
+              numeric_placeholder=False):
     """clean>0: cada elemento texto real _clean_text(clean) (557:
     options/reuse de phase0 y queries/inclusion/exclusion de
     protocol con TODO/a/b no publican)."""
     v = meta.get(key)
     if not isinstance(v, list) or len(v) < minimum or not all(
             isinstance(x, str) and _visible_text(x)
-            and (not clean or _clean_text(x, clean)) for x in v):
+            and (not clean or _clean_text(
+                        x, clean,
+                        numeric_placeholder=numeric_placeholder))
+                for x in v):
         raise SystemExit(
             f"evento {type_}: meta.{key} lista de >={minimum} textos"
             " reales obligatoria (todos los elementos texto no"
@@ -2425,8 +2496,10 @@ def validate_event(type_, meta, reply_to):
             raise SystemExit("evento final-report: meta.coverage texto"
                              " de cobertura real si viene")
     elif type_ == "phase0":
-        _req_str(meta, type_, "scope", "decision", clean=3)
-        _req_list(meta, type_, "options", minimum=2, clean=3)
+        _req_str(meta, type_, "scope", "decision", clean=3,
+                 numeric_placeholder=True)
+        _req_list(meta, type_, "options", minimum=2, clean=3,
+                  numeric_placeholder=True)
         if len({_skeleton(x) for x in meta["options"]}) < 2:
             raise SystemExit("evento phase0: meta.options exige >=2"
                              " opciones distintas de verdad")
@@ -2434,7 +2507,8 @@ def validate_event(type_, meta, reply_to):
             raise SystemExit("evento phase0: meta.kind debe ser "
                              "existente|desde-cero|hibrido")
         if "reuse" in meta:
-            _req_list(meta, type_, "reuse", minimum=0, clean=3)
+            _req_list(meta, type_, "reuse", minimum=0, clean=3,
+                      numeric_placeholder=True)
     elif type_ == "contract":
         _req_str(meta, type_, "interface", "version")
         _req_list(meta, type_, "parties", minimum=1)
@@ -2580,7 +2654,8 @@ def validate_event(type_, meta, reply_to):
         # Completo o no es protocolo: pregunta, umbral, regla de
         # decision, queries, inclusion, exclusion, corte y parada.
         for key in ("question", "decision", "cutoff", "stop_rule"):
-            if not _clean_text(meta.get(key), 3):
+            if not _clean_text(meta.get(key), 3,
+                               numeric_placeholder=True):
                 raise SystemExit(
                     f"evento protocol: meta.{key} texto real obligatorio"
                     " (protocolo completo)")
@@ -2588,11 +2663,13 @@ def validate_event(type_, meta, reply_to):
             raise SystemExit("evento protocol: meta.cutoff fecha ISO"
                              " valida obligatoria")
         th = meta.get("threshold")
-        if not (_clean_text(th, 2) or _finite_number(th)):
+        if not (_clean_text(th, 2, numeric_placeholder=True)
+                or _finite_number(th)):
             raise SystemExit("evento protocol: meta.threshold obligatorio"
                              " (texto no vacio o numero finito)")
         for key in ("queries", "inclusion", "exclusion"):
-            _req_list(meta, type_, key, minimum=1, clean=3)
+            _req_list(meta, type_, key, minimum=1, clean=3,
+                      numeric_placeholder=True)
 
 
 def _norm_summary(text):
@@ -3589,25 +3666,68 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
                 "approve", "authorization", "authorized",
                 "authorize", "permiso", "permitido", "permission",
                 "permitted"}
+            # 676: negacion por frase completa, antes de retirar
+            # adjuntos: modismos que niegan aunque el negador
+            # quede lejos del verbo ('en absoluto queda
+            # autorizado', 'not, under any circumstances,
+            # approved', 'held back', 'no dar luz verde').
+            strong_phrases = (
+                ("en", "absoluto"), ("under", "any", "circumstances"),
+                ("bajo", "ninguna", "circunstancia"),
+                ("en", "ningun", "caso"), ("de", "ninguna", "manera"),
+                ("held", "back"), ("hold", "back"),
+                ("holding", "back"), ("holds", "back"))
+            for phrase in strong_phrases:
+                n = len(phrase)
+                if any(tuple(tokens[k:k + n]) == phrase
+                       for k in range(len(tokens) - n + 1)):
+                    return False
+            for idiom in (("luz", "verde"), ("green", "light")):
+                for k in range(len(tokens) - 1):
+                    if tuple(tokens[k:k + 2]) != idiom:
+                        continue
+                    before = tokens[max(0, k - 2):k]
+                    if before and before[-1] in (
+                            "dar", "doy", "da", "otorgar", "conceder",
+                            "give", "giving", "grant", "granting"):
+                        before = before[:-1]
+                    if before and before[-1] in (
+                            "no", "sin", "not", "never", "nunca",
+                            "jamas", "without"):
+                        return False
             function_words = {
                 "se", "queda", "quedan", "hay", "es", "esta",
-                "estan", "fue", "sera", "ser", "el", "la", "los",
-                "las", "un", "una", "para", "por", "en", "de", "a",
-                "al", "del", "que", "mas", "ya", "todavia", "aun",
-                "ni", "o", "y", "the", "for", "to", "of", "in",
-                "on", "at", "yet", "still", "be", "is", "are",
-                "was", "were", "been", "have", "has", "had", "do",
-                "does", "did", "will", "would", "can", "could",
-                "should", "may", "might", "must", "shall", "go"}
+                "estan", "fue", "era", "sea", "sera", "ser", "el",
+                "la", "los", "las", "un", "una", "para", "por",
+                "en", "de", "a", "an", "al", "del", "que", "mas",
+                "ya", "todavia", "aun", "ni", "o", "y", "the",
+                "for", "to", "of", "in", "on", "at", "yet",
+                "still", "be", "is", "are", "was", "were", "been",
+                "have", "has", "had", "do", "does", "did", "will",
+                "would", "can", "could", "should", "may", "might",
+                "must", "shall", "go"}
+            # Verbos de concesion e idioms de aprobacion no son
+            # objeto ajeno: 'no dar permiso/luz verde' niega.
+            grant_words = {"dar", "doy", "da", "otorgar", "conceder",
+                           "give", "giving", "grant", "granting",
+                           "luz", "green", "absoluto"}
             kept, i = [], 0
             while i < len(tokens):
-                if tokens[i] in ("sin", "without", "no", "not") \
-                        and i + 1 < len(tokens) \
-                        and tokens[i + 1] not in deploy \
-                        and tokens[i + 1] not in approval_words \
-                        and tokens[i + 1] not in function_words:
-                    i += 2  # adjunto de otro objeto: fuera
-                    continue
+                if tokens[i] in ("sin", "without", "no", "not"):
+                    # Adjunto de otro objeto, con copula/articulo
+                    # en medio ('no es staging: despliegue
+                    # aprobado', 676): negador + funcion* + objeto
+                    # ajeno (ni despliegue ni aprobacion) fuera.
+                    j = i + 1
+                    while j < len(tokens) \
+                            and tokens[j] in function_words:
+                        j += 1
+                    if j < len(tokens) \
+                            and tokens[j] not in deploy \
+                            and tokens[j] not in approval_words \
+                            and tokens[j] not in grant_words:
+                        i = j + 1
+                        continue
                 kept.append(tokens[i]); i += 1
             denial = {"no", "sin", "not", "never", "nunca", "jamas",
                       "ningun", "ninguna", "ninguno", "anti",
@@ -3622,11 +3742,19 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
                       "revocada", "congelado", "congelada",
                       "detenido", "detenida", "parado", "parada",
                       "pausado", "pausada", "paused", "delayed",
-                      "retrasado", "retrasada", "delay"}
+                      "retrasado", "retrasada", "delay",
+                      "withdrawn", "withdraw", "held", "halted",
+                      "stopped", "retenido", "retenida", "frenado",
+                      "frenada", "paralizado", "paralizada",
+                      "impedido", "impedida", "pospuesto",
+                      "pospuesta", "diferido", "diferida",
+                      "deferred", "adjourned"}
             stems = ("deneg", "rechaz", "cancel", "prohib", "negad",
                      "bloque", "reject", "refus", "revoc",
-                     "suspend", "aplaz", "pospon", "postpon",
-                     "vetad", "congel", "deten", "paus")
+                     "suspend", "aplaz", "pospon", "pospu",
+                     "postpon", "vetad", "congel", "deten", "paus",
+                     "withdraw", "reten", "fren", "paraliz",
+                     "imped", "diferid", "halt")
             return not any(tok in denial or tok.startswith(stems)
                            for tok in kept)
         approvals = [e for e in _vigente_events(db, "approval")
@@ -3641,7 +3769,7 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
         if not hard_only or incidents or approvals \
                 or pending_requests or _has(
                     "delivery", "approval", "approval-request",
-                    "incident"):
+                    "incident", "integration"):
             checks["sin_incidentes_abiertos"] = all(
                 s != "open" for s in incidents.values())
             checks["aprobacion_vigente"] = bool(approvals)
@@ -3713,6 +3841,32 @@ def success_criteria(db, run, errors_after=None, errors_before=None):
                 db, run, mode, level, errors_after, errors_before,
                 hard_only=hard).items():
             checks[key if not hard else f"{mode}:{key}"] = value
+    # 679/683: artefacto pendiente -> puerta en cualquier
+    # destino de mode-change. Reclasificar no lava una
+    # hypothesis sin experiment, un contract/interface-change
+    # breaking ni una integration sin mergear, sea cual sea el
+    # modo de origen o destino; se resuelven con su artefacto
+    # (experiment, supersedes breaking=false/merged, reject de
+    # hypothesis). Sin reclasificacion manda la puerta del modo
+    # vigente, como hasta ahora.
+    if len(visited) > 1:
+        hypotheses = _vigente_events(db, "hypothesis")
+        if hypotheses:
+            experiments = {e["reply_to"] for e in
+                           _vigente_events(db, "experiment")
+                           if e["reply_to"]}
+            checks["hypothesis_con_experiment"] = all(
+                e["seq"] in experiments for e in hypotheses)
+        contracts = [e for e in _vigente_events(db)
+                     if e["type"] in ("contract", "interface-change")]
+        if contracts:
+            checks["contract_sin_breaking_pendiente"] = not any(
+                meta_of(e).get("breaking") is True for e in contracts)
+        integrations = _vigente_events(db, "integration")
+        if integrations:
+            checks["integration_resuelta"] = all(
+                meta_of(e).get("state") == "merged"
+                for e in integrations)
     return checks
 
 

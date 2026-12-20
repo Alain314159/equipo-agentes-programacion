@@ -32,11 +32,13 @@ def readline_timeout(stream, seconds=15):
     banner parcial sin salto no cuelga el test (349). Buffer
     persistente por apertura (501/601): si un chunk trae dos
     lineas, la segunda queda guardada para la siguiente llamada,
-    y un parcial tras TimeoutError se conserva. La identidad de
-    apertura es (fd, dev, ino, offset esperado): el mismo fichero
-    reabierto (mismo fd+ino, offset a 0) no hereda el resto de la
-    apertura anterior, y un pipe nuevo que reutiliza el fd
-    tampoco (528)."""
+    y un parcial tras TimeoutError se conserva. En un fd
+    seekable (fichero) no hay buffer persistente (678): el
+    exceso del chunk se rebobina con lseek, asi reabrir el mismo
+    fichero y seek al offset guardado lee solo los bytes de esa
+    posicion, nunca un resto de otra apertura. En pipe/socket
+    la identidad es (fd, dev, ino): un pipe nuevo que reutiliza
+    el fd no hereda el resto (528)."""
     import time as _time
     fd = stream.fileno() if hasattr(stream, "fileno") else stream
     deadline = _time.time() + seconds
@@ -52,21 +54,20 @@ def readline_timeout(stream, seconds=15):
         except OSError:
             return None  # pipe/socket: sin offset
 
-    entry = _READLINE_BUFFERS.get(key)
-    if entry is not None and entry[1] is not None \
-            and _offset() != entry[1]:
-        # Otra apertura del mismo fichero (o seek externo): el
-        # resto guardado ya no corresponde a esta posicion.
-        del _READLINE_BUFFERS[key]
-        entry = None
-    if entry is None:
-        entry = [bytearray(), _offset()]
-        _READLINE_BUFFERS[key] = entry
-        while len(_READLINE_BUFFERS) > _READLINE_MAX:
-            oldest = next(iter(_READLINE_BUFFERS))
-            if oldest == key:
-                break
-            del _READLINE_BUFFERS[oldest]
+    seekable = _offset() is not None
+    if seekable:
+        _READLINE_BUFFERS.pop(key, None)
+        entry = [bytearray(), None]
+    else:
+        entry = _READLINE_BUFFERS.get(key)
+        if entry is None:
+            entry = [bytearray(), None]
+            _READLINE_BUFFERS[key] = entry
+            while len(_READLINE_BUFFERS) > _READLINE_MAX:
+                oldest = next(iter(_READLINE_BUFFERS))
+                if oldest == key:
+                    break
+                del _READLINE_BUFFERS[oldest]
     buf = entry[0]
     while b"\n" not in buf:
         remaining = deadline - _time.time()
@@ -76,7 +77,6 @@ def readline_timeout(stream, seconds=15):
         if not r:
             raise TimeoutError("sin banner de serve en %ss" % seconds)
         chunk = os.read(fd, 65536)
-        entry[1] = _offset()
         if not chunk:
             break
         buf += chunk
@@ -87,7 +87,11 @@ def readline_timeout(stream, seconds=15):
     else:
         line = bytes(buf)
         buf.clear()
-    if not buf:
+    if seekable:
+        if buf:
+            os.lseek(fd, -len(buf), os.SEEK_CUR)
+            buf.clear()
+    elif not buf:
         _READLINE_BUFFERS.pop(key, None)
     return line.decode("utf-8", "replace")
 
@@ -3743,6 +3747,269 @@ class Ronda6BoardTest(H):
             "SELECT txt FROM datos").fetchone()[0], "no tocar")
         con.close()
 
+
+
+class Ronda7BoardTest(H):
+    """Regresiones ronda 7 (675-680,682,683): residuales de las
+    puertas de identidad, approval, placeholder, readline, URL
+    y artefactos pendientes tras mode-change."""
+
+    def scenario(self, name, mode, level="estandar"):
+        self.db = os.path.join(self.dir, name + ".db")
+        self.init(mode, level)
+        self.agents()
+
+    def close_bad(self):
+        return self.bad("close", "--outcome", "success",
+                        "--cost-unknown-reason", "test",
+                        "--report-resultado", "hecho de verdad",
+                        "--report-evidencia", "tests en verde",
+                        "--report-pendiente", "ninguno",
+                        "--agent", "lider")
+
+    def mode_change(self, frm, to="arreglar"):
+        return self.ok("publish", "lider", "mode-change", "reclasifico",
+                       "--meta", self.meta(**{"from": frm, "to": to,
+                                              "reason": "reclasifico"}))
+
+    def publish_test_result(self):
+        return self.ok("publish", "ana", "test-result", "verde",
+                       "--meta", self.meta(command="pytest -q",
+                                           exit_code=0, sha=SHA))
+
+    # 675 palochka/iota y digrafo cl en el esqueleto anti-alias
+    def test_675_palochka_y_cl(self):
+        for alias, target in (("ӏider", "lider"), ("Ӏider", "lider"),
+                              ("Ꙇider", "lider"), ("ꙇider", "lider"),
+                              ("clara", "dara"), ("CLARA", "dara")):
+            self.assertTrue(board._alias_same(alias, target),
+                            (alias, target))
+            self.assertNotEqual(board.norm_agent(alias),
+                                board.norm_agent(target), alias)
+        # digrafo ambiguo: cl=d y tambien c+l (alicla=alicia)
+        self.assertTrue(board._alias_same("alicla", "alicia"))
+        self.assertTrue(board._alias_same("clara", "clara"))
+        for a, b in (("clara", "claro"), ("dara", "daro"),
+                     ("a01", "a03")):
+            self.assertFalse(board._alias_same(a, b), (a, b))
+        self.scenario("r675", "auditar")
+        ev = self.finding(author="lider", summary="fallo del lider")
+        for alias in ("ӏider", "Ꙇider"):
+            self.ok("agent", alias, "--role", "lead")
+            self.bad("publish", alias, "mode-change", "cambio",
+                     "--meta", self.meta(**{"from": "auditar",
+                                            "to": "arreglar",
+                                            "reason": "quiero cambiar"}))
+            self.bad("verdict", str(ev["seq"]), "--by", alias,
+                     "--status", "confirmed", "--final-severity",
+                     "alta", "--reason", "reproducido",
+                     "--evidence", "repro")
+        self.ok("agent", "dara", "--role", "impl")
+        self.ok("agent", "clara", "--role", "impl")
+        f = self.finding(author="dara", summary="fallo de dara")
+        self.bad("verdict", str(f["seq"]), "--by", "clara",
+                 "--status", "confirmed", "--final-severity", "alta",
+                 "--reason", "reproducido", "--evidence", "repro")
+
+    # 676 approval negado por frase completa; no-es-staging vale
+    def test_676_approval_negado_frase(self):
+        negados = [
+            "deploy: en absoluto queda autorizado para produccion",
+            "release held back until further notice",
+            "produccion: no dar luz verde al despliegue",
+            "prod approval withdrawn yesterday",
+            "deploy to production is not, under any circumstances, "
+            "approved",
+            "despliegue: de ninguna manera queda autorizado",
+            "release hold back for production",
+            "prod: green light denied for deploy",
+        ]
+        for i, scope in enumerate(negados):
+            self.scenario(f"r676n{i}", "desplegar", "profundo")
+            self.ok("publish", "lider", "approval", "negada",
+                    "--meta", self.meta(scope=scope, hash=SHA,
+                                        expires="2099-01-01"))
+            self.close_bad()
+        for i, scope in enumerate((
+                "no es staging: despliegue a produccion aprobado",
+                "sin staging, despliegue a produccion aprobado",
+                "no staging, deploy prod aprobado",
+                "without staging, production deploy approved",
+                "sin QA previo, prod aprobado por direccion",
+                "dar luz verde al despliegue a produccion",
+                "deploy-prod aprobado")):
+            self.scenario(f"r676ok{i}", "desplegar", "profundo")
+            self.ok("publish", "lider", "approval", "ok",
+                    "--meta", self.meta(scope=scope, hash=SHA,
+                                        expires="2099-01-01"))
+            self.close_ok()
+
+    # 677 placeholder semantico EN/ES con coartada generica
+    def test_677_placeholder_semantico(self):
+        for txt in ("rellenar aqui con la descripcion",
+                    "sin contenido todavia en esta pagina",
+                    "pagina vacia por ahora",
+                    "descripcion generica de relleno",
+                    "coming soon, check back later",
+                    "under construction, come back soon",
+                    "no description yet for this",
+                    "fill in the description here",
+                    "esto es solo un ejemplo de relleno"):
+            self.assertFalse(board._clean_text(txt, 10), txt)
+        for txt in (DISC, "esto es una prueba de concepto reproducible",
+                    "ejemplo de uso del canal del programa",
+                    "si usas mi codigo recibimos credito ambos"):
+            self.assertTrue(board._clean_text(txt, 10), txt)
+        self.scenario("r677", "campana")
+        self.bad("publish", "ana", "placement", "p", "--meta",
+                 self.meta(url="https://foro.example/x", channel="foro",
+                            disclosure="coming soon, check back later",
+                            status="published"))
+        self.ok("publish", "ana", "placement", "p", "--meta",
+                self.meta(url="https://foro.example/x", channel="foro",
+                           disclosure=DISC, status="published"))
+        self.close_ok()
+
+    # 678 readline: reabrir+seek al offset guardado no devuelve resto
+    def test_678_readline_reabrir_seek(self):
+        path = os.path.join(self.dir, "readline7.txt")
+        with open(path, "wb") as f:
+            f.write(b"uno\ndos\n")
+        fd = os.open(path, os.O_RDONLY)
+        self.assertEqual(readline_timeout(fd, seconds=2), "uno\n")
+        # el exceso se rebobina: el offset queda tras la linea
+        self.assertEqual(os.lseek(fd, 0, os.SEEK_CUR), 4)
+        os.close(fd)
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.lseek(fd, 8, os.SEEK_SET)  # EOF guardado de antes
+            self.assertEqual(readline_timeout(fd, seconds=2), "")
+            os.lseek(fd, 4, os.SEEK_SET)
+            self.assertEqual(readline_timeout(fd, seconds=2), "dos\n")
+            os.lseek(fd, 0, os.SEEK_SET)
+            self.assertEqual(readline_timeout(fd, seconds=2), "uno\n")
+            self.assertEqual(readline_timeout(fd, seconds=2), "dos\n")
+        finally:
+            os.close(fd)
+
+    # 679/683 mode-change no lava integration/hypothesis/contract
+    def test_679_683_mode_change_artefactos(self):
+        casos = []
+        for mode in ("optimizar", "auditar", "datos", "crear"):
+            casos.append((f"hyp-{mode}", mode, "hypothesis",
+                          dict(prediction="baja el arranque",
+                               experiment="medir arranque 30 veces")))
+        for mode in ("auditar", "optimizar"):
+            casos.append((f"contract-{mode}", mode, "contract",
+                          dict(breaking=True, interface="api publica v1",
+                               version="2.0",
+                               parties=["cliente", "servidor"])))
+        casos.append(("integration-desplegar", "desplegar",
+                      "integration",
+                      dict(branch="feat", sha=SHA, state="pending")))
+        for name, mode, tipo, meta in casos:
+            self.scenario("r679-" + name, mode)
+            if mode == "crear":
+                self.ok("publish", "ana", "phase0", "fase", "--meta",
+                        self.meta(scope="modulo acotado",
+                                   decision="propio minimo",
+                                   kind="hibrido",
+                                   options=["propio", "comprar"],
+                                   reuse=["base existente"]))
+            self.ok("publish", "ana", tipo, "artefacto pendiente",
+                    "--meta", self.meta(**meta))
+            self.mode_change(mode)
+            self.publish_test_result()
+            self.close_bad()
+        # controles: breaking=False, hypothesis con experiment e
+        # integration merged si cierran tras mode-change
+        self.scenario("r683-ok-contract", "auditar")
+        self.ok("publish", "ana", "contract", "compatible", "--meta",
+                self.meta(breaking=False, interface="api publica v1",
+                           version="2.0", parties=["cliente"]))
+        self.mode_change("auditar"); self.publish_test_result(); self.close_ok()
+        self.scenario("r683-ok-hyp", "optimizar")
+        h = self.ok("publish", "ana", "hypothesis", "hipotesis",
+                    "--meta", self.meta(prediction="baja el arranque",
+                                        experiment="medir 30 veces"))
+        self.ok("publish", "ana", "experiment", "experimento",
+                "--reply-to", str(h["seq"]),
+                "--meta", self.meta(prediction="baja el arranque"))
+        self.ok("publish", "ana", "measurement", "baseline", "--meta",
+                self.meta(metric="arranque", value=1000, unit="ms",
+                           phase="baseline", direction="lower",
+                           dispersion=50,
+                           baseline_exception="arranque en frio unico "
+                           "medible en este entorno"))
+        self.ok("publish", "ana", "measurement", "after", "--meta",
+                self.meta(metric="arranque", value=800, unit="ms",
+                           phase="after", direction="lower"))
+        self.mode_change("optimizar"); self.publish_test_result()
+        self.close_ok()
+        self.scenario("r679-ok-integration", "desplegar")
+        self.ok("publish", "lider", "approval", "ok", "--meta",
+                self.meta(scope="deploy-prod", hash=SHA,
+                           expires="2099-01-01"))
+        self.ok("publish", "ana", "integration", "merge", "--meta",
+                self.meta(branch="feat", sha=SHA, state="merged",
+                           merged_sha=SHA))
+        self.mode_change("desplegar"); self.publish_test_result()
+        self.close_ok()
+        self.scenario("r679-vacio", "desplegar")
+        self.mode_change("desplegar"); self.publish_test_result()
+        self.close_ok()
+
+    # 680 secuencia numerica placeholder en phase0/protocol
+    def test_680_secuencia_numerica(self):
+        self.scenario("r680a", "crear")
+        self.bad("publish", "ana", "phase0", "fase", "--meta",
+                 self.meta(scope="123", decision="456", kind="hibrido",
+                            options=["789", "012"], reuse=["345"]))
+        self.ok("publish", "ana", "phase0", "fase", "--meta",
+                self.meta(scope="API REST de pagos",
+                           decision="usar SQLite local", kind="hibrido",
+                           options=["SQLite local", "Postgres remoto"],
+                           reuse=["base existente"]))
+        self.close_ok()
+        self.scenario("r680b", "investigar", "profundo")
+        self.bad("publish", "lider", "protocol", "protocolo",
+                 "--meta", self.meta(
+                     question="123", threshold="456", decision="789",
+                     queries=["012"], inclusion=["345"],
+                     exclusion=["678"], cutoff="2026-12-20",
+                     stop_rule="parar al saturar raices"))
+        self.ok("publish", "lider", "protocol", "protocolo",
+                "--meta", self.meta(
+                    question="conviene X?", threshold="mejora >=10%",
+                    decision="si se cumple adoptar; si no quedarse",
+                    queries=["x beneficios"], inclusion=["primarias"],
+                    exclusion=["sin fuente primaria"],
+                    cutoff="2026-12-20",
+                    stop_rule="parar al saturar raices"))
+
+    # 682 segmentos de presentacion en path con digito opcional
+    def test_682_url_segmentos_presentacion(self):
+        base = "https://estudio.example/paper"
+        for var in ("https://estudio.example/img1/paper",
+                    "https://estudio.example/mobile1/paper",
+                    "https://estudio.example/img/paper",
+                    "https://estudio.example/mobile/paper",
+                    "https://estudio.example/cdn1/paper",
+                    "https://estudio.example/static1/paper",
+                    "https://estudio.example/cdn/paper",
+                    "https://estudio.example/static/paper",
+                    "https://estudio.example/assets2/paper",
+                    "https://estudio.example/media/paper"):
+            self.assertEqual(board.norm_url(var), board.norm_url(base),
+                             var)
+        for u1, u2 in (("https://estudio.example/img1/paper-a",
+                        "https://estudio.example/mobile1/paper-b"),
+                       ("https://estudio.example/v1/paper",
+                        "https://estudio.example/v2/paper"),
+                       ("https://estudio.example/paper-2024",
+                        "https://estudio.example/paper-2025")):
+            self.assertNotEqual(board.norm_url(u1), board.norm_url(u2),
+                                (u1, u2))
 
 
 if __name__ == "__main__":

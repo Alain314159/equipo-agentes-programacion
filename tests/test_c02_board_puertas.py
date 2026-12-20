@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import unittest
+from datetime import datetime, timedelta, timezone
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 sys.path.insert(0, os.path.dirname(__file__))
@@ -17,7 +18,8 @@ spec = importlib.util.spec_from_file_location(
 board = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(board)
 SHA = "0123456789abcdef0123456789abcdef01234567"
-FUTURE = "2099-01-01"
+FUTURE = (datetime.now(timezone.utc)
+          + timedelta(days=180)).date().isoformat()
 
 
 class H(unittest.TestCase):
@@ -233,13 +235,15 @@ class ApprovalTest(H):
         self.init("refactorizar"); self.agents()
         self.ok("task", "t1", "--title", "migrar zona",
                 "--meta", self.meta(zone="vieja"))
+        # 74: hash trivial rechazado tambien en objeto; el
+        # declarado no trivial se conserva, la huella va en sello
+        self.bad("publish", "lider", "approval", "exenta",
+                 "--meta", self.meta(scope="parity_exempt:t1",
+                                     hash="aaaaaaa", expires=FUTURE))
         ev = self.ok("publish", "lider", "approval", "exenta",
                      "--meta", self.meta(scope="parity_exempt:t1",
-                                         hash="aaaaaaa",
-                                         expires=FUTURE))
-        self.assertNotEqual(ev["meta"]["hash"], "aaaaaaa")
-        self.assertEqual(len(ev["meta"]["hash"]), 64)
-        # generico trivial si se rechaza
+                                         hash=SHA, expires=FUTURE))
+        self.assertEqual(ev["meta"]["hash"], SHA)
         self.bad("publish", "lider", "approval", "generica",
                  "--meta", self.meta(scope="prod", hash="0000000",
                                      expires=FUTURE))

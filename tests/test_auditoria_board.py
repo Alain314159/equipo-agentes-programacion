@@ -20,6 +20,8 @@ spec = importlib.util.spec_from_file_location(
 board = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(board)
 SHA = "0123456789abcdef0123456789abcdef01234567"
+from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+FUTURE = (_dt.now(_tz.utc) + _td(days=180)).date().isoformat()
 
 # Buffers por apertura: clave (fd, dev, ino) + offset esperado.
 # Acotado (601): como mucho _READLINE_MAX buffers, se expulsa el
@@ -1220,7 +1222,7 @@ class Ronda2BoardTest(H):
                 "--reason", "nuevo frente de prueba")
         ev2 = self.finding(
             retest_exception="no reproducible en este entorno local",
-            retest_exception_expires="2099-01-01")
+            retest_exception_expires=FUTURE)
         self.verdict_ok(ev2["seq"])
         self.bad("close", "--outcome", "success",
                  "--cost-unknown-reason", "test",
@@ -1230,7 +1232,7 @@ class Ronda2BoardTest(H):
         self.ok("publish", "lider", "approval", "excepcion aprobada",
                 "--meta", self.meta(
                     scope=f"retest_exception:{ev2['seq']}", hash=SHA,
-                    expires="2099-01-01"))
+                    expires=FUTURE))
         self.close_ok()
 
     def test_integracion_glob_y_parity_exempt_aprobada(self):
@@ -1286,7 +1288,7 @@ class Ronda2BoardTest(H):
                  "--report-pendiente", "ninguno", "--agent", "lider")
         self.ok("publish", "lider", "approval", "exenta aprobada",
                 "--meta", self.meta(scope="parity_exempt:t9", hash=SHA,
-                                    expires="2099-01-01"))
+                                    expires=FUTURE))
         self.close_ok()
 
     # 301,302,303,305 lavado por supersedes y coverage
@@ -1675,23 +1677,23 @@ class Ronda3BoardTest(H):
         self.init("auditar", "profundo"); self.agents()
         self.bad("publish", "lider", "approval", "preaprobado",
                  "--meta", self.meta(scope="retest_exception:2",
-                                     hash=SHA, expires="2099-01-01"))
+                                     hash=SHA, expires=FUTURE))
         ev = self.finding(
             retest_exception="no reproducible en este entorno local",
-            retest_exception_expires="2099-01-01")
+            retest_exception_expires=FUTURE)
         self.verdict_ok(ev["seq"])
         self.close_bad()
         self.ok("publish", "lider", "approval", "excepcion aprobada",
                 "--meta", self.meta(
                     scope=f"retest_exception:{ev['seq']}", hash=SHA,
-                    expires="2099-01-01"))
+                    expires=FUTURE))
         self.close_ok()
         self.ok("init", "--objective", "ref", "--mode", "refactorizar",
                 "--level", "profundo", "--force-new", "--agent", "lider",
                 "--reason", "nuevo frente de prueba")
         self.bad("publish", "lider", "approval", "preaprobado",
                  "--meta", self.meta(scope="parity_exempt:t9",
-                                     hash=SHA, expires="2099-01-01"))
+                                     hash=SHA, expires=FUTURE))
         self.ok("task", "t9", "--title", "tarea de prueba", "--meta", self.meta(
             parity_exempt="motivo real suficientemente largo"))
         c = self.ok("claim", "t9", "ana")
@@ -1704,7 +1706,7 @@ class Ronda3BoardTest(H):
         self.close_bad()
         self.ok("publish", "lider", "approval", "exenta aprobada",
                 "--meta", self.meta(scope="parity_exempt:t9", hash=SHA,
-                                    expires="2099-01-01"))
+                                    expires=FUTURE))
         self.close_ok()
 
     # 384,388 placeholders repetidos/lorem/acentuados
@@ -1977,7 +1979,7 @@ class Ronda3BoardTest(H):
                 self.meta(zone="b"))
         self.ok("publish", "lider", "approval", "cambio de zona",
                 "--meta", self.meta(scope="zone_change:t2:a->b",
-                                    hash=SHA, expires="2099-01-01"))
+                                    hash=SHA, expires=FUTURE))
         self.ok("publish", "ana", "parity-result", "paridad b",
                 "--meta", self.meta(zone="b", green=True,
                                     old_remaining=0,
@@ -2279,14 +2281,14 @@ class Ronda4BoardTest(H):
         self.init("refactorizar"); self.agents()
         self.bad("publish", "lider", "approval", "preaprobado",
                  "--meta", self.meta(scope="zone_change:t1:a->b",
-                                     hash=SHA, expires="2099-01-01"))
+                                     hash=SHA, expires=FUTURE))
         # approval tras declarar la zona origen, antes de redefinir: vale
         self.ok("task", "t1", "--title", "tarea de prueba", "--meta",
                 self.meta(zone="a"))
         c = self.ok("claim", "t1", "ana")
         self.ok("publish", "lider", "approval", "cambio de zona",
                 "--meta", self.meta(scope="zone_change:t1:a->b",
-                                    hash=SHA, expires="2099-01-01"))
+                                    hash=SHA, expires=FUTURE))
         self.ok("task", "t1", "--title", "tarea de prueba", "--by", "ana",
                 "--lease-token", c["lease_token"], "--meta",
                 self.meta(zone="b"))
@@ -2309,7 +2311,7 @@ class Ronda4BoardTest(H):
                 self.meta(zone="b"))
         self.bad("publish", "lider", "approval", "zona inventada",
                  "--meta", self.meta(scope="zone_change:t2:a->b",
-                                     hash=SHA, expires="2099-01-01"))
+                                     hash=SHA, expires=FUTURE))
 
     # 470 misma fuente variantes URL
     def test_470_fuente_variantes_url(self):
@@ -2478,15 +2480,15 @@ class Ronda4BoardTest(H):
                 "--meta", self.meta(artifact="web", sha=SHA))
         self.ok("publish", "ana", "approval", "autoaprobado", "--meta",
                 self.meta(scope="prod", hash="deadbeef",
-                          expires="2099-01-01"))
+                          expires=FUTURE))
         self.close_bad()
         self.ok("publish", "lider", "approval", "scope ajeno",
                 "--meta", self.meta(scope="otra-cosa-sin-relacion",
-                                    hash=SHA, expires="2099-01-01"))
+                                    hash=SHA, expires=FUTURE))
         self.close_bad()
         self.ok("publish", "lider", "approval", "aprobado prod",
                 "--meta", self.meta(scope="deploy:web", hash=SHA,
-                                    expires="2099-01-01"))
+                                    expires=FUTURE))
         self.close_ok()
 
     def _legacy_uv2(self, path):
@@ -3018,13 +3020,13 @@ class Ronda5BoardTest(H):
                                           exit_code=0, sha=SHA))
         self.ok("publish", "beto", "approval", "exenta por beto",
                 "--meta", self.meta(scope="parity_exempt:t9", hash=SHA,
-                                    expires="2099-01-01"))
+                                    expires=FUTURE))
         self.bad("task-status", "t9", "done", "--by", "ana",
                  "--lease-token", c["lease_token"],
                  "--evidence", "tests en verde")
         self.ok("publish", "lider", "approval", "exenta aprobada",
                 "--meta", self.meta(scope="parity_exempt:t9", hash=SHA,
-                                    expires="2099-01-01"))
+                                    expires=FUTURE))
         self.ok("task-status", "t9", "done", "--by", "ana",
                 "--lease-token", c["lease_token"],
                 "--evidence", "tests en verde")
@@ -3047,17 +3049,17 @@ class Ronda5BoardTest(H):
             if " " in scope:
                 self.bad("publish", "lider", "approval", "negada",
                          "--meta", self.meta(scope=scope, hash=SHA,
-                                             expires="2099-01-01"))
+                                             expires=FUTURE))
             else:
                 self.ok("publish", "lider", "approval", "negada",
                         "--meta", self.meta(scope=scope, hash=SHA,
-                                            expires="2099-01-01"))
+                                            expires=FUTURE))
         self.close_bad()
         self.ok("publish", "ana", "delivery", "entrega web",
                 "--meta", self.meta(artifact="web", sha=SHA))
         self.ok("publish", "lider", "approval", "aprobado",
                 "--meta", self.meta(scope="deploy:web",
-                                    hash=SHA, expires="2099-01-01"))
+                                    hash=SHA, expires=FUTURE))
         self.close_ok()
 
     # 542 misma fuente: variantes URL de presentacion/sesion
@@ -3291,7 +3293,7 @@ class Ronda5BoardTest(H):
         self.close_bad()
         self.ok("publish", "lider", "approval", "aprobado prod",
                 "--meta", self.meta(scope="deploy:web", hash=SHA,
-                                    expires="2099-01-01"))
+                                    expires=FUTURE))
         self.close_ok()
         # investigar sin preguntas ni claims reclasifica y cierra
         self.ok("init", "--objective", "inv", "--mode", "investigar",
@@ -3609,7 +3611,7 @@ class Ronda6BoardTest(H):
             # prosa negada ni publica como approval estructurada
             self.bad("publish", "lider", "approval", "negada",
                      "--meta", self.meta(scope=scope, hash=SHA,
-                                         expires="2099-01-01"))
+                                         expires=FUTURE))
             self.close_bad()
         self.ok("init", "--objective", "ok", "--mode", "desplegar",
                 "--level", "profundo", "--force-new",
@@ -3619,7 +3621,7 @@ class Ronda6BoardTest(H):
                 "--meta", self.meta(artifact="web", sha=SHA))
         self.ok("publish", "lider", "approval", "ok", "--meta",
                 self.meta(scope="deploy:web", hash=SHA,
-                           expires="2099-01-01"))
+                           expires=FUTURE))
         self.close_ok()
 
     # 598 URL variantes presentacion/idioma/extension/subdominio+digito
@@ -3955,14 +3957,14 @@ class Ronda7BoardTest(H):
             # prosa negada ni publica como approval estructurada
             self.bad("publish", "lider", "approval", "negada",
                      "--meta", self.meta(scope=scope, hash=SHA,
-                                         expires="2099-01-01"))
+                                         expires=FUTURE))
             self.close_bad()
         self.scenario("r676ok", "desplegar", "profundo")
         self.ok("publish", "ana", "delivery", "entrega web",
                 "--meta", self.meta(artifact="web", sha=SHA))
         self.ok("publish", "lider", "approval", "ok",
                 "--meta", self.meta(scope="deploy:web", hash=SHA,
-                                    expires="2099-01-01"))
+                                    expires=FUTURE))
         self.close_ok()
 
     # 677 placeholder semantico EN/ES con coartada generica
@@ -4072,7 +4074,7 @@ class Ronda7BoardTest(H):
                 "--meta", self.meta(artifact="web", sha=SHA))
         self.ok("publish", "lider", "approval", "ok", "--meta",
                 self.meta(scope="deploy:web", hash=SHA,
-                           expires="2099-01-01"))
+                           expires=FUTURE))
         self.ok("publish", "ana", "integration", "merge", "--meta",
                 self.meta(branch="feat", sha=SHA, state="merged",
                            merged_sha=SHA))

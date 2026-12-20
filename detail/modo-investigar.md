@@ -111,3 +111,11 @@ separada, un explorador por frente real, sintesis del lider;
 **profundo** = todo lo anterior + protocolo en pizarra (puerta de
 cierre), cribado duplicado, ACH, GRADE-lite y cierre auditable completo.
 Pregunta de un dato = 1 agente, en cualquier nivel.
+
+**Puerta de cierre en codigo** (`close --outcome success` bloquea sin):
+checks `preguntas_respondidas` (>0 subpreguntas `question` y todas
+respondidas), `claims_con_2_fuentes` (>=1 claim confirmado, cada
+confirmado con >=2 raices independientes y >=1 fuente primaria, y
+ningun claim fuera de confirmado/rechazado) y, en profundo,
+`protocol` (protocolo pre-registrado completo antes de la primera
+question/claim/source). `snapshot --research` muestra el estado.

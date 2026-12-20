@@ -19,7 +19,8 @@ objetivo sea codigo abierto o copia autorizada.
    primero: setuid, demonios root, parsers de entrada no confiable,
    fronteras de confianza). Inventario determinista + lectura manual
    dirigida; cada candidato entra como `finding` falsable
-   (location/scenario/evidence/fix/check), nadie se autoverifica.
+   (location/scenario/evidence/fix/check), nadie se autoverifica con
+   su nombre (identidad sin auth: `detail/pizarra.md`).
 3. **Laboratorio local**: version exacta fijada (commit/paquete),
    entorno reproducible y desechable, sin red salvo necesidad escrita.
    Fuzzing/SAST como capas que fallan distinto, no como veredicto.

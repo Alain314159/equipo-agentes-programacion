@@ -38,14 +38,15 @@ pasa a arreglar/crear/refactorizar.
 - **Bruto**: cada candidato entra como `publish <autor> finding
   "<titulo>" --meta '{"location":"ruta:linea","scenario":"...",
   "evidence":"...","fix":"...","check":"..."}'` (nace `proposed`,
-  nadie se autoverifica). Lo que no cumple el formato no entra.
+  nadie se autoverifica con su nombre; identidad sin auth, ver
+  `detail/pizarra.md`). Lo que no cumple el formato no entra.
 - **Canonico**: deduplicar por causa raiz, no por sintoma: variantes de
   la misma clase se fusionan en un hallazgo canonico y los demas se
   retiran con `reject --reason "duplicado de #<seq>"`; severidad
   propuesta y dimension en el meta (`impact/risk/exposure/effort`,
   `bucket`).
 - **Veredicto**: verificador independiente (nunca el autor; la pizarra
-  lo bloquea) con `B verdict <seq> --by <verificador> --status
+  lo bloquea por nombre —integridad de proceso, no autenticacion—) con `B verdict <seq> --by <verificador> --status
   confirmed|uncertain|rejected --final-severity critica|alta|media|baja
   --reason "..." --evidence "..."`. Solo `confirmed` entra al informe
   principal; `uncertain` va aparte con que lo resolveria.
@@ -54,7 +55,14 @@ pasa a arreglar/crear/refactorizar.
   sale de ahi, no de memoria. Siguiente paso y dueno por hallazgo.
 - **Retest**: tras el arreglo, el verificador repite el `check` del
   hallazgo y publica el resultado enlazado; sin retest verde o excepcion
-  con caducidad, la auditoria no se cierra.
+  con caducidad, la auditoria no se cierra. En codigo: `test-result`
+  verde (`exit_code: 0`) con `meta.retest_of: <seq del finding>`, de un
+  agente distinto del autor (cadena incluida) y posterior al verdict;
+  o excepcion declarada en el meta del finding
+  (`retest_exception` texto real + `retest_exception_expires` ISO
+  futura) Y `approval` estructurada de lider o del verificador (nunca
+  el autor) con `scope:"retest_exception:<seq>"`, `hash` y `expires`.
+  La excepcion autodeclarada sin esa approval no basta.
 Exito = hallazgos confirmados sin falsos positivos que se convierten en
 decisiones, no longitud del informe.
 
@@ -102,3 +110,11 @@ de CVE reales; fuzzing y SAST apenas se solapan; auditor IA sin filtro
    (confirmados/descartados); frente que descarta >80% tiene mal el
    prompt o la dimension. Declarar no cubierto siempre; recall real
    ~50% en el mejor caso: reduce riesgo, no certifica ausencia.
+
+**Puerta de cierre en codigo** (`close --outcome success` bloquea sin):
+checks `findings_con_verdict` (ningun finding `pending` ni
+`uncertain`), `confirmados_con_retest` (cada confirmado con retest o
+excepcion aprobada, arriba) y `cobertura_o_findings` (>=1 finding
+decidido, o busqueda negativa con `meta.coverage` real en el
+`final-report` o en una `disclosure` `no-finding`): auditar no cierra
+vacuo.

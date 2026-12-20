@@ -1,11 +1,23 @@
 #!/usr/bin/env python3
 """Smoke de documentacion (auditoria 2026-12-20, seq 93-97/113):
 
-- Los bloques bash del README que usan scripts/ se ejecutan tal cual,
-  en orden, en una copia temporal del repo: uso rapido hasta
-  `close --outcome success`, auditoria con agentes registrados y seq
-  real, lanzador validate/launch/verify, investigar y campana. Si un
-  comando del README se rompe, este test (y CI) se pone rojo.
+- Los bloques shell del README que usan scripts/ se ejecutan tal cual,
+  en orden y POR BLOQUE (proceso propio con marcador de fin: un
+  `exit 0` anticipado no salta las aserciones en verde), en una copia
+  temporal del repo con HOME temporal y entorno limpio (sin heredar
+  ENJAMBRE_SKILLS_DIR ni el HOME real: prueba maquina limpia): uso
+  rapido hasta `close --outcome success`, auditoria con agentes
+  registrados y seq real, lanzador validate/launch/verify, perfil,
+  investigar y campana, cada bloque con su asercion propia. El parser
+  de fences es CommonMark (bash/sh/shell en cualquier caja, tilde,
+  espacios, CRLF): un bloque shell no puede escaparse del smoke por
+  como este cercado; el unico exento es el de clone. Si un comando del
+  README se rompe, este test (y CI) se pone rojo.
+- Coherencia doc<->codigo: marcadores obligatorios de cada puerta
+  (approval deploy:, measurement/split, parity, phase0, identidad sin
+  auth, sin_perfil solo-lectura, matriz de kinds, bubblewrap, coste
+  idempotente, comandos nuevos, esquema del plan) en el detail/README/
+  extracto que debe ensenarla, y techo de bytes por detail.
 - El README menciona el lanzador y los perfiles (enjambre.py,
   perfiles_dir): la doc no puede quedarse atras del HEAD. El bloque
   con perfil se ejecuta de verdad: la copia temporal lleva tambien
@@ -33,8 +45,51 @@ README = os.path.join(ROOT, "README.md")
 TIMEOUT = 180
 
 
-def bloques_bash(texto):
-    return re.findall(r"```bash\n(.*?)```", texto, re.DOTALL)
+_FENCE_ABRE = re.compile(
+    r"^ {0,3}(`{3,}|~{3,})[ \t]*([A-Za-z0-9_+.-]*)[ \t]*$")
+_LANGS_SHELL = {"bash", "sh", "shell"}
+
+
+def bloques_fence(texto):
+    """[(lang, cuerpo)] de todos los bloques cercados CommonMark:
+    backtick o tilde, info string en cualquier caja, CRLF y hasta 3
+    espacios de indentacion. Fence sin cerrar = error, no silencio."""
+    bloques, actual = [], None
+    for linea in texto.splitlines():
+        if actual is None:
+            m = _FENCE_ABRE.match(linea)
+            if m:
+                actual = [m.group(1), m.group(2).casefold(), []]
+        else:
+            cierre = re.match(
+                r"^ {0,3}(%s{%d,})[ \t]*$"
+                % (re.escape(actual[0][0]), len(actual[0])), linea)
+            if cierre:
+                bloques.append((actual[1], "\n".join(actual[2]) + "\n"))
+                actual = None
+            else:
+                actual[2].append(linea)
+    if actual is not None:
+        raise ValueError("fence sin cerrar: %s%s" % (actual[0], actual[1]))
+    return bloques
+
+
+def bloques_shell(texto):
+    return [cuerpo for lang, cuerpo in bloques_fence(texto)
+            if lang in _LANGS_SHELL]
+
+
+# Asercion propia por bloque ejecutable: (marca en el bloque,
+# [textos que su salida debe contener]). Un bloque nuevo sin entrada
+# aqui pone el test rojo: nada se ejecuta sin asercion propia.
+_ASERCIONES_BLOQUE = (
+    ("work/demo", ('"outcome": "success"', '"informe_final": true')),
+    ("work/auditoria", ("Hallazgos confirmados",)),
+    ("work/lanzador", ("verify sale 1",)),
+    ("work/perfil", ("work/perfil/briefs/verificador.md",)),
+    ("work/investigar", ("Protocolo pre-registrado #",
+                         "Campana: 1 placements", "canjes 3 por ola")),
+)
 
 
 class ReadmeSmokeTest(unittest.TestCase):
@@ -42,8 +97,9 @@ class ReadmeSmokeTest(unittest.TestCase):
         with open(README, encoding="utf-8") as fh:
             texto = fh.read()
         # El bloque de clone/unittest no se ejecuta (url de ejemplo y la
-        # suite ya corre en CI); todo bloque que toca scripts/ si.
-        todos = bloques_bash(texto)
+        # suite ya corre en CI); todo bloque shell que toca scripts/ si,
+        # este cercado como este (bash/sh/shell, tilde, CRLF...).
+        todos = bloques_shell(texto)
         bloques = [b for b in todos if "scripts/" in b]
         # Ningun bloque puede escaparse del smoke por no mencionar
         # scripts/: el unico exento es el de clone (url de ejemplo).
@@ -65,29 +121,67 @@ class ReadmeSmokeTest(unittest.TestCase):
             for nombre in ("manifiesto.json", "SKILL.md"):
                 shutil.copy(os.path.join(ROOT, nombre),
                             os.path.join(tmp, nombre))
-            guion = "set -euo pipefail\n" + "\n".join(bloques)
-            r = subprocess.run(["bash", "-c", guion], cwd=tmp,
-                               capture_output=True, text=True,
-                               timeout=TIMEOUT)
-            self.assertEqual(
-                r.returncode, 0,
-                "bloques README fallaron:\n" + r.stdout[-3000:]
-                + r.stderr[-3000:])
-            # El uso rapido cerro en success de verdad, no de boquilla.
-            self.assertIn('"outcome": "success"', r.stdout)
-            self.assertIn('"informe_final": true', r.stdout)
-            # La auditoria confirmo el hallazgo publicado.
-            self.assertIn("Hallazgos confirmados", r.stdout)
-            # El lanzador monto pizarra y briefs; verify avisa sin cierre.
+            # Maquina limpia: HOME temporal vacio y entorno minimo, sin
+            # heredar ENJAMBRE_SKILLS_DIR/PYTHONPATH/config de git real.
+            home = os.path.join(tmp, "home-vacio")
+            os.makedirs(home)
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                   "HOME": home, "TMPDIR": tmp, "LANG": "C.UTF-8",
+                   "GIT_CONFIG_NOSYSTEM": "1"}
+            # Por bloque, en orden y en el mismo arbol (los bloques se
+            # apoyan en work/ de los anteriores solo por convencion de
+            # rutas), pero proceso propio con marcador de fin: si un
+            # bloque sale antes de tiempo (exit 0 anticipado) el
+            # marcador no aparece y el test se pone rojo.
+            for i, bloque in enumerate(bloques):
+                esperadas = [salidas for marca, salidas
+                             in _ASERCIONES_BLOQUE if marca in bloque]
+                self.assertEqual(
+                    len(esperadas), 1,
+                    "bloque %d sin asercion propia unica: %r"
+                    % (i, bloque[:120]))
+                marcador = "__FIN_BLOQUE_%d__" % i
+                guion = ("set -euo pipefail\n" + bloque
+                         + "\necho " + marcador + "\n")
+                r = subprocess.run(["bash", "-c", guion], cwd=tmp, env=env,
+                                   capture_output=True, text=True,
+                                   timeout=TIMEOUT)
+                self.assertEqual(
+                    r.returncode, 0,
+                    "bloque README %d fallo:\n" % i
+                    + r.stdout[-3000:] + r.stderr[-3000:])
+                self.assertIn(
+                    marcador, r.stdout.splitlines(),
+                    "bloque %d no llego al final (exit anticipado?):\n"
+                    % i + r.stdout[-2000:])
+                for esperada in esperadas[0]:
+                    self.assertIn(
+                        esperada, r.stdout,
+                        "bloque %d: falta %r en su salida" % (i, esperada))
+            # El lanzador monto pizarra y briefs.
             self.assertTrue(os.path.exists(
                 os.path.join(tmp, "work", "lanzador", "briefs", "impl.md")))
-            self.assertIn("verify sale 1", r.stdout)
             # El ejemplo con perfil monto briefs con el perfil dentro.
             brief = os.path.join(tmp, "work", "perfil", "briefs",
                                  "verificador.md")
             self.assertTrue(os.path.exists(brief))
             with open(brief, encoding="utf-8") as fh:
                 self.assertIn("verificador-independiente", fh.read())
+
+    def test_parser_fences_no_deja_escapar_bloques_shell(self):
+        texto = (
+            "```bash\necho a\n```\n"
+            "~~~sh\necho b\n~~~\n"
+            "``` Bash \r\necho c\r\n```\r\n"
+            "````shell\necho d\n``` no cierra\n````\n"
+            "```text\nno shell\n```\n"
+            "```\nsin lang\n```\n")
+        self.assertEqual(
+            bloques_shell(texto),
+            ["echo a\n", "echo b\n", "echo c\n",
+             "echo d\n``` no cierra\n"])
+        with self.assertRaises(ValueError):
+            bloques_fence("```bash\necho sin cierre\n")
 
     def test_readme_menciona_lanzador_y_perfiles(self):
         with open(README, encoding="utf-8") as fh:
@@ -119,6 +213,100 @@ class SkillCargaProgresivaTest(unittest.TestCase):
             self.assertTrue(os.path.exists(
                 os.path.join(ROOT, "detail", "%s.md" % comun)), comun)
             self.assertIn("detail/%s.md" % comun, nucleo)
+
+
+class DocsCoherenciaTest(unittest.TestCase):
+    """Cada puerta de codigo se ensena donde se lee el protocolo: si un
+    cluster cambia una puerta y la doc no, este test se pone rojo."""
+
+    def _texto(self, *partes):
+        with open(os.path.join(ROOT, *partes), encoding="utf-8") as fh:
+            return re.sub(r"\s+", " ", fh.read())
+
+    def test_puertas_de_cierre_por_modo_en_su_detail(self):
+        casos = {
+            "modo-desplegar.md": ("deploy:<artefacto>", "delivery",
+                                  "incident", "approval-request",
+                                  "aprobacion_vigente"),
+            "modo-datos.md": ("measurement", "meta.split",
+                              "baseline_exception", "split_declarado"),
+            "modo-optimizar.md": ("measurement", "baseline_exception",
+                                  "baseline_y_after"),
+            "modo-refactorizar.md": ("parity-result", "parity_exempt:",
+                                     "zone_change:", "paridad_completa"),
+            "modo-crear.md": ("phase0", "options", "kind: phase0"),
+            "modo-arreglar.md": ("evidencia_test_o_errores",
+                                 "integration"),
+            "modo-auditar.md": ("retest_of", "retest_exception:",
+                                "confirmados_con_retest"),
+            "modo-investigar.md": ("claims_con_2_fuentes",
+                                   "preguntas_respondidas"),
+            "modo-campana.md": ("placements", "disclosure"),
+            "modo-seguridad.md": ("security-scope", "disclosure"),
+        }
+        for fichero, marcas in casos.items():
+            texto = self._texto("detail", fichero)
+            for marca in marcas:
+                self.assertIn(marca, texto, "%s: falta %r" % (fichero, marca))
+
+    def test_identidad_approval_coste_y_comandos_nuevos(self):
+        for partes in (("SKILL.md",), ("README.md",),
+                       ("detail", "pizarra.md"),
+                       ("skills", "enjambre-seguridad", "SKILL.md")):
+            texto = self._texto(*partes)
+            self.assertIn("etiqueta, no una credencial", texto, partes)
+            self.assertIn("idempotency-key", texto, partes)
+        pizarra = self._texto("detail", "pizarra.md")
+        for marca in ("deploy:<artefacto>", "retest_exception:<seq>",
+                      "parity_exempt:<tarea>", "zone_change:<tarea>",
+                      "approval-request", "backup", "restore", "integrity",
+                      "agent-status", "[--task <id>]", "120 s",
+                      "incremento"):
+            self.assertIn(marca, pizarra, marca)
+        readme = self._texto("README.md")
+        for marca in ("--idempotency-key implementa-final",
+                      "reclaim --task <id>", "comando_solo_lectura",
+                      "presupuesto_bytes", "backup", "restore --yes"):
+            self.assertIn(marca, readme, marca)
+
+    def test_sin_perfil_matriz_bwrap_y_esquema_plan(self):
+        brief = self._texto("detail", "brief.md")
+        for marca in ("sin_perfil_motivo", "solo-lectura por defecto",
+                      "write: []", "Matriz kind",
+                      "`write`, `docs`, `integration`, `deploy`, "
+                      "`campaign`, `phase0`",
+                      "read`, `audit`, `review`, `scope`, `research`, `test",
+                      "comando_solo_lectura", "bubblewrap",
+                      "Esquema del plan", "presupuesto_bytes",
+                      "coordinator", "dentro", "launch-lock"):
+            self.assertIn(marca, brief, marca)
+        for partes in (("README.md",),
+                       ("skills", "enjambre-seguridad", "SKILL.md")):
+            texto = self._texto(*partes)
+            for marca in ("solo-lectura por defecto",
+                          "comando_solo_lectura", "bubblewrap"):
+                self.assertIn(marca, texto, (partes, marca))
+
+    def test_extracto_seguridad_al_dia(self):
+        texto = self._texto("skills", "enjambre-seguridad", "SKILL.md")
+        self.assertIn("<repo>/scripts/board.py", texto)
+        self.assertNotIn("14.800", texto)
+        self.assertNotIn("<skill>/scripts/board.py", texto)
+        for marca in ("backup", "restore", "integrity", "agent-status",
+                      "retest_exception:<seq>"):
+            self.assertIn(marca, texto, marca)
+
+    def test_techo_bytes_por_detail(self):
+        # El nucleo tiene presupuesto (16.000); los details tambien, o
+        # crecen por cluster sin que nadie lo note. Techo con holgura
+        # sobre el mayor actual (brief.md): subirlo es decision, no
+        # accidente.
+        detalle = os.path.join(ROOT, "detail")
+        for nombre in sorted(os.listdir(detalle)):
+            if nombre.endswith(".md"):
+                self.assertLessEqual(
+                    os.path.getsize(os.path.join(detalle, nombre)), 10000,
+                    "detail/%s supera el techo de 10.000 B" % nombre)
 
 
 class CiDocsTest(unittest.TestCase):

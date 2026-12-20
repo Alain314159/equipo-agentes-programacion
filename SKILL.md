@@ -24,8 +24,22 @@ cerrar: `B close --outcome success|failed|dissolved|abandoned --reason ...`
 con errores antes/despues si se contaron. Cierre success exige en
 codigo: ningun important/critical sin ack y coste registrado
 (`close --input-tokens N --output-tokens N` lo captura en el propio
-cierre, o `cost` durante el trabajo) o desconocido explicito con
-`--cost-unknown-reason '<motivo>'`. Sin registro no hay metrica.
+cierre, o `cost` durante el trabajo: `cost` registra un **incremento**
+con `--idempotency-key` (reintento seguro, no cuenta dos veces; sin
+clave, duplicado exacto en 120 s tampoco cuenta salvo `--force`),
+mientras `close --input-tokens` declara el **total** del run) o
+desconocido explicito con `--cost-unknown-reason '<motivo>'`. Sin
+registro no hay metrica.
+**Identidad sin autenticacion (residual declarado)**: pizarra local,
+el nombre de agente es una etiqueta, no una credencial; con shell y el
+mismo uid se puede actuar con cualquier nombre. Las puertas de
+lider/independencia/ack son integridad de proceso frente a agentes
+que usan la CLI, no seguridad frente a un actor local decidido
+(mitigaciones y `--by` en `detail/pizarra.md`). Las puertas de cierre
+de cada modo (eventos exactos que exige `close success`:
+`phase0`, `measurement`, `parity-result`, `delivery`+`approval
+deploy:<artefacto>`...) viven en el detail del modo; la approval es
+estructurada, nunca prosa (`detail/pizarra.md`).
 **Informe final en la pizarra, no en el mensaje del agente** (fallo real
 2026-12-19: coordinadores terminaron sin dar reporte dos veces): el
 cierre success exige ademas `--report-resultado '<hecho>'

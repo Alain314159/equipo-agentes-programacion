@@ -15,9 +15,19 @@ lleva ademas kind (base|pair), los OID de commit de a/b y tree_oid, el
 arbol resultante de la fusion simulada (en conflicto, el arbol con los
 marcadores; sirve para inspeccionar con `git ls-tree <tree_oid>`).
 Codigo de salida: 0 todo limpio, 1 hay conflictos, 2 error (repo no
-valido, refs inexistentes o fallo de git). Una ref inexistente nunca se
+valido, refs inexistentes, fallo de git o error de uso: tambien los de
+argparse salen en JSON por stdout). Una ref inexistente nunca se
 cuenta como limpia ni como conflicto: va en missing_refs, gate.ok=false
 y los checks que si se pueden hacer se hacen igualmente.
+La puerta es solo TEXTUAL (gate.scope="textual", gate.semantic=false):
+merge-tree limpio no garantiza compatibilidad semantica ni de API
+(p. ej. una rama cambia la aridad de una funcion y otra anade llamadas
+viejas: fusiona limpio y rompe al ejecutar). La rama base repetida en
+la lista se deduplica y un check de un commit contra si mismo es
+trivial: no cuenta como limpio ni entra en tree_oids.
+Los nombres de archivo no-UTF8 se transportan con surrogateescape y
+core.quotePath=false (sin octales para acentos); en el JSON los
+surrogates salen escapados (\\udcXX) y json.loads los recupera.
 """
 import argparse
 import itertools
@@ -31,8 +41,67 @@ _OID_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 
 
 def _git(repo, *argv):
-    return subprocess.run(["git", "-C", repo, *argv],
-                          capture_output=True, text=True)
+    """git en bytes, decodificado con surrogateescape.
+
+    text=True (UTF-8 estricto) tumbaba el proceso con un nombre de
+    archivo no-UTF8 en conflicto: UnicodeDecodeError, stdout vacio y
+    rc=1 indistinguible de "hay conflictos". quotePath=false evita que
+    git cite los nombres con acentos como octales ("\\303\\251").
+    """
+    r = subprocess.run(["git", "-c", "core.quotePath=false", "-C", repo,
+                        *argv], capture_output=True)
+    r.stdout = r.stdout.decode("utf-8", errors="surrogateescape")
+    r.stderr = r.stderr.decode("utf-8", errors="surrogateescape")
+    return r
+
+
+def _unquote_git_path(line):
+    """Deshace el citado C de git ("a\\nb", "\\303\\251", "\\377").
+
+    Con quotePath=false los acentos salen crudos, pero git sigue
+    citando nombres con comillas, barra invertida o caracteres de
+    control; los octales son bytes crudos (posiblemente no-UTF8).
+    """
+    if len(line) < 2 or line[0] != '"' or line[-1] != '"':
+        return line
+    body = line[1:-1]
+    out = bytearray()
+    i = 0
+    escapes = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9,
+               "v": 11, "\\": 92, '"': 34}
+    while i < len(body):
+        ch = body[i]
+        if ch == "\\" and i + 1 < len(body):
+            nxt = body[i + 1]
+            if nxt in "01234567":
+                j = i + 1
+                while j < len(body) and j < i + 4 and body[j] in "01234567":
+                    j += 1
+                out.append(int(body[i + 1:j], 8) & 0xFF)
+                i = j
+                continue
+            if nxt in escapes:
+                out.append(escapes[nxt])
+                i += 2
+                continue
+        out.extend(ch.encode("utf-8", errors="surrogateescape"))
+        i += 1
+    return out.decode("utf-8", errors="surrogateescape")
+
+
+def _gate(checked=0, conflicts=0, errors=1, tree_oids=None, ok=False):
+    return {"all_clean": ok, "ok": ok, "checked": checked,
+            "conflicts": conflicts, "errors": errors,
+            "tree_oids": tree_oids or {},
+            "scope": "textual", "semantic": False,
+            "note": "solo fusion textual (merge-tree); limpio no "
+                    "garantiza compatibilidad semantica ni de API"}
+
+
+def _emit_json(obj):
+    """JSON siempre, tambien con surrogates: ensure_ascii los escapa
+    como \\udcXX (JSON valido) y json.loads los recupera exactos."""
+    sys.stdout.write(json.dumps(obj, ensure_ascii=True, indent=1) + "\n")
 
 
 def resolve_ref(repo, ref):
@@ -66,9 +135,9 @@ def merge_tree(repo, a, b, a_oid, b_oid, kind):
         # seccion son archivos; los mensajes no se cuelan como tales.
         files = []
         for ln in lines[1:]:
-            if not ln.strip():
+            if not ln:
                 break
-            files.append(ln.strip())
+            files.append(_unquote_git_path(ln))
         check["conflicted_files"] = files
         return check
     check["error"] = (r.stderr.strip() or r.stdout.strip()
@@ -78,9 +147,14 @@ def merge_tree(repo, a, b, a_oid, b_oid, kind):
 
 def check_branches(repo, base, branches, pairs=True, against_base=True):
     """Informe completo; no lanza por refs/repo malos, los reporta."""
-    branches = list(dict.fromkeys(branches))  # dedupe, orden estable
+    # Dedupe con orden estable y fuera la base de la lista de ramas:
+    # base contra si misma es trivial y, combinada con pares, duplicaba
+    # claves en tree_oids (checked=3, tree_oids=2) y daba all_clean
+    # sin comprobar nada real.
+    branches = [b for b in dict.fromkeys(branches) if b != base]
     report = {"repo": repo, "base": base, "branches": branches,
-              "checks": [], "missing_refs": [], "all_clean": False}
+              "checks": [], "missing_refs": [], "skipped_trivial": [],
+              "all_clean": False}
     if not os.path.isdir(repo):
         report["error"] = f"repo no existe o no es un directorio: {repo}"
         return report, 2
@@ -104,9 +178,19 @@ def check_branches(repo, base, branches, pairs=True, against_base=True):
     if pairs:
         todo += [(x, y, "pair")
                  for x, y in itertools.combinations(branches, 2)]
+    seen_pairs = set()
     for a, b, kind in todo:
+        if (a, b) in seen_pairs:
+            continue  # misma fusion ya pedida: una clave, un check
+        seen_pairs.add((a, b))
         if oids.get(a) is None or oids.get(b) is None:
             continue  # ya consta en missing_refs; no se inventa un check
+        if oids[a] == oids[b]:
+            # Mismo commit (otra ref a la base, dos ramas identicas):
+            # fusion trivial, no prueba nada; no cuenta como limpio.
+            report["skipped_trivial"].append(
+                {"a": a, "b": b, "kind": kind, "oid": oids[a]})
+            continue
         report["checks"].append(
             merge_tree(repo, a, b, oids[a], oids[b], kind))
 
@@ -118,22 +202,34 @@ def check_branches(repo, base, branches, pairs=True, against_base=True):
     all_clean = bool(report["checks"]) and not conflicts and not errors \
         and not report["missing_refs"]
     report["all_clean"] = all_clean
-    report["gate"] = {
-        "all_clean": all_clean,
-        "ok": all_clean,
-        "checked": len(report["checks"]),
-        "conflicts": len(conflicts),
-        "errors": len(errors) + len(report["missing_refs"]),
-        "tree_oids": {f"{c['a']}..{c['b']}": c["tree_oid"]
-                      for c in report["checks"]},
-    }
+    gate_errors = len(errors) + len(report["missing_refs"])
+    if not report["checks"] and not gate_errors:
+        gate_errors = 1  # nada comprobado (solo triviales): no es ok
+    report["gate"] = _gate(
+        checked=len(report["checks"]), conflicts=len(conflicts),
+        errors=gate_errors,
+        tree_oids={f"{c['a']}..{c['b']}": c["tree_oid"]
+                   for c in report["checks"]},
+        ok=all_clean)
     if report["missing_refs"] or errors or not report["checks"]:
         return report, 2
     return report, 1 if conflicts else 0
 
 
+class _JsonArgumentParser(argparse.ArgumentParser):
+    """Errores de uso en JSON por stdout, como el resto de la salida:
+    sin ramas o sin --repo antes salia texto de argparse con rc=2 y
+    quien parseaba JSON se rompia."""
+
+    def error(self, message):
+        _emit_json({"error": f"error de uso: {message}",
+                    "all_clean": False, "checks": [],
+                    "missing_refs": [], "gate": _gate(errors=1)})
+        raise SystemExit(2)
+
+
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
+    p = _JsonArgumentParser(description=__doc__)
     p.add_argument("--repo", required=True)
     p.add_argument("--base", default="main")
     p.add_argument("--no-pairs", action="store_true",
@@ -146,22 +242,24 @@ def main(argv=None):
     p.add_argument("branches", nargs="+")
     a = p.parse_args(argv)
     if a.no_pairs and a.no_base:
-        print(json.dumps(
-            {"error": "--no-pairs y --no-base a la vez: nada que "
-                      "comprobar", "all_clean": False,
-             "gate": {"all_clean": False, "ok": False, "checked": 0,
-                      "conflicts": 0, "errors": 1, "tree_oids": {}}},
-            ensure_ascii=False, indent=1))
+        _emit_json({"error": "--no-pairs y --no-base a la vez: nada que "
+                             "comprobar", "all_clean": False,
+                    "checks": [], "missing_refs": [],
+                    "gate": _gate(errors=1)})
         return 2
-    report, code = check_branches(a.repo, a.base, a.branches,
-                                  pairs=not a.no_pairs,
-                                  against_base=not a.no_base)
+    try:
+        report, code = check_branches(a.repo, a.base, a.branches,
+                                      pairs=not a.no_pairs,
+                                      against_base=not a.no_base)
+    except Exception as exc:  # JSON siempre, tambien ante lo inesperado
+        _emit_json({"error": f"error inesperado: {exc!r}",
+                    "all_clean": False, "checks": [],
+                    "missing_refs": [], "gate": _gate(errors=1)})
+        return 2
     if "gate" not in report:  # repo invalido: puerta cerrada igualmente
-        report["gate"] = {"all_clean": False, "ok": False, "checked": 0,
-                          "conflicts": 0, "errors": 1, "tree_oids": {}}
-    print(json.dumps(report, ensure_ascii=False, indent=1))
+        report["gate"] = _gate(errors=1)
+    _emit_json(report)
     return code
-
 
 if __name__ == "__main__":
     sys.exit(main())

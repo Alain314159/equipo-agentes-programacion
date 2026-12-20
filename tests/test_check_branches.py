@@ -31,7 +31,7 @@ class CheckBranchesTest(unittest.TestCase):
 
     def git(self, *argv):
         r = subprocess.run(["git", "-C", self.repo, *argv],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r.stdout.strip()
 
@@ -51,7 +51,7 @@ class CheckBranchesTest(unittest.TestCase):
         r = subprocess.run(
             [sys.executable, SCRIPT, "--repo", repo or self.repo,
              "--base", base, *argv],
-            capture_output=True, text=True)
+            capture_output=True, text=True, timeout=60)
         self.assertNotIn("Traceback", r.stderr)
         return r.returncode, json.loads(r.stdout)  # siempre JSON
 

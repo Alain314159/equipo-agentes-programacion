@@ -35,7 +35,7 @@ class RepoMapTest(unittest.TestCase):
 
     def test_presupuesto_y_cli(self):
         out = subprocess.run([sys.executable, SCRIPT, self.dir, "--budget", "300"],
-                             capture_output=True, text=True)
+                             capture_output=True, text=True, timeout=30)
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertLessEqual(len(out.stdout), 300)
         self.assertIn("core.py", out.stdout)

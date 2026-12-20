@@ -16,16 +16,33 @@ raíz declarada inexistente es error, sin fallback silencioso.
 Permisos: manifiesto v2 los exige por perfil (sin permisos, error de
 esquema); v1 legado sin permisos en seguridad aplica solo-lectura por
 defecto (write=[]) y fuera de seguridad conserva el comportamiento legado,
-en ambos casos con aviso en brief y registro, nunca en silencio. `validate`
-rechaza tarea write fuera de permisos.write y el plan solo puede
-estrecharlos. Límite
-honesto: la pizarra no puede impedir una escritura en el sistema de
-archivos de un proceso con shell y el mismo uid; la puerta es
-validate+registro, prevenir exige frontera del sistema operativo.
+en ambos casos con aviso en brief y registro, nunca en silencio. Agente
+sin perfil en seguridad sin `permisos` en el plan recibe el mismo defecto
+solo-lectura (write=[]) con aviso. `validate` aplica la matriz de
+capacidades por kind a todo kind con files (write/docs/integration/
+deploy/campaign/phase0 escriben en su zona, que debe caber en
+permisos.write; test/integration/deploy exigen exec; deploy/campaign
+exigen red; read/audit/review/scope/research leen su zona y no escriben
+en ella) y el plan solo puede estrechar los permisos (contencion de
+patrones glob real, por NFA: estrechar nunca amplia). fs y write son
+coherentes: solo-lectura/lab solo escriben en lab/** e informe/**.
+Claves desconocidas de plan/agente/tarea/manifiesto se rechazan (un typo
+no desactiva una puerta). Presupuesto de arranque: `presupuesto_bytes`
+del plan (por agente, brief+skills; tokens ~bytes/4) es puerta en
+validate sobre la estimacion perfil+skills y aviso en brief/registro de
+launch si el arranque real lo supera (defecto de aviso 32768 bytes).
+Limite honesto: la pizarra no puede impedir una escritura en el sistema
+de archivos de un proceso con shell y el mismo uid; la puerta es
+validate+registro. Frontera OS opcional y gratuita donde exista
+bubblewrap: `comando_solo_lectura()` envuelve un comando con la raiz en
+solo-lectura y solo los directorios escribibles declarados en escritura
+(procesos que el operador lance asi; el brief lo anuncia a agentes
+solo-lectura/lab). Sin bubblewrap se declara, no se simula.
 """
-import argparse, hashlib, json, os, re, secrets, shutil, subprocess, sys, tempfile, unicodedata
+import argparse, contextlib, copy, difflib, errno, hashlib, importlib.util, io, json, os, re, secrets, shlex, shutil, subprocess, sys, tempfile, unicodedata
+from functools import lru_cache
 
-AQUI = os.path.dirname(os.path.abspath(__file__))
+AQUI = os.path.dirname(os.path.realpath(__file__))
 BOARD = os.path.join(AQUI, "board.py")
 PERFILES_DEFECTO = os.path.dirname(AQUI)  # raíz del repo: manifiesto+perfiles/
 MODOS = {"arreglar", "crear", "auditar", "refactorizar", "optimizar",
@@ -39,6 +56,28 @@ NOMBRE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 SKILL_LOGICA_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 FS_ORDEN = {"solo-lectura": 0, "lab": 1, "escritura": 2}
 EXEC_ORDEN = {"no": 0, "lab": 1, "si": 2}
+BOARD_ORDEN = {"lectura": 0, "publish": 1, "verdict": 2, "coordinar": 3}
+# Techo de escritura por fs: solo-lectura/lab escriben solo en lab/informe.
+FS_TECHO_WRITE = {"solo-lectura": ["lab/**", "informe/**"],
+                  "lab": ["lab/**", "informe/**"]}
+# Matriz kind -> capacidades. Todo kind con files pasa por permisos:
+# los que escriben, su zona debe caber en permisos.write; los de lectura
+# leen su zona (files fuera de write es alcance de lectura legitimo) y
+# el brief lo dice asi. test lee su zona pero ejecuta.
+KINDS_ESCRIBEN = {"write", "docs", "integration", "deploy", "campaign",
+                  "phase0"}
+KINDS_LEEN = {"read", "audit", "review", "scope", "research", "test"}
+KINDS_EXEC = {"test": "lab", "integration": "lab", "deploy": "si"}
+KINDS_RED = {"deploy", "campaign"}
+CLAVES_PLAN = {"objective", "mode", "level", "acceptance", "agents",
+               "tasks", "coordinator", "perfiles_dir", "skills_dir",
+               "presupuesto_bytes"}
+CLAVES_AGENTE = {"name", "role", "perfil", "skills", "permisos",
+                 "sin_perfil_motivo"}
+CLAVES_TAREA = {"id", "agent", "kind", "title", "files", "depends",
+                "reviews", "dentro", "fuera", "contrato", "evidencia",
+                "parada", "meta"}
+PRESUPUESTO_DEFECTO_BYTES = 32768  # aviso de arranque por agente
 
 
 def kind_canonico(kind):
@@ -67,61 +106,258 @@ def norm_zona(zona):
     return ("/" if absoluta else "") + "/".join(partes).casefold()
 
 
-def _glob_regex(patron):
-    i, out = 0, []
-    while i < len(patron):
-        c = patron[i]
-        if c == "*":
-            if patron[i:i + 2] == "**":
-                if patron[i:i + 3] == "**/":
-                    out.append("(?:.*/)?"); i += 3
-                elif i > 0 and patron[i - 1] == "/" and i + 2 == len(patron):
-                    out.append(".*"); i += 2
-                else:
-                    out.append(".*"); i += 2
-            else:
-                out.append("[^/]*"); i += 1
-        elif c == "?":
-            out.append("[^/]"); i += 1
+# --- Glob por NFA (sin regex: sin backtracking/ReDoS con **/ repetidos).
+# Gramatica unica: * y ? y [clase] dentro de un segmento, ** cruza
+# segmentos, **/ es (.*/)? y /** final es (/.*)?. Misma gramatica que la
+# pizarra para clases []. Contencion e interseccion de patrones son
+# exactas (producto de NFA sobre celdas del alfabeto), no aproximaciones
+# por base literal: lab/* no contiene lab/x/* y lab/** no contiene
+# lab*/* (directorio hermano).
+
+def _parse_clase(patron, i):
+    """(token, siguiente_i) si patron[i:] es [clase] valida; si no, None."""
+    j = i + 1
+    neg = j < len(patron) and patron[j] in "!^"
+    if neg:
+        j += 1
+    if j < len(patron) and patron[j] == "]":
+        j += 1
+    while j < len(patron) and patron[j] != "]":
+        j += 1
+    if j >= len(patron) or j == i + 1:
+        return None
+    cuerpo = patron[i + 1 + (1 if neg else 0):j]
+    chars, rangos, k = set(), [], 0
+    while k < len(cuerpo):
+        if k + 2 < len(cuerpo) and cuerpo[k + 1] == "-":
+            rangos.append((cuerpo[k], cuerpo[k + 2])); k += 3
         else:
-            out.append(re.escape(c)); i += 1
-    return re.compile("^" + "".join(out) + "$")
+            chars.add(cuerpo[k]); k += 1
+    return ("clase", frozenset(chars), tuple(rangos), neg), j + 1
+
+
+@lru_cache(maxsize=1024)
+def _tokens_glob(patron):
+    toks, i, n = [], 0, len(patron)
+    while i < n:
+        if patron.startswith("**/", i) and (i == 0 or patron[i - 1] == "/"):
+            toks.append(("globstar_slash",)); i += 3
+        elif patron.startswith("/**", i) and i + 3 == n:
+            toks.append(("slash_globstar",)); i += 3
+        elif patron.startswith("**", i):
+            toks.append(("any_star",)); i += 2
+        elif patron[i] == "*":
+            toks.append(("seg_star",)); i += 1
+        elif patron[i] == "?":
+            toks.append(("seg_any",)); i += 1
+        elif patron[i] == "[":
+            parsed = _parse_clase(patron, i)
+            if parsed:
+                toks.append(parsed[0]); i = parsed[1]
+            else:
+                toks.append(("lit", "[")); i += 1
+        else:
+            toks.append(("lit", patron[i])); i += 1
+    return tuple(toks)
+
+
+def _es_glob(patron):
+    return any(t[0] != "lit" for t in _tokens_glob(patron))
+
+
+def _nfa(patron, variante):
+    """Tokens del lenguaje de patron segun variante: 'exacta' (lo que el
+    patron casa), 'limite' (permiso: exacta + barra final opcional; un
+    limite literal es directorio: el y su subarbol) y 'zona' (zona de
+    tarea: exacta + subarbol bajo lo casado; literal igual que limite).
+    '*' y '**' a secas casan todo (legado de permisos.write)."""
+    if patron in ("*", "**"):
+        return (("any_star",),)
+    toks = _tokens_glob(patron)
+    if not _es_glob(patron):
+        if variante == "exacta":
+            return toks
+        return toks + (("slash_globstar",),)
+    if variante == "exacta":
+        return toks
+    if variante == "limite":
+        return toks + (("opt_slash",),)
+    return toks + (("slash_globstar",),)
+
+
+def _cierre(toks, estados):
+    salida, pila = set(estados), list(estados)
+    while pila:
+        i, fase = pila.pop()
+        if fase or i >= len(toks):
+            continue
+        tipo = toks[i][0]
+        if tipo in ("seg_star", "any_star", "opt_slash"):
+            nuevos = [(i + 1, 0)]
+        elif tipo == "globstar_slash":
+            nuevos = [(i + 1, 0), (i, 1)]
+        elif tipo == "slash_globstar":
+            nuevos = [(i + 1, 0)]
+        else:
+            nuevos = []
+        for e in nuevos:
+            if e not in salida:
+                salida.add(e); pila.append(e)
+    return frozenset(salida)
+
+
+def _acepta(toks, estados):
+    if (len(toks), 0) in estados:
+        return True
+    # fase 2 (dentro de /**) acepta si lo que queda es opcional
+    return any(fase == 2 and all(t[0] == "opt_slash" for t in toks[i + 1:])
+               for i, fase in estados)
+
+
+def _mueve(toks, estados, ch):
+    salida = set()
+    for i, fase in estados:
+        if i >= len(toks):
+            continue
+        tok = toks[i]; tipo = tok[0]
+        if fase == 1:  # dentro de **/ : (.*/)? 
+            salida.add((i, 1))
+            if ch == "/":
+                salida.add((i + 1, 0))
+        elif fase == 2:  # dentro de /** final: .* tras la barra
+            salida.add((i, 2))
+        elif tipo == "lit":
+            if ch == tok[1]:
+                salida.add((i + 1, 0))
+        elif tipo == "seg_any":
+            if ch != "/":
+                salida.add((i + 1, 0))
+        elif tipo == "clase":
+            dentro = ch in tok[1] or any(a <= ch <= b for a, b in tok[2])
+            if ch != "/" and dentro != tok[3]:
+                salida.add((i + 1, 0))
+        elif tipo == "seg_star":
+            if ch != "/":
+                salida.add((i, 0))
+        elif tipo == "any_star":
+            salida.add((i, 0))
+        elif tipo == "opt_slash":
+            if ch == "/":
+                salida.add((i + 1, 0))
+        elif tipo == "slash_globstar":
+            if ch == "/":
+                salida.add((i, 2))
+        # globstar_slash en fase 0 solo entra por cierre a fase 1
+    return _cierre(toks, salida) if salida else frozenset()
+
+
+def _casa(ruta, toks):
+    estados = _cierre(toks, {(0, 0)})
+    for ch in ruta:
+        estados = _mueve(toks, estados, ch)
+        if not estados:
+            return False
+    return _acepta(toks, estados)
 
 
 def coincide(ruta, patron):
-    """ruta normalizada dentro del patrón de permiso/zona."""
+    """ruta normalizada dentro del patron de permiso/zona."""
     if patron in ("**", "*"):
         return True
-    if any(c in patron for c in "*?["):
-        return bool(_glob_regex(patron).match(ruta)) or \
-            bool(_glob_regex(patron).match(ruta + "/"))
-    return ruta == patron or ruta.startswith(patron + "/")
+    if not _es_glob(patron):
+        return ruta == patron or ruta.startswith(patron + "/")
+    toks = _nfa(patron, "limite")
+    return _casa(ruta, toks)
+
+
+def _representantes(toks_a, toks_b):
+    """Un caracter por celda del alfabeto (literal exacto, barra,
+    pertenencia a cada clase): el producto de NFA sobre estas celdas
+    decide contencion/interseccion exactas sin enumerar Unicode."""
+    literales, clases = set(), []
+    for toks in (toks_a, toks_b):
+        for tok in toks:
+            if tok[0] == "lit":
+                literales.add(tok[1])
+            elif tok[0] == "clase":
+                clases.append(tok)
+    candidatos = set(literales) | {"/", "a", "x", "0", ".", "_", "-", "~"}
+    candidatos |= {chr(c) for c in range(33, 127)}
+    for tok in clases:
+        for ch in tok[1]:
+            candidatos.add(ch)
+        for a, b in tok[2]:
+            for ch in (a, b):
+                for d in (-1, 0, 1):
+                    if 0x20 <= ord(ch) + d < 0x110000 and \
+                            not 0xD800 <= ord(ch) + d <= 0xDFFF:
+                        candidatos.add(chr(ord(ch) + d))
+    reps, firmas = [], set()
+    for ch in sorted(candidatos):
+        firma = (ch in literales and ch or None, ch == "/",
+                 tuple((ch in t[1] or any(a <= ch <= b for a, b in t[2]))
+                       != t[3] for t in clases))
+        if firma not in firmas:
+            firmas.add(firma); reps.append(ch)
+    return reps
+
+
+def _producto(patron_a, var_a, patron_b, var_b, modo):
+    if len(patron_a) > 512 or len(patron_b) > 512:
+        return modo == "solapan"  # conservador: no contenido / si solapa
+    toks_a, toks_b = _nfa(patron_a, var_a), _nfa(patron_b, var_b)
+    reps = _representantes(toks_a, toks_b)
+    ini = (_cierre(toks_a, {(0, 0)}), _cierre(toks_b, {(0, 0)}))
+    vistos, pila = {ini}, [ini]
+    while pila:
+        ea, eb = pila.pop()
+        if modo == "contenido" and _acepta(toks_a, ea) \
+                and not _acepta(toks_b, eb):
+            return False
+        if modo == "solapan" and _acepta(toks_a, ea) \
+                and _acepta(toks_b, eb):
+            return True
+        for ch in reps:
+            na = _mueve(toks_a, ea, ch)
+            if not na:
+                continue
+            nb = _mueve(toks_b, eb, ch)
+            if modo == "contenido" and not nb:
+                # A sigue casando algo que B ya no puede casar: solo es
+                # contraejemplo si desde na se alcanza aceptacion.
+                if _alcanza_aceptacion(toks_a, na, reps):
+                    return False
+                continue
+            if not nb:
+                continue
+            par = (na, nb)
+            if par not in vistos:
+                vistos.add(par); pila.append(par)
+    return modo == "contenido"
+
+
+def _alcanza_aceptacion(toks, estados, reps):
+    vistos, pila = {estados}, [estados]
+    while pila:
+        e = pila.pop()
+        if _acepta(toks, e):
+            return True
+        for ch in reps:
+            n = _mueve(toks, e, ch)
+            if n and n not in vistos:
+                vistos.add(n); pila.append(n)
+    return False
 
 
 def zonas_solapan(a, b):
-    return coincide(a, b) or coincide(b, a)
-
-
-def _base_patron(patron):
-    corte = min([patron.find(c) for c in "*?[" if c in patron] or [len(patron)])
-    return patron[:corte].rstrip("/")
+    """Interseccion glob-glob real de dos zonas de tarea."""
+    return _producto(a, "zona", b, "zona", "solapan")
 
 
 def patron_contenido(patron, limite):
-    """patron (del plan) no amplía limite (del perfil)."""
-    if limite in ("**", "*"):
-        return True
-    if patron == limite:
-        return True
-    base = _base_patron(patron)
-    if not base:
-        return False
-    if not coincide(base, limite):
-        return False
-    # limite con glob de un nivel (lab/*.py) no contiene un ** del plan
-    if "**" in patron and "**" not in limite:
-        return False
-    return True
+    """patron (del plan/zona) no amplia limite (del perfil): todo lo que
+    el patron casa esta dentro de lo que el limite permite."""
+    return _producto(patron, "exacta", limite, "limite", "contenido")
 
 
 def _es_str(v):
@@ -147,8 +383,10 @@ def _rompe_linea(s):
     suelto es invisible). Texto legitimo ES/EN (acentos, n, emoji
     simple) no es Cf/Cc/Zl/Zp y pasa. Todo texto libre del plan que
     se inyecta en brief/registro se rechaza con esto."""
-    return any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp")
-               for c in s)
+    invisibles = {"\u034f", "\u115f", "\u1160", "\u17b4", "\u17b5",
+                  "\u180b", "\u180c", "\u180d", "\u3164", "\uffa0"}
+    return any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp", "Cs")
+               or c in invisibles for c in s)
 
 
 def _meta_insegura(meta):
@@ -162,7 +400,7 @@ def _meta_insegura(meta):
     # el resto de _rompe_linea (Cf, Zl/Zp y Cc >= U+007F: DEL, NEL y
     # C1) sobrevive crudo a json.dumps(ensure_ascii=False).
     def _crudo_en_json(x):
-        return any(unicodedata.category(c) in ("Cf", "Zl", "Zp")
+        return any(unicodedata.category(c) in ("Cf", "Zl", "Zp", "Cs")
                    or (unicodedata.category(c) == "Cc" and ord(c) >= 0x7f)
                    for c in x)
     reservadas = {"agent", "owner", "kind", "kind_original", "reviews",
@@ -288,6 +526,11 @@ def resolver_skill(p, ref, base_perfiles, quien, plan_dir=None):
             # se copia a skills/ ni depende de raices por defecto).
             for _, _, raiz in _raices_declaradas(p, plan_dir):
                 cand = os.path.join(raiz, ref, "SKILL.md")
+                if os.path.lexists(cand) and not os.path.isfile(cand):
+                    return None, (f"{quien}: override declarado roto: "
+                                  f"{cand} existe pero no es archivo "
+                                  "(symlink colgante o directorio); no se "
+                                  "cae en silencio a otra copia")
                 if os.path.isfile(cand):
                     real = os.path.realpath(cand)
                     if not _contenido_en(real, raiz):
@@ -298,8 +541,15 @@ def resolver_skill(p, ref, base_perfiles, quien, plan_dir=None):
             propia = os.path.join(PERFILES_DEFECTO, "SKILL.md")
             if os.path.isfile(propia):
                 return os.path.realpath(propia), None
+        declaradas = {r for _, _, r in _raices_declaradas(p, plan_dir)}
         for raiz in raices:
             cand = os.path.join(raiz, ref, "SKILL.md")
+            if raiz in declaradas and os.path.lexists(cand) \
+                    and not os.path.isfile(cand):
+                return None, (f"{quien}: override declarado roto: {cand} "
+                              "existe pero no es archivo (symlink "
+                              "colgante o directorio); no se cae en "
+                              "silencio a otra copia de la skill")
             if os.path.isfile(cand):
                 real = os.path.realpath(cand)
                 if not _contenido_en(real, raiz):
@@ -309,6 +559,9 @@ def resolver_skill(p, ref, base_perfiles, quien, plan_dir=None):
                 return real, None
         return None, (f"{quien}: skill inexistente {ref} "
                       f"(buscada en raices: {', '.join(raices)})")
+    if not ref.casefold().endswith(".md"):
+        return None, (f"{quien}: skill por ruta debe ser un .md "
+                      f"(SKILL.md o extracto): {ref}")
     expandida = os.path.expanduser(ref)
     if os.path.isabs(expandida):
         candidatos = [expandida]
@@ -332,8 +585,21 @@ def resolver_skill(p, ref, base_perfiles, quien, plan_dir=None):
     return None, f"{quien}: skill inexistente {ref}"
 
 
+def _write_coherente(fs, write, quien, errs):
+    techo = FS_TECHO_WRITE.get(fs)
+    if techo and any(not any(patron_contenido(w, t) for t in techo)
+                     for w in write):
+        errs.append(f"{quien}: permisos incoherentes: fs={fs} solo "
+                    f"escribe en {techo} y write={write} lo supera")
+        return False
+    return True
+
+
 def norm_permisos(raw, quien, errs):
-    """Permisos completos o None si raw es None. Errores acumulados."""
+    """Permisos completos o None si raw es None. Errores acumulados.
+    fs explicito manda y write debe ser coherente con el; sin fs, se
+    infiere de write (fuera de lab/informe => escritura) para no romper
+    estrechamientos que solo declaran write."""
     if raw is None:
         return None
     if not isinstance(raw, dict):
@@ -341,9 +607,6 @@ def norm_permisos(raw, quien, errs):
     desconocidas = set(raw) - {"fs", "write", "exec", "red", "board"}
     if desconocidas:
         errs.append(f"{quien}: permisos claves desconocidas {sorted(desconocidas)}")
-    fs = raw.get("fs", "solo-lectura")
-    if fs not in FS_ORDEN:
-        errs.append(f"{quien}: permisos.fs invalido {fs!r}"); fs = "solo-lectura"
     ejec = raw.get("exec", "no")
     if ejec not in EXEC_ORDEN:
         errs.append(f"{quien}: permisos.exec invalido {ejec!r}"); ejec = "no"
@@ -351,26 +614,63 @@ def norm_permisos(raw, quien, errs):
     if not isinstance(red, bool):
         errs.append(f"{quien}: permisos.red debe ser true/false"); red = False
     board_ = raw.get("board", "publish")
-    if board_ not in {"lectura", "publish", "verdict", "coordinar"}:
+    if board_ not in BOARD_ORDEN:
         errs.append(f"{quien}: permisos.board invalido {board_!r}")
         board_ = "publish"
     if "write" in raw:
         write = raw["write"]
         if not _lista_str(write) or any(
                 not w.strip() or "," in w or _rompe_linea(w)
-                for w in write):
-            errs.append(f"{quien}: permisos.write debe ser lista de rutas")
+                or len(w) > 256 or w.count("*") > 8
+                or len(w.split("/")) > 32 for w in write):
+            errs.append(f"{quien}: permisos.write debe ser lista de rutas "
+                        "(<=256, <=32 segmentos, <=8 '*')")
             write = []
         write = [norm_zona(w) for w in write]
+        if any(not w or w == ".." or w.startswith("../") or w.startswith("/")
+               or w.startswith("~") for w in write):
+            errs.append(f"{quien}: permisos.write rutas relativas a la "
+                        f"zona del proyecto: {write}")
     else:
-        write = {"solo-lectura": [], "lab": ["lab/**"],
-                 "escritura": ["**"]}[fs]
+        write = None
+    if "fs" in raw:
+        fs = raw["fs"]
+        if fs not in FS_ORDEN:
+            errs.append(f"{quien}: permisos.fs invalido {fs!r}")
+            fs = "solo-lectura"
+        if write is None:
+            write = {"solo-lectura": [], "lab": ["lab/**", "informe/**"],
+                     "escritura": ["**"]}[fs]
+        else:
+            _write_coherente(fs, write, quien, errs)
+    elif write is None:
+        fs, write = "solo-lectura", []
+    else:
+        techo = FS_TECHO_WRITE["solo-lectura"]
+        fs = "solo-lectura" if all(
+            any(patron_contenido(w, t) for t in techo) for w in write) \
+            else "escritura"
     return {"fs": fs, "write": write, "exec": ejec, "red": red,
             "board": board_}
 
 
+def _recortar_write(write, fs):
+    """write recortado al techo de fs sin ampliar: patrones ya dentro,
+    o el techo mismo si el patron original lo contenia (p. ej. **)."""
+    techo = FS_TECHO_WRITE.get(fs)
+    if not techo:
+        return list(write)
+    salida = [w for w in write
+              if any(patron_contenido(w, t) for t in techo)]
+    for t in techo:
+        if t not in salida and any(patron_contenido(t, w) for w in write):
+            salida.append(t)
+    return salida
+
+
 def estrechar(perfil_perm, plan_raw, quien, errs):
-    """Permisos efectivos: el plan estrecha, nunca amplía."""
+    """Permisos efectivos: el plan estrecha, nunca amplía. Bajar fs sin
+    declarar write recorta write al techo del nuevo fs."""
     if plan_raw is None:
         return perfil_perm
     plan_perm = norm_permisos(plan_raw, quien, errs)
@@ -386,6 +686,9 @@ def estrechar(perfil_perm, plan_raw, quien, errs):
                             f"({perfil_perm['fs']} -> {plan_perm['fs']})")
             else:
                 efectivo["fs"] = plan_perm["fs"]
+                if "write" not in plan_raw:
+                    efectivo["write"] = _recortar_write(
+                        perfil_perm["write"], plan_perm["fs"])
         if "exec" in plan_raw:
             if EXEC_ORDEN[plan_perm["exec"]] > EXEC_ORDEN[perfil_perm["exec"]]:
                 errs.append(f"{quien}: permisos del plan amplia exec "
@@ -398,7 +701,8 @@ def estrechar(perfil_perm, plan_raw, quien, errs):
             else:
                 efectivo["red"] = plan_perm["red"]
         if "board" in plan_raw:
-            if plan_perm["board"] not in (perfil_perm["board"], "lectura"):
+            if BOARD_ORDEN[plan_perm["board"]] > \
+                    BOARD_ORDEN[perfil_perm["board"]]:
                 errs.append(f"{quien}: permisos del plan amplia board "
                             f"({perfil_perm['board']} -> {plan_perm['board']})")
             else:
@@ -410,7 +714,19 @@ def estrechar(perfil_perm, plan_raw, quien, errs):
                     errs.append(f"{quien}: permisos del plan amplia write: "
                                 f"{patron} fuera de {perfil_perm['write']}")
             efectivo["write"] = plan_perm["write"]
+    _write_coherente(efectivo["fs"], efectivo["write"], quien, errs)
     return efectivo
+
+
+def _sin_duplicadas(pares):
+    """object_pairs_hook: clave JSON duplicada = error, no 'gana el
+    ultimo' en silencio (un merge accidental ampliaba permisos)."""
+    salida = {}
+    for k, v in pares:
+        if k in salida:
+            raise ValueError(f"clave JSON duplicada: {k!r}")
+        salida[k] = v
+    return salida
 
 
 def cargar_manifiesto(base):
@@ -418,14 +734,20 @@ def cargar_manifiesto(base):
     man = os.path.join(base, "manifiesto.json")
     if not os.path.isfile(man):
         return None, [f"sin manifiesto en {base} (define perfiles_dir en el plan)"]
+    if not _contenido_en(os.path.realpath(man), os.path.realpath(base)):
+        return None, [f"manifiesto fuera de perfiles_dir (symlink): {man}"]
     try:
         with open(man, encoding="utf-8") as fh:
-            datos = json.load(fh)
+            datos = json.load(fh, object_pairs_hook=_sin_duplicadas)
     except Exception as e:
         return None, [f"manifiesto de perfiles invalido en {man}: {e}"]
     errs = []
     if not isinstance(datos, dict):
         return None, [f"manifiesto debe ser objeto JSON: {man}"]
+    desconocidas = set(datos) - {"version", "descripcion", "perfiles",
+                                 "frentes"}
+    if desconocidas:
+        errs.append(f"manifiesto claves desconocidas {sorted(desconocidas)}")
     version = datos.get("version", 1)  # sin version: biblioteca v1 legada
     if version not in (1, 2) or isinstance(version, bool):
         errs.append(f"manifiesto version no soportada: {version!r} (validas: 1, 2)")
@@ -437,6 +759,11 @@ def cargar_manifiesto(base):
         quien = f"manifiesto perfil {nombre}"
         if not isinstance(d, dict):
             errs.append(f"{quien}: debe ser objeto"); continue
+        desconocidas = set(d) - {"archivo", "descripcion", "frentes",
+                                 "skills", "permisos"}
+        if desconocidas:
+            errs.append(f"{quien}: claves desconocidas "
+                        f"{sorted(desconocidas)}")
         if not _es_str(d.get("archivo")) or not d["archivo"].strip():
             errs.append(f"{quien}: archivo debe ser texto no vacio")
         if not _lista_str(d.get("skills")) or not d.get("skills"):
@@ -473,9 +800,22 @@ def cargar_manifiesto(base):
     return (datos if not errs else datos), errs
 
 
+_HASH_CACHE = {}
+
+
 def _sha256(ruta):
+    try:
+        st = os.stat(ruta)
+        clave = (os.path.realpath(ruta), st.st_mtime_ns, st.st_size)
+    except OSError:
+        clave = None
+    if clave and clave in _HASH_CACHE:
+        return _HASH_CACHE[clave]
     with open(ruta, "rb") as fh:
-        return hashlib.sha256(fh.read()).hexdigest()
+        valor = hashlib.sha256(fh.read()).hexdigest()
+    if clave:
+        _HASH_CACHE[clave] = valor
+    return valor
 
 
 def perfil_info(p, a_, cache=None, plan_dir=None):
@@ -484,7 +824,8 @@ def perfil_info(p, a_, cache=None, plan_dir=None):
     quien = f"agente {a_.get('name') if isinstance(a_, dict) else '?'}"
     info = {"errs": [], "texto": "", "skills": [], "permisos": None,
             "perfil": None, "hashes": {}, "avisos": [],
-            "manifiesto_version": None, "permisos_origen": None}
+            "manifiesto_version": None, "permisos_origen": None,
+            "bytes_perfil": 0, "bytes_skills": 0}
     if not isinstance(a_, dict):
         info["errs"].append("agente debe ser objeto"); return info
     extra = a_.get("skills", [])
@@ -599,9 +940,25 @@ def perfil_info(p, a_, cache=None, plan_dir=None):
                                   quien, info["errs"])
     if info["permisos"] and not info["permisos_origen"]:
         info["permisos_origen"] = "plan"
+    if not perfil and info["permisos"] is None and isinstance(p, dict) \
+            and p.get("mode") == "seguridad":
+        # Sin perfil en seguridad y sin permisos declarados: defecto
+        # solo-lectura con aviso, como v1. Antes el motivo bastaba y no
+        # habia puerta ninguna (write a cualquier zona validaba).
+        info["permisos"] = {"fs": "solo-lectura", "write": [],
+                            "exec": "no", "red": False, "board": "publish"}
+        info["permisos_origen"] = "defecto-seguridad-sin-perfil"
+        info["avisos"].append(
+            "agente sin perfil en modo seguridad sin permisos "
+            "declarados: solo-lectura por defecto aplicada (write=[], "
+            "exec=no, red=false); declara permisos en el plan para "
+            "otra puerta")
     if info["skills"]:
         info["hashes"]["sha256_skills"] = {s: _sha256(s)
                                            for s in info["skills"]}
+    info["bytes_perfil"] = len(info["texto"].encode("utf-8"))
+    info["bytes_skills"] = sum(os.path.getsize(s) for s in info["skills"]
+                                if os.path.isfile(s))
     return info
 
 
@@ -612,11 +969,62 @@ def perfil_agente(p, a_, plan_dir=None):
     return info["errs"], info["texto"], info["skills"]
 
 
+def _claves_desconocidas(obj, validas, quien, errs):
+    for k in sorted(set(obj) - validas, key=str):
+        cerca = difflib.get_close_matches(str(k), sorted(validas), n=1)
+        errs.append(f"{quien}: clave desconocida {k!r}"
+                    + (f" (¿quisiste decir {cerca[0]!r}?)" if cerca else "")
+                    + "; un typo no debe desactivar una puerta en silencio")
+
+
+def _errores_permisos_tarea(t, kind, zonas, info):
+    """Matriz kind->capacidades contra permisos efectivos. Sin permisos
+    (legado fuera de seguridad) no hay puerta, como antes."""
+    if not info or not info.get("permisos") or kind is None:
+        return []
+    perm, errs, tid = info["permisos"], [], t.get("id")
+    if kind in KINDS_ESCRIBEN:
+        limites = perm["write"]
+        for z in zonas:
+            if not any(patron_contenido(z, limite) for limite in limites):
+                errs.append(
+                    f"{tid}: {kind} fuera de permisos.write de "
+                    f"{t.get('agent')}: {z} no esta contenido en "
+                    f"{limites} (solo-lectura por codigo; la pizarra no "
+                    "impide escribir en FS, esta puerta es "
+                    "validate+registro)")
+    if kind in KINDS_EXEC and EXEC_ORDEN[perm["exec"]] < \
+            EXEC_ORDEN[KINDS_EXEC[kind]]:
+        errs.append(f"{tid}: kind {kind} exige permisos.exec>="
+                    f"{KINDS_EXEC[kind]} y {t.get('agent')} tiene "
+                    f"exec={perm['exec']}")
+    if kind in KINDS_RED and not perm["red"]:
+        errs.append(f"{tid}: kind {kind} exige permisos.red=true y "
+                    f"{t.get('agent')} tiene red=false")
+    return errs
+
+
 def validate(p, plan_dir=None):
+    return _validate(p, plan_dir)[0]
+
+
+def _validate(p, plan_dir=None):
+    """(errores, infos): snapshot unico de perfil_info. launch usa este
+    snapshot (una sola lectura de manifiesto/skills: lo validado es lo
+    que entra en brief y registro, sin segunda lectura divergente)."""
     errs = []
     if not isinstance(p, dict):
-        return ["plan debe ser objeto JSON"]
+        return ["plan debe ser objeto JSON"], {}
+    _claves_desconocidas(p, CLAVES_PLAN, "plan", errs)
+    if "presupuesto_bytes" in p and (
+            not isinstance(p["presupuesto_bytes"], int)
+            or isinstance(p["presupuesto_bytes"], bool)
+            or p["presupuesto_bytes"] <= 0):
+        errs.append("presupuesto_bytes debe ser entero positivo "
+                    "(bytes de arranque por agente: brief+skills)")
     objetivo = p.get("objective")
+    if _es_str(objetivo) and len(objetivo) > 4096:
+        errs.append("objective maximo 4096 caracteres (cota de la pizarra)")
     if not _es_str(objetivo) or not objetivo.strip():
         errs.append("objective obligatorio (texto no vacio)")
     elif _rompe_linea(objetivo):
@@ -629,6 +1037,7 @@ def validate(p, plan_dir=None):
     if level not in NIVELES:
         errs.append(f"level invalido: {level!r}")
     if "acceptance" in p and not (_es_str(p["acceptance"])
+                                  and len(p["acceptance"]) <= 4096
                                   and not _rompe_linea(p["acceptance"])):
         errs.append("acceptance texto de una linea (sin controles ni "
                     "separadores unicode U+2028/U+2029/U+0085: entra "
@@ -654,12 +1063,16 @@ def validate(p, plan_dir=None):
     for a_ in agents:
         if not isinstance(a_, dict):
             errs.append("agente debe ser objeto"); continue
+        _claves_desconocidas(a_, CLAVES_AGENTE,
+                             f"agente {a_.get('name')!r}", errs)
         nombre = a_.get("name")
-        if not _es_str(nombre) or not NOMBRE_RE.match(nombre) or ".." in nombre:
+        if not _es_str(nombre) or not NOMBRE_RE.match(nombre) \
+                or ".." in nombre or len(nombre) > 64:
             errs.append(f"agente {nombre!r}: nombre inseguro o vacio")
             continue
         nombres.append(nombre)
         if "role" in a_ and not (_es_str(a_["role"]) and a_["role"].strip()
+                                 and len(a_["role"]) <= 200
                                  and not _rompe_linea(a_["role"])):
             errs.append(f"agente {nombre}: role texto no vacio de una "
                         "linea, sin controles ni separadores unicode "
@@ -678,10 +1091,46 @@ def validate(p, plan_dir=None):
                             "vacio de una linea, sin caracteres de control "
                             "ni separadores unicode U+2028/U+2029/U+0085 "
                             "y maximo 200 caracteres")
-        infos[nombre] = perfil_info(p, a_, cache, plan_dir)
+        # Agentes con mismo perfil/skills/permisos comparten resolucion
+        # (plan de 50: perfil_info no se repite 50 veces). Solo se reusa
+        # sin errores: los mensajes de error llevan el nombre del agente.
+        firma = None
+        try:
+            firma = json.dumps(
+                {k: a_.get(k) for k in ("perfil", "skills", "permisos")},
+                sort_keys=True, ensure_ascii=False)
+        except (TypeError, ValueError):
+            firma = None
+        if firma and firma in cache.get("infos", {}):
+            infos[nombre] = copy.deepcopy(cache["infos"][firma])
+        else:
+            infos[nombre] = perfil_info(p, a_, cache, plan_dir)
+            if firma and not infos[nombre]["errs"]:
+                cache.setdefault("infos", {})[firma] = copy.deepcopy(
+                    infos[nombre])
         errs += infos[nombre]["errs"]
     if len(set(nombres)) != len(nombres):
         errs.append("agentes duplicados")
+    presupuesto = p.get("presupuesto_bytes")
+    if isinstance(presupuesto, int) and not isinstance(presupuesto, bool) \
+            and presupuesto > 0:
+        for nombre, info in infos.items():
+            estimado = info["bytes_perfil"] + info["bytes_skills"]
+            if estimado > presupuesto:
+                errs.append(
+                    f"agente {nombre}: arranque estimado {estimado} bytes "
+                    f"(perfil+skills, ~{estimado // 4} tokens) supera "
+                    f"presupuesto_bytes={presupuesto}; recorta skills "
+                    "extra o sube el presupuesto del plan")
+    con_tareas = {t.get("agent") for t in tasks if isinstance(t, dict)}
+    for nombre, info in infos.items():
+        if info.get("permisos") and \
+                info["permisos"].get("board") == "lectura" \
+                and nombre in con_tareas:
+            errs.append(f"agente {nombre}: permisos.board=lectura con "
+                        "tareas es contradictorio (el brief manda claim/"
+                        "publish/done); sube board a publish o quita "
+                        "sus tareas")
     if mode == "seguridad":
         if level == "expres":
             errs.append("seguridad nunca es expres")
@@ -712,8 +1161,10 @@ def validate(p, plan_dir=None):
     for t in tasks:
         if not isinstance(t, dict):
             errs.append("tarea debe ser objeto"); continue
+        _claves_desconocidas(t, CLAVES_TAREA, f"tarea {t.get('id')!r}", errs)
         tid = t.get("id")
-        if not _es_str(tid) or not NOMBRE_RE.match(tid) or ".." in tid:
+        if not _es_str(tid) or not NOMBRE_RE.match(tid) or ".." in tid \
+                or len(tid) > 64:
             errs.append(f"tarea {tid!r}: id inseguro o vacio"); continue
         ids.append(tid); por_id[tid] = t
     if len(set(ids)) != len(ids):
@@ -734,6 +1185,7 @@ def validate(p, plan_dir=None):
             errs.append(f"{tid}: kind desconocido {t.get('kind')!r} "
                         f"(validos: {', '.join(sorted(KINDS | set(KIND_ALIAS)))})")
         if "title" in t and not (_es_str(t["title"]) and t["title"].strip()
+                                 and len(t["title"]) <= 4096
                                  and not _rompe_linea(t["title"])):
             errs.append(f"{tid}: title texto no vacio de una linea, sin "
                         "controles ni separadores unicode "
@@ -741,10 +1193,11 @@ def validate(p, plan_dir=None):
         for f in ("dentro", "fuera", "contrato", "evidencia", "parada"):
             if not _es_str(t.get(f)) or not t[f].strip():
                 errs.append(f"{tid}: falta {f} (texto no vacio)")
-            elif _rompe_linea(t[f]):
-                errs.append(f"{tid}: {f} de una linea (sin controles ni "
-                            "separadores unicode U+2028/U+2029/U+0085: "
-                            "inyecta el brief)")
+            elif _rompe_linea(t[f]) or len(t[f]) > 8192:
+                errs.append(f"{tid}: {f} de una linea y maximo 8192 "
+                            "caracteres (sin controles ni separadores "
+                            "unicode U+2028/U+2029/U+0085: inyecta el "
+                            "brief; cota de detail de la pizarra)")
         if _es_str(t.get("kind")) and _rompe_linea(t["kind"]):
             errs.append(f"{tid}: kind de una linea (kind_original entra "
                         "en el registro de la tarea)")
@@ -759,11 +1212,23 @@ def validate(p, plan_dir=None):
         if "files" in t and not _lista_str(files):
             errs.append(f"{tid}: files debe ser lista de rutas"); files = []
         zonas = []
+        if len(files) > 64:
+            errs.append(f"{tid}: files maximo 64 rutas")
         for f in files:
-            if not f.strip() or "," in f or _rompe_linea(f):
-                errs.append(f"{tid}: file invalido {f!r}"); continue
+            if not f.strip() or "," in f or _rompe_linea(f) \
+                    or len(f) > 256 or f.count("*") > 8 \
+                    or len(f.split("/")) > 32:
+                errs.append(f"{tid}: file invalido {f!r} (<=256, <=32 "
+                            "segmentos, <=8 '*': cotas de la pizarra)")
+                continue
+            if f.strip().startswith(("~", "/")) or \
+                    (len(f.strip()) > 1 and f.strip()[1] == ":"):
+                errs.append(f"{tid}: file debe ser relativo a la zona "
+                            f"del proyecto, no absoluto ni ~: {f!r}")
+                continue
             z = norm_zona(f)
-            if not z or z == ".." or z.startswith("../"):
+            if not z or z == ".." or z.startswith("../") \
+                    or z.startswith("/"):
                 errs.append(f"{tid}: file fuera de zona {f!r}"); continue
             zonas.append(z)
         if kind == "write" and not zonas:
@@ -773,23 +1238,27 @@ def validate(p, plan_dir=None):
                 errs.append(f"{tid}: meta debe ser objeto")
             else:
                 try:
-                    json.dumps(t["meta"])
+                    if len(json.dumps(t["meta"], ensure_ascii=False)
+                           .encode("utf-8")) > 60000:
+                        errs.append(f"{tid}: meta maximo 60000 bytes "
+                                    "(cota de la pizarra con el registro "
+                                    "del lanzador)")
                 except (TypeError, ValueError):
                     errs.append(f"{tid}: meta no serializable a JSON")
                 insegura = _meta_insegura(t["meta"])
                 if insegura:
                     errs.append(f"{tid}: meta insegura ({insegura})")
-        # solo-lectura por código: write fuera de permisos.write se rechaza
-        info = infos.get(t.get("agent"))
-        if kind == "write" and info and info["permisos"]:
-            limites = info["permisos"]["write"]
-            for z in zonas:
-                if not any(coincide(z, limite) for limite in limites):
-                    errs.append(
-                        f"{tid}: write fuera de permisos.write de "
-                        f"{t['agent']}: {z} no esta en {limites} "
-                        "(solo-lectura por codigo; la pizarra no impide "
-                        "escribir en FS, esta puerta es validate+registro)")
+        # solo-lectura por codigo: matriz kind->capacidades (todo kind
+        # con files; zona glob contenida en el limite, no coincidencia
+        # literal del patron como ruta)
+        errs += _errores_permisos_tarea(
+            t, kind, zonas, infos.get(t.get("agent")))
+        if "reviews" in t and kind != "review":
+            reviews = t.get("reviews")
+            if not _es_str(reviews) or _rompe_linea(reviews) \
+                    or reviews not in por_id:
+                errs.append(f"{tid}: reviews debe ser id de tarea "
+                            f"existente de una linea: {reviews!r}")
         if kind == "review":
             reviews = t.get("reviews")
             if not _es_str(reviews) or not reviews:
@@ -815,10 +1284,25 @@ def validate(p, plan_dir=None):
     # variantes de kind write y prefijos de directorio/glob)
     escritoras = [t for t in tasks if isinstance(t, dict)
                   and t.get("id") in por_id
-                  and kind_canonico(t.get("kind", "write")) == "write"]
+                  and kind_canonico(t.get("kind", "write"))
+                  in KINDS_ESCRIBEN]
+    def _depende_transitivo(t, objetivo):
+        vistos, pila = set(), list(depends_de(t))
+        while pila:
+            cur = pila.pop()
+            if cur == objetivo:
+                return True
+            if cur in vistos:
+                continue
+            vistos.add(cur)
+            if cur in por_id:
+                pila += depends_de(por_id[cur])
+        return False
+
     for i, a in enumerate(escritoras):
         for b in escritoras[i + 1:]:
-            if a["id"] in depends_de(b) or b["id"] in depends_de(a):
+            if _depende_transitivo(b, a["id"]) or \
+                    _depende_transitivo(a, b["id"]):
                 continue
             za = [norm_zona(f) for f in a.get("files", []) if _es_str(f)]
             zb = [norm_zona(f) for f in b.get("files", []) if _es_str(f)]
@@ -845,18 +1329,107 @@ def validate(p, plan_dir=None):
                     pila.append((avance, iter(depends_de(por_id[avance]))))
                     camino.append(avance)
     # sin duplicados exactos (raiz declarada se chequea en plan y agente)
-    return list(dict.fromkeys(errs))
+    return list(dict.fromkeys(errs)), infos
+
+
+_BOARD_MOD = None
+
+
+def _board_modulo():
+    """board.py importado en proceso (una vez): launch de 50 agentes no
+    spawnea un Python por agente/tarea (antes ~39 s solo en arranques).
+    run_argv es la misma entrada que usa batch/serve de la pizarra."""
+    global _BOARD_MOD
+    if _BOARD_MOD is None:
+        # COLUMNS fijo: sin el, argparse mide el terminal en cada
+        # add_argument de cada build_parser (miles de syscalls).
+        os.environ.setdefault("COLUMNS", "100")
+        spec = importlib.util.spec_from_file_location(
+            "enjambre_board", BOARD)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        # Parser cacheado en NUESTRA copia importada: build_parser por
+        # llamada dominaba launch (151 llamadas en un plan de 50).
+        # parse_args crea namespace nuevo en cada llamada.
+        construir = mod.build_parser
+        cache = {}
+
+        def build_parser_cacheado():
+            if "parser" not in cache:
+                cache["parser"] = construir()
+            return cache["parser"]
+
+        mod.build_parser = build_parser_cacheado
+        _BOARD_MOD = mod
+    return _BOARD_MOD
 
 
 def board(db, *args):
-    r = subprocess.run([sys.executable, BOARD, "--db", db, *args],
-                       capture_output=True, text=True)
-    if r.returncode:
-        raise SystemExit(f"board {' '.join(args)}: {r.stderr or r.stdout}")
+    # argparse escribe usage en stderr real al fallar: se captura para
+    # que el error salga solo por el SystemExit de aqui.
+    with contextlib.redirect_stderr(io.StringIO()):
+        salida, codigo = _board_modulo().run_argv(list(args),
+                                                  default_db=db)
+    if codigo:
+        # Sin volcar args enteros (title/meta pueden ser grandes): basta
+        # el comando y la salida de la pizarra, truncada.
+        raise SystemExit(f"board {args[0] if args else ''}: "
+                         f"{salida.strip()[:2000]}")
     try:
-        return json.loads(r.stdout)
+        return json.loads(salida)
     except Exception:
-        return r.stdout
+        return salida
+
+
+def comando_solo_lectura(argv, escribibles=(), red=False):
+    """Frontera OS gratuita (bubblewrap): argv envuelto con la raiz en
+    solo-lectura y solo `escribibles` (directorios existentes) en
+    escritura; sin red salvo red=True. Devuelve la lista lista para
+    subprocess sin shell. Sin bwrap en la maquina, SystemExit claro:
+    se declara, no se simula una frontera que no existe."""
+    bwrap = shutil.which("bwrap")
+    if not bwrap:
+        raise SystemExit("solo-lectura OS: bubblewrap (bwrap) no esta en "
+                         "esta maquina; sin el no hay frontera de "
+                         "sistema de archivos, solo validate+registro")
+    if not argv or not all(isinstance(x, str) for x in argv):
+        raise SystemExit("comando_solo_lectura: argv lista de textos")
+    cmd = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev",
+           "--proc", "/proc", "--die-with-parent"]
+    for d in escribibles:
+        real = os.path.realpath(os.path.expanduser(d))
+        if not os.path.isdir(real):
+            raise SystemExit(f"solo-lectura OS: escribible no es "
+                             f"directorio existente: {d} (crealo antes)")
+        cmd += ["--bind", real, real]
+    if not red:
+        if _bwrap_sin_red(bwrap):
+            cmd.append("--unshare-net")
+        else:
+            # Probado en esta maquina: bwrap --unshare-net puede fallar
+            # (loopback RTM_NEWADDR) aunque el solo-lectura funcione.
+            # Se declara, no se simula aislamiento de red.
+            print("solo-lectura OS: --unshare-net no funciona aqui; "
+                  "la red NO queda aislada (el FS si va solo-lectura)",
+                  file=sys.stderr)
+    return cmd + ["--", *argv]
+
+
+_BWRAP_SIN_RED = None
+
+
+def _bwrap_sin_red(bwrap):
+    global _BWRAP_SIN_RED
+    if _BWRAP_SIN_RED is None:
+        try:
+            r = subprocess.run(
+                [bwrap, "--ro-bind", "/", "/", "--dev", "/dev",
+                 "--unshare-net", "--", "true"],
+                capture_output=True, timeout=10)
+            _BWRAP_SIN_RED = r.returncode == 0
+        except Exception:
+            _BWRAP_SIN_RED = False
+    return _BWRAP_SIN_RED
 
 
 def _brief(p, a_, info, db_abs, coord):
@@ -871,17 +1444,32 @@ def _brief(p, a_, info, db_abs, coord):
                   "Eres un agente especializado, no generico. Antes de "
                   "empezar, lee enteras estas skills y aplica su metodo a "
                   "tu frente:\n"
-                  + "\n".join(f"- `{s}`" for s in info["skills"]) + "\n")
+                  + "\n".join(f"- {shlex.quote(s)}"
+                              for s in info["skills"]) + "\n")
         if info["texto"]:
             bloque += f"\n{info['texto']}\n"
     if info["permisos"]:
         bloque += ("\nPermisos (manifiesto v2, estrechados por el plan si "
                    f"aplica): {json.dumps(info['permisos'], ensure_ascii=False)}\n"
-                   "Solo-lectura por codigo: validate rechaza tarea write "
-                   "fuera de permisos.write y el registro queda en la "
-                   "pizarra; la pizarra no puede impedir una escritura en "
-                   "el sistema de archivos (shell, mismo uid): prevenir "
-                   "exige frontera del sistema operativo.\n")
+                   "Solo-lectura por codigo: validate aplica la matriz "
+                   "por kind contra permisos (zona de escritura contenida "
+                   "en permisos.write; exec/red segun kind) y el registro "
+                   "queda en la pizarra; la pizarra no puede impedir una "
+                   "escritura en el sistema de archivos (shell, mismo "
+                   "uid): prevenir exige frontera del sistema operativo.\n")
+        if info["permisos"]["fs"] in ("solo-lectura", "lab") \
+                and shutil.which("bwrap"):
+            bloque += ("Frontera OS disponible (bubblewrap): para "
+                       "ejecutar con solo-lectura real, crea lab/ e "
+                       "informe/ y envuelve el comando con "
+                       "enjambre.comando_solo_lectura(argv, "
+                       "escribibles=['lab', 'informe']) o equivalente "
+                       "bwrap --ro-bind / / --bind \"$PWD/lab\" "
+                       "\"$PWD/lab\" --bind \"$PWD/informe\" "
+                       "\"$PWD/informe\" --dev /dev --proc /proc "
+                       "-- <comando> (comando_solo_lectura aisla la "
+                       "red si --unshare-net funciona aqui y avisa "
+                       "si no).\n")
     for aviso in info.get("avisos") or []:
         bloque += f"\nAVISO PERMISOS: {aviso}.\n"
     if a_.get("sin_perfil_motivo"):
@@ -903,7 +1491,8 @@ def _brief(p, a_, info, db_abs, coord):
            "(no-afecta|ajusto|bloqueado); sin ack el cierre success queda "
            "bloqueado en codigo.\n"
            f"SUPUESTOS: {supuestos}\n"
-           f"Comandos: B=python3 {BOARD} --db {db_abs}; reclama "
+           f"Comandos: B=python3 {shlex.quote(BOARD)} "
+           f"--db {shlex.quote(db_abs)}; reclama "
            f"B claim <tarea> {a_['name']} (guarda lease_token); evidencia "
            f"B publish {a_['name']} test-result resumen --meta "
            "command/exit_code/sha; termina B task-status <tarea> done "
@@ -915,78 +1504,182 @@ def _brief(p, a_, info, db_abs, coord):
            "success.\n")
     for t in mine:
         kind = kind_canonico(t.get("kind", "write"))
-        files = [norm_zona(f) for f in t.get("files", [])]
+        # Ruta tal cual la escribio el plan (mayusculas incluidas): en FS
+        # sensible a mayusculas la normalizada seria otro fichero.
+        files = list(t.get("files", []))
+        zona = ", ".join(files) or "ninguna"
+        if kind in KINDS_LEEN:
+            restriccion = (f"RESTRICCIONES: zona de lectura {zona}; en "
+                           "esa zona no se escribe (alcance de lectura); "
+                           "escritura solo en permisos.write")
+        else:
+            restriccion = (f"RESTRICCIONES: zona de escritura {zona}; "
+                           "fuera de esa zona no se escribe")
+        if info["permisos"]:
+            restriccion += f"; permisos.write {info['permisos']['write']}"
         txt += (f"\n## {t['id']}\n"
-                f"kind: {kind} | agent: {t['agent']} | "
+                + (f"title: {t['title']}\n" if t.get("title") else "")
+                + f"kind: {kind} | agent: {t['agent']} | "
                 f"reviews: {t.get('reviews') or 'ninguno'} | "
                 f"depends: {', '.join(t.get('depends', [])) or 'ninguno'} | "
                 f"files: {', '.join(files) or 'ninguno'}\n"
                 f"DENTRO: {t['dentro']}\nFUERA: {t['fuera']}\n"
                 f"CONTRATO: {t['contrato']}\n"
-                f"RESTRICCIONES: zona {', '.join(files) or 'ninguna'}; "
-                f"fuera de esa zona no se escribe"
-                + (f"; permisos.write {info['permisos']['write']}"
-                   if info["permisos"] else "") + "\n"
+                f"{restriccion}\n"
                 f"EVIDENCIA EXIGIDA: {t['evidencia']}\n"
                 f"PARADA/ESCALADO: {t['parada']} (escalar a {coord})\n")
     return txt
 
 
+def _colocar_exclusivo(origen, destino):
+    """Coloca origen en destino sin pisar nunca: link (falla si destino
+    existe) y, entre sistemas de archivos, copia O_CREAT|O_EXCL."""
+    try:
+        os.link(origen, destino)
+        return
+    except FileExistsError:
+        raise
+    except OSError as e:
+        if e.errno not in (errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP):
+            raise
+    fd = os.open(destino, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    try:
+        with open(origen, "rb") as fh, os.fdopen(fd, "wb") as salida:
+            shutil.copyfileobj(fh, salida)
+    except BaseException:
+        try:
+            os.unlink(destino)
+        except OSError:
+            pass
+        raise
+
+
 def launch(p, db, out, plan_dir=None):
-    """Atómico: pizarra y briefs se montan en temporal; un fallo no deja
-    db ni briefs a medias y el reintento no queda envenenado."""
-    errs = validate(p, plan_dir)
+    """Atomico y sin pisar: snapshot unico de validacion (perfil_info no
+    se relee), lock O_EXCL junto a la db durante todo el launch, y
+    colocacion de briefs/db/marcador por link/O_EXCL (lo creado por otro
+    tras el pre-chequeo no se sobrescribe; el rollback solo borra lo
+    creado por este launch). Un fallo no deja db ni briefs a medias."""
+    errs, infos = _validate(p, plan_dir)
     if errs:
         raise SystemExit("\n".join(errs))
+    # Revalidacion explicita del snapshot: ningun info con errores y la
+    # matriz de permisos de cada tarea contra estos infos exactos.
+    for nombre, info in infos.items():
+        if info["errs"]:
+            raise SystemExit("\n".join(info["errs"]))
+    for t in p["tasks"]:
+        zonas = [norm_zona(f) for f in t.get("files", [])]
+        errores = _errores_permisos_tarea(
+            t, kind_canonico(t.get("kind", "write")), zonas,
+            infos.get(t["agent"]))
+        if errores:
+            raise SystemExit("\n".join(errores))
     if not _es_str(db) or not db.strip() or not _es_str(out) \
             or not out.strip() or _rompe_linea(db) or _rompe_linea(out):
         raise SystemExit("launch exige --db y --out de una linea (las "
                          "rutas entran en el brief)")
     db_abs = os.path.abspath(os.path.expanduser(db))
     out_abs = os.path.abspath(os.path.expanduser(out))
+    marcador_abs = db_abs + ".board-marker.json"
+    destinos = {a["name"]: os.path.join(out_abs, a["name"] + ".md")
+                for a in p["agents"]}
+    # Colisiones entre destinos: db/marcador nunca pisan un brief ni el
+    # directorio de briefs.
+    for nombre, destino in destinos.items():
+        if os.path.realpath(destino) in (os.path.realpath(db_abs),
+                                         os.path.realpath(marcador_abs)):
+            raise SystemExit(f"db/marcador coincide con el brief de "
+                             f"{nombre}: {destino} (usa otra --db/--out)")
+    if os.path.realpath(out_abs) in (os.path.realpath(db_abs),
+                                     os.path.realpath(marcador_abs)):
+        raise SystemExit(f"--out coincide con la db: {out_abs}")
+    if os.path.lexists(db_abs) and (os.path.islink(db_abs)
+                                    or os.path.isdir(db_abs)):
+        raise SystemExit(f"db destino es symlink o directorio: {db_abs} "
+                         "(usa una ruta nueva por run)")
     if os.path.exists(db_abs) and os.path.getsize(db_abs) > 0:
         raise SystemExit(f"db ya existe: {db_abs} (usa una nueva por run; "
                          "reusar envenena puertas)")
-    # Briefs preexistentes nunca se sobrescriben ni se borran en un
-    # rollback: si el destino ya existe, launch rechaza antes de tocar
-    # nada (usa un --out nuevo por run, como la db).
-    existentes = [os.path.join(out_abs, a["name"] + ".md")
-                  for a in p["agents"]
-                  if os.path.lexists(os.path.join(out_abs,
-                                                  a["name"] + ".md"))]
+    if os.path.lexists(marcador_abs):
+        raise SystemExit(f"marcador ya existe: {marcador_abs} (pizarra "
+                         "anterior o huerfano; usa una --db nueva)")
+    if os.path.lexists(out_abs) and not os.path.isdir(out_abs):
+        raise SystemExit(f"--out existe y no es directorio: {out_abs}")
+    existentes = [d for d in destinos.values() if os.path.lexists(d)]
     if existentes:
         raise SystemExit("brief destino ya existe: "
                          + ", ".join(existentes)
                          + " (usa un --out nuevo por run; launch no "
                            "sobrescribe briefs preexistentes)")
     coord = p.get("coordinator") or p["agents"][0]["name"]
-    cache = {}
-    infos = {a["name"]: perfil_info(p, a, cache, plan_dir) for a in p["agents"]}
     briefs_txt = {a["name"]: _brief(p, a, infos[a["name"]], db_abs, coord)
                   for a in p["agents"]}
+    # Presupuesto de arranque real (brief + skills leidas): aviso en
+    # brief, registro y retorno si supera el del plan o el defecto.
+    presupuesto = p.get("presupuesto_bytes") or PRESUPUESTO_DEFECTO_BYTES
+    arranque, avisos_presupuesto = {}, []
+    for a in p["agents"]:
+        nombre = a["name"]
+        total = len(briefs_txt[nombre].encode("utf-8")) \
+            + infos[nombre]["bytes_skills"]
+        arranque[nombre] = total
+        if total > presupuesto:
+            aviso = (f"AVISO PRESUPUESTO: arranque de {nombre} "
+                     f"{total} bytes (brief+skills, ~{total // 4} "
+                     f"tokens) supera presupuesto_bytes={presupuesto}")
+            avisos_presupuesto.append(aviso)
+            briefs_txt[nombre] += "\n" + aviso + ".\n"
+            arranque[nombre] = total + len(aviso.encode("utf-8")) + 3
     padre_db = os.path.dirname(db_abs) or "."
-    os.makedirs(padre_db, exist_ok=True)
+    padre_out = os.path.dirname(out_abs) or "."
+    for padre in (padre_db, padre_out):
+        try:
+            os.makedirs(padre, exist_ok=True)
+        except OSError as e:
+            raise SystemExit(f"launch: no se puede crear {padre}: {e}")
+        if not os.path.isdir(padre):
+            raise SystemExit(f"launch: {padre} no es directorio")
+    lock_ruta = db_abs + ".launch-lock"
+    try:
+        lock_fd = os.open(lock_ruta, os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                          0o644)
+    except FileExistsError:
+        raise SystemExit(f"otro launch en curso sobre {db_abs} "
+                         f"(lock {lock_ruta}; si es huerfano de un "
+                         "launch muerto, borralo a mano)")
     tmp_db = os.path.join(
         padre_db, f".{os.path.basename(db_abs)}.tmp-{secrets.token_hex(4)}")
     tmp_briefs = None
     colocados = []  # solo archivos creados por este launch
-    db_colocada = False
+    db_vacia_inode = None
+    if os.path.exists(db_abs):
+        db_vacia_inode = os.stat(db_abs).st_ino
     try:
-        board(tmp_db, "init", "--objective", p["objective"], "--mode",
-              p.get("mode", "crear"), "--level", p.get("level", "estandar"),
-              "--acceptance", p.get("acceptance", ""))
+        # Re-chequeo bajo lock: nada aparecio desde el pre-chequeo.
+        if os.path.exists(db_abs) and os.path.getsize(db_abs) > 0:
+            raise SystemExit(f"db ya existe: {db_abs}")
+        if os.path.lexists(marcador_abs):
+            raise SystemExit(f"marcador ya existe: {marcador_abs}")
+        for destino in destinos.values():
+            if os.path.lexists(destino):
+                raise SystemExit(f"brief destino ya existe: {destino}")
+        board(tmp_db, "init", f"--objective={p['objective']}",
+              f"--mode={p.get('mode', 'crear')}",
+              f"--level={p.get('level', 'estandar')}",
+              f"--acceptance={p.get('acceptance', '')}")
         for a in p["agents"]:
             topics = ",".join(sorted({t["id"] for t in p["tasks"]
                                       if t["agent"] == a["name"]}))
             files = ",".join(sorted({norm_zona(f) for t in p["tasks"]
                                      if t["agent"] == a["name"]
                                      for f in t.get("files", [])}))
-            args = ["agent", a["name"], "--role",
-                    a.get("perfil") or a.get("role") or "agente"]
+            args = ["agent", a["name"],
+                    f"--role={a.get('perfil') or a.get('role') or 'agente'}"]
             if topics:
-                args += ["--topics", topics]
+                args.append(f"--topics={topics}")
             if files:
-                args += ["--files", files]
+                args.append(f"--files={files}")
             board(tmp_db, *args)
         ordered, done, rest = [], set(), list(p["tasks"])
         while rest:
@@ -999,8 +1692,6 @@ def launch(p, db, out, plan_dir=None):
         for t in ordered:
             kind = kind_canonico(t.get("kind", "write"))
             meta = dict(t.get("meta") or {})
-            # agent/kind/reviews persisten en la tarea (meta/owner): la
-            # pizarra no los descarta y el revisor queda registrado.
             meta.update({"agent": t["agent"], "owner": t["agent"],
                          "kind": kind})
             if t.get("kind") and t["kind"].strip().lower() != kind:
@@ -1018,22 +1709,24 @@ def launch(p, db, out, plan_dir=None):
                 meta["permisos_origen"] = info["permisos_origen"]
             if info.get("avisos"):
                 meta["avisos_permisos"] = info["avisos"]
-            args = ["task", t["id"], "--title", t.get("title", t["id"]),
-                    "--detail", json.dumps(
+            args = ["task", t["id"], f"--title={t.get('title', t['id'])}",
+                    "--detail=" + json.dumps(
                         {k: t.get(k) for k in
-                         ("dentro", "fuera", "contrato", "evidencia", "parada")},
-                        ensure_ascii=False),
-                    "--meta", json.dumps(meta, ensure_ascii=False)]
+                         ("dentro", "fuera", "contrato", "evidencia",
+                          "parada")}, ensure_ascii=False),
+                    "--meta=" + json.dumps(meta, ensure_ascii=False)]
             if t.get("depends"):
-                args += ["--depends", ",".join(dict.fromkeys(t["depends"]))]
+                args.append("--depends="
+                            + ",".join(dict.fromkeys(t["depends"])))
             if t.get("files"):
-                args += ["--files",
-                         ",".join(norm_zona(f) for f in t["files"])]
+                args.append("--files="
+                            + ",".join(norm_zona(f) for f in t["files"]))
             board(tmp_db, *args)
         for a in p["agents"]:
             info = infos[a["name"]]
             if info["perfil"] or info["permisos"] or info.get("avisos") \
-                    or a.get("sin_perfil_motivo"):
+                    or a.get("sin_perfil_motivo") \
+                    or arranque[a["name"]] > presupuesto:
                 registro = {"agent": a["name"], "perfil": info["perfil"],
                             "permisos": info["permisos"],
                             "permisos_origen": info.get("permisos_origen"),
@@ -1041,73 +1734,97 @@ def launch(p, db, out, plan_dir=None):
                                 info.get("manifiesto_version"),
                             "avisos_permisos": info.get("avisos") or [],
                             "sin_perfil_motivo": a.get("sin_perfil_motivo"),
+                            "arranque_bytes": arranque[a["name"]],
+                            "presupuesto_bytes": presupuesto,
                             **info["hashes"]}
                 board(tmp_db, "publish", a["name"], "note",
                       f"registro perfil/permisos {a['name']}",
-                      "--severity", "info", "--to", coord,
-                      "--meta", json.dumps(registro, ensure_ascii=False))
-        padre_out = os.path.dirname(out_abs) or "."
-        os.makedirs(padre_out, exist_ok=True)
+                      "--severity=info", f"--to={coord}",
+                      "--meta=" + json.dumps(registro, ensure_ascii=False))
         tmp_briefs = tempfile.mkdtemp(prefix=".briefs-tmp-", dir=padre_out)
         for nombre, txt in briefs_txt.items():
             with open(os.path.join(tmp_briefs, nombre + ".md"), "w",
                       encoding="utf-8") as fh:
                 fh.write(txt)
-        os.makedirs(out_abs, exist_ok=True)
+        try:
+            os.makedirs(out_abs, exist_ok=True)
+        except OSError as e:
+            raise SystemExit(f"launch: no se puede crear --out "
+                             f"{out_abs}: {e}")
         for nombre in briefs_txt:
-            destino = os.path.join(out_abs, nombre + ".md")
+            destino = destinos[nombre]
             origen = os.path.join(tmp_briefs, nombre + ".md")
             try:
-                # link no sobrescribe: si el destino aparecio tras el
-                # pre-chequeo, FileExistsError y el rollback no lo toca.
-                os.link(origen, destino)
+                _colocar_exclusivo(origen, destino)
             except FileExistsError:
                 raise SystemExit(
                     f"brief destino ya existe: {destino} (launch no "
                     "sobrescribe briefs preexistentes)")
-            except OSError:
-                if os.path.lexists(destino):
-                    raise SystemExit(
-                        f"brief destino ya existe: {destino} (launch no "
-                        "sobrescribe briefs preexistentes)")
-                os.replace(origen, destino)
             colocados.append(destino)
-        os.replace(tmp_db, db_abs)
-        db_colocada = True
-        marcador = tmp_db + ".board-marker.json"
-        if os.path.exists(marcador):
-            os.replace(marcador, db_abs + ".board-marker.json")
+        if db_vacia_inode is not None:
+            # db vacia preexistente: solo se retira si sigue siendo el
+            # mismo inode vacio; si otro la lleno, no se pisa.
+            st = os.stat(db_abs) if os.path.exists(db_abs) else None
+            if st is None or st.st_ino != db_vacia_inode or st.st_size:
+                raise SystemExit(f"db cambio durante launch: {db_abs} "
+                                 "(no se pisa)")
+            os.unlink(db_abs)
+        try:
+            _colocar_exclusivo(tmp_db, db_abs)
+        except FileExistsError:
+            raise SystemExit(f"db ya existe: {db_abs} (aparecio durante "
+                             "launch; no se pisa)")
+        colocados.append(db_abs)
+        marcador_tmp = tmp_db + ".board-marker.json"
+        if os.path.exists(marcador_tmp):
+            try:
+                with open(marcador_tmp, encoding="utf-8") as fh:
+                    datos_marcador = json.load(fh)
+                datos_marcador["board"] = os.path.basename(db_abs)
+                corregido = marcador_tmp + ".corregido"
+                with open(corregido, "w", encoding="utf-8") as fh:
+                    json.dump(datos_marcador, fh, ensure_ascii=False)
+                _colocar_exclusivo(corregido, marcador_abs)
+                os.unlink(corregido)
+            except FileExistsError:
+                raise SystemExit(f"marcador ya existe: {marcador_abs} "
+                                 "(no se pisa)")
+            colocados.append(marcador_abs)
         tmp_db = None
     except BaseException:
-        # Rollback solo de lo creado por este launch; lo preexistente
-        # (briefs rechazados arriba) queda intacto.
         for ruta in colocados:
             try:
                 os.unlink(ruta)
             except OSError:
                 pass
-        if db_colocada:
-            for sufijo in ("", "-wal", "-shm", "-journal",
-                           ".board-marker.json"):
+            for sufijo in ("-wal", "-shm", "-journal"):
                 try:
-                    os.unlink(db_abs + sufijo)
+                    os.unlink(ruta + sufijo)
                 except OSError:
                     pass
         raise
     finally:
         if tmp_db:
             for sufijo in ("", "-wal", "-shm", "-journal",
-                           ".board-marker.json"):
+                           ".board-marker.json",
+                           ".board-marker.json.corregido"):
                 try:
                     os.unlink(tmp_db + sufijo)
                 except OSError:
                     pass
         if tmp_briefs:
             shutil.rmtree(tmp_briefs, ignore_errors=True)
+        os.close(lock_fd)
+        try:
+            os.unlink(lock_ruta)
+        except OSError:
+            pass
     return {"db": db_abs,
-            "briefs": {n: os.path.join(out_abs, n + ".md")
-                       for n in briefs_txt},
-            "agents": len(p["agents"]), "tasks": len(p["tasks"])}
+            "briefs": destinos,
+            "agents": len(p["agents"]), "tasks": len(p["tasks"]),
+            "arranque_bytes": arranque,
+            "presupuesto_bytes": presupuesto,
+            "avisos_presupuesto": avisos_presupuesto}
 
 
 # Avisos legítimos: no bloquean un success ya cerrado con informe.
@@ -1192,7 +1909,7 @@ if __name__ == "__main__":
         ap.error(f"{a.cmd} exige plan")
     try:
         with open(a.plan, encoding="utf-8") as fh:
-            p = json.load(fh)
+            p = json.load(fh, object_pairs_hook=_sin_duplicadas)
     except Exception as e:
         raise SystemExit(f"plan invalido {a.plan}: {e}")
     plan_dir = os.path.dirname(os.path.abspath(a.plan))

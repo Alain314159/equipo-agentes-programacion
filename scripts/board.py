@@ -226,6 +226,12 @@ MAX_SUMMARY_CHARS = 4096
 MAX_TEXT_CHARS = 65536
 MAX_TITLE_CHARS = 4096
 MAX_LINE_BYTES = 1048576
+MAX_NESTED_ARGV = 256
+MAX_NESTED_ARG_CHARS = 262144
+SERVE_MAX_HANDLERS = 64
+SERVE_READ_TIMEOUT = 30
+SERVE_QUEUE_TIMEOUT = 240
+SOCKET_CLIENT_TIMEOUT = 300
 MAX_PATTERN_CHARS = 256
 MAX_PATTERN_SEGMENTS = 32
 MAX_PATTERN_STARS = 8
@@ -344,7 +350,10 @@ def write_txn(db, attempts=5):
         except sqlite3.Error:
             pass
         db.execute("COMMIT")
-    except Exception:
+    except BaseException:
+        # SystemExit/KeyboardInterrupt son el mecanismo de error de
+        # las puertas: sin rollback la txn queda abierta y un COMMIT
+        # posterior confirmaria la escritura parcial rechazada.
         with contextlib.suppress(sqlite3.Error):
             db.execute("ROLLBACK")
         raise
@@ -389,6 +398,41 @@ MIGRATION_COLUMNS = [
     ("events", "location_norm", "TEXT"),
     ("agent_topics", "since_seq", "INTEGER NOT NULL DEFAULT 0"),
     ("agent_files", "since_seq", "INTEGER NOT NULL DEFAULT 0"),
+    ("run", "repo", "TEXT"), ("run", "acceptance", "TEXT"),
+    ("agents", "heartbeat_at", "TEXT"),
+    ("tasks", "detail", "TEXT DEFAULT ''"),
+    ("tasks", "owner", "TEXT"),
+    ("tasks", "depends_on", "TEXT NOT NULL DEFAULT '[]'"),
+    ("tasks", "files", "TEXT NOT NULL DEFAULT '[]'"),
+    ("tasks", "evidence", "TEXT DEFAULT ''"),
+    ("tasks", "result", "TEXT DEFAULT ''"),
+    ("tasks", "started_at", "TEXT"), ("tasks", "finished_at", "TEXT"),
+    ("events", "detail", "TEXT DEFAULT ''"),
+    ("events", "evidence", "TEXT DEFAULT ''"),
+    ("events", "topics", "TEXT NOT NULL DEFAULT '[]'"),
+    ("events", "files", "TEXT NOT NULL DEFAULT '[]'"),
+    ("events", "task_id", "TEXT"),
+    ("deliveries", "ack_at", "TEXT"),
+    ("deliveries", "ack_impact", "TEXT DEFAULT ''"),
+    ("usage", "provider", "TEXT"), ("usage", "model", "TEXT"),
+    ("usage", "phase", "TEXT"),
+    ("usage", "input_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("usage", "output_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("usage", "cost_usd", "REAL NOT NULL DEFAULT 0"),
+    ("usage", "ts", "TEXT NOT NULL DEFAULT ''"),
+    ("usage", "task_id", "TEXT"), ("usage", "agent", "TEXT"),
+    ("agent_seen", "namespace", "TEXT NOT NULL DEFAULT ''"),
+    ("agent_seen", "last_seen_seq", "INTEGER NOT NULL DEFAULT 0"),
+    ("verdicts", "final_severity", "TEXT"),
+    ("verdicts", "evidence", "TEXT DEFAULT ''"),
+    ("verdicts", "event_seq", "INTEGER NOT NULL DEFAULT 0"),
+    ("verdicts", "by_agent", "TEXT NOT NULL DEFAULT ''"),
+    ("verdicts", "status", "TEXT NOT NULL DEFAULT 'uncertain'"),
+    ("verdicts", "reason", "TEXT NOT NULL DEFAULT ''"),
+    ("verdicts", "ts", "TEXT NOT NULL DEFAULT ''"),
+    ("agent_topics", "topic", "TEXT NOT NULL DEFAULT ''"),
+    ("agent_files", "pattern", "TEXT NOT NULL DEFAULT ''"),
+    ("agent_seen", "agent", "TEXT NOT NULL DEFAULT ''"),
 ]
 # Columnas minimas de una pizarra legada reconocible.
 CORE_COLUMNS = {
@@ -1815,7 +1859,10 @@ def _legacy_migratable_gaps(db, version):
     uv actual exige esquema completo."""
     miss_t, miss_c = _schema_gaps(db)
     if version < 2:
-        return True, miss_t, miss_c
+        # Legado migrable solo si el nucleo reconocible esta: sin
+        # core no hay migracion posible y decir migrable era el
+        # ok=true falso de integrity en pizarra inabrible (z23).
+        return bool(_tables(db)) and _is_board_schema(db), miss_t, miss_c
     if version == 2:
         bad_cols = {(t, c) for t, cols in miss_c.items() for c in cols} \
             - LEGACY_MIGRATABLE_COLUMNS
@@ -1841,6 +1888,130 @@ def _is_board_schema(db):
         if not cols <= set(_cols(db, table)):
             return False
     return True
+
+
+_EXPECTED_SCHEMA = None
+
+
+def _index_semantics(db, table, name, unique, partial):
+    cols, shape = [], []
+    for r in db.execute(f"PRAGMA index_xinfo({name})"):
+        if r[5]:  # key=1 (excluye rowid auxiliar)
+            cols.append(r[2])
+            shape.append((r[3], (r[4] or "BINARY").upper()))
+    return (table, bool(unique), tuple(cols), bool(partial), tuple(shape))
+
+
+def _expected_schema():
+    """Huella semantica esperada derivada de SCHEMA+INDEXES.
+
+    No se compara el sql literal de las tablas: una pizarra migrada
+    con ALTER ADD COLUMN tiene otro orden/texto que una recien
+    creada y es igual de valida. Se comparan objetos, columnas
+    (nombre/tipo/pk/oculta), FK e indices (tabla/unique/columnas)."""
+    global _EXPECTED_SCHEMA
+    if _EXPECTED_SCHEMA is None:
+        mem = sqlite3.connect(":memory:")
+        try:
+            mem.executescript(SCHEMA)
+            for _name, ddl in INDEXES:
+                mem.execute(ddl)
+            tables = {}
+            for t in SCHEMA_TABLES:
+                cols = {r[1]: ((r[2] or "").upper(), r[5], r[6])
+                        for r in mem.execute(f"PRAGMA table_xinfo({t})")}
+                fks = {(r[3], r[2], r[4]) for r in
+                       mem.execute(f"PRAGMA foreign_key_list({t})")}
+                wr = [r[4] for r in mem.execute("PRAGMA table_list")
+                      if r[1] == t][0]
+                tables[t] = {"cols": cols, "fks": fks, "wr": wr}
+            indexes = {}
+            for t in SCHEMA_TABLES:
+                for r in mem.execute(f"PRAGMA index_list({t})"):
+                    if not r[1].startswith("sqlite_"):
+                        indexes[r[1]] = _index_semantics(
+                            mem, t, r[1], r[2], r[4])
+            _EXPECTED_SCHEMA = {"tables": tables, "indexes": indexes}
+        finally:
+            mem.close()
+    return _EXPECTED_SCHEMA
+
+
+def _schema_problems(db):
+    """Objetos/definiciones fuera de la huella: tablas/vistas/
+    triggers/indices extra, indice unico degradado (o definicion
+    distinta), columnas extra/ocultas/de otro tipo y FK ajenas.
+    missing_indexes se lista aparte: es hueco migrable (se recrea
+    al abrir RW), no envenenamiento. Un indice no unico legado con
+    columnas prefijo del actual (idx_events_type historico) vale."""
+    exp = _expected_schema()
+    problems = {"extra_objects": [], "bad_objects": [],
+                "missing_indexes": [], "extra_columns": {}}
+    present_indexes = set()
+    tables = _tables(db)
+    for typ, name, tbl in db.execute(
+            "SELECT type,name,tbl_name FROM sqlite_master"):
+        if name.startswith("sqlite_"):
+            continue
+        if typ == "table":
+            if name not in SCHEMA_TABLES:
+                problems["extra_objects"].append(f"table:{name}")
+        elif typ == "index":
+            present_indexes.add(name)
+            if name not in exp["indexes"]:
+                problems["extra_objects"].append(f"index:{name}")
+                continue
+            want = exp["indexes"][name]
+            rows = [r for r in db.execute(f"PRAGMA index_list({tbl})")
+                    if r[1] == name]
+            if not rows:
+                problems["bad_objects"].append(f"index:{name}")
+                continue
+            got = _index_semantics(db, tbl, name, rows[0][2], rows[0][4])
+            bad = (got[0] != want[0] or got[1] != want[1]
+                   or None in got[2] or not got[2]
+                   or got[2][0] != want[2][0])
+            if want[1]:  # unico: definicion exacta, sin parcial
+                bad = bad or got[2] != want[2] or got[3] != want[3] \
+                    or got[4] != want[4]
+            if bad:
+                problems["bad_objects"].append(f"index:{name}")
+        else:  # view/trigger: la pizarra no tiene ninguno
+            problems["extra_objects"].append(f"{typ}:{name}")
+    problems["missing_indexes"] = sorted(
+        set(exp["indexes"]) - present_indexes)
+    wr_map = {r[1]: r[4] for r in db.execute("PRAGMA table_list")}
+    for t in sorted(SCHEMA_TABLES & tables):
+        want = exp["tables"][t]
+        extra = []
+        for r in db.execute(f"PRAGMA table_xinfo({t})"):
+            col, typ, pk, hidden = r[1], (r[2] or "").upper(), r[5], r[6]
+            if col not in want["cols"]:
+                extra.append(col)
+            elif hidden or typ != want["cols"][col][0] \
+                    or pk != want["cols"][col][1]:
+                problems["bad_objects"].append(f"column:{t}.{col}")
+        if extra:
+            problems["extra_columns"][t] = sorted(extra)
+        if wr_map.get(t, 0) != want["wr"]:
+            problems["bad_objects"].append(f"table:{t}")
+        for r in db.execute(f"PRAGMA foreign_key_list({t})"):
+            to = r[4]
+            if to is None and r[2] in exp["tables"]:
+                pks = [c for c, v in exp["tables"][r[2]]["cols"].items()
+                       if v[1] == 1]
+                to = pks[0] if len(pks) == 1 else None
+            if (r[3], r[2], to) not in want["fks"]:
+                problems["bad_objects"].append(
+                    f"fk:{t}.{r[3]}->{r[2]}.{to}")
+    problems["extra_objects"].sort()
+    problems["bad_objects"].sort()
+    return problems
+
+
+def _schema_poisoned(problems):
+    return bool(problems["extra_objects"] or problems["bad_objects"]
+                or problems["extra_columns"])
 
 
 def norm_location(loc):
@@ -2035,7 +2206,13 @@ def _migrate(db):
         " (SELECT COALESCE(MIN(CASE WHEN ack_at IS NOT NULL THEN id END),"
         " MIN(id)) FROM deliveries GROUP BY event_seq,recipient)")
     for _name, ddl in INDEXES:
-        db.execute(ddl)
+        try:
+            db.execute(ddl)
+        except sqlite3.IntegrityError as e:
+            raise SystemExit(
+                f"indice {_name} no recreable al migrar ({e}): hay"
+                " filas duplicadas que el indice unico prohibe; no"
+                " se deduplica perdiendo datos en silencio")
     _backfill_deliveries(db)
     max_seq = db.execute("SELECT COALESCE(MAX(seq),0) FROM events"
                          ).fetchone()[0]
@@ -2053,12 +2230,42 @@ def _marker_path(path):
 
 
 def _write_marker(path):
-    try:
-        with open(_marker_path(path), "w", encoding="utf-8") as f:
-            json.dump({"board": os.path.basename(path), "created_at": now(),
-                       "schema_version": SCHEMA_VERSION}, f)
-    except OSError:
-        pass
+    """Marcador sin seguir symlinks: un marker symlink plantado no
+    puede truncar el archivo apuntado (restore/init). Si es symlink
+    se reemplaza el enlace; si es regular se reescribe con
+    O_NOFOLLOW; otro tipo (fifo/dir) no se toca."""
+    import stat as stat_mod
+    marker = _marker_path(path)
+    payload = json.dumps({"board": os.path.basename(path),
+                          "created_at": now(),
+                          "schema_version": SCHEMA_VERSION}).encode()
+    for _ in range(2):
+        try:
+            st = os.lstat(marker)
+        except OSError:
+            st = None
+        try:
+            if st is None:
+                fd = os.open(marker, os.O_WRONLY | os.O_CREAT
+                             | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                             0o600)
+            elif stat_mod.S_ISLNK(st.st_mode):
+                os.unlink(marker)
+                continue
+            elif stat_mod.S_ISREG(st.st_mode):
+                fd = os.open(marker, os.O_WRONLY | os.O_TRUNC
+                             | getattr(os, "O_NOFOLLOW", 0))
+            else:
+                return
+        except OSError:
+            return
+        try:
+            os.write(fd, payload)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+        return
 
 
 def _norun_with_data(db):
@@ -2091,6 +2298,23 @@ def _validate_board(db, path, strict):
         raise SystemExit(
             f"no es una pizarra: {path} (faltan tablas/columnas del"
             " esquema); no se migra ni se adopta una db ajena")
+    if strict and _tables(db):
+        problems = _schema_problems(db)
+        if _schema_poisoned(problems):
+            raise SystemExit(
+                f"esquema de pizarra envenenado en {path}: objetos"
+                f" extra {problems['extra_objects']} definiciones"
+                f" distintas {problems['bad_objects']} columnas"
+                f" extra {problems['extra_columns']}; no se abre ni"
+                " se adopta (un trigger/indice degradado ejecutaria"
+                " dano en operaciones normales): restaura un backup"
+                " integro")
+        if _norun_with_data(db):
+            raise SystemExit(
+                f"pizarra sin fila run pero con datos: {path}; el"
+                " run fue borrado y no se adopta en ninguna via"
+                " (init/snapshot/report la huerfanarian): restaura"
+                " un backup integro o crea otra pizarra")
     if strict and _tables(db) and version >= 2:
         # uv actual incompleto = datos borrados: no recrear vacio.
         # uv=2 legado 791e8f0: solo faltan columnas post-791 y
@@ -2102,21 +2326,22 @@ def _validate_board(db, path, strict):
                 f"pizarra actual incompleta: faltan tablas {miss_t}"
                 f" columnas {miss_c}; no se recrea vacio en"
                 " silencio: restaura un backup integro")
-        if _norun_with_data(db):
-            raise SystemExit(
-                f"pizarra sin fila run pero con datos: {path}; el"
-                " run fue borrado y no se adopta en ninguna via"
-                " (init/snapshot/report la huerfanarian): restaura"
-                " un backup integro o crea otra pizarra")
 
 
-def connect(path, allow_create=False, read_only=False):
+def connect(path, allow_create=False, read_only=False,
+            allow_memory=False):
     """Abre la pizarra. Una db borrada/vaciada NO renace en silencio;
     una db ajena (tablas que no son de pizarra) se rechaza sin
     migrarla ni adoptarla; corrupta o de version futura: error claro.
     Validacion ANTES de journal_mode=WAL (624): una db ajena
     rechazada queda byte a byte intacta. read_only: sin migrar,
-    sin marcador, sin WAL (integrity)."""
+    sin marcador, sin WAL (integrity). Ruta vacia o :memory: se
+    rechaza salvo uso interno explicito: init con --db "$DB" vacio
+    parecia crear la pizarra y se evaporaba en silencio."""
+    if not path or (path == ":memory:" and not allow_memory):
+        raise SystemExit(
+            "ruta de pizarra vacia o :memory: no aceptada; pasa un"
+            " archivo real con --db <ruta>")
     recreated = False
     prevalidated = False
     exists = empty = marker = False
@@ -2195,8 +2420,9 @@ def connect(path, allow_create=False, read_only=False):
         raise SystemExit(
             f"pizarra ilegible/corrupta: {path}: {e}; restaura un backup"
             " con restore --yes <backup> o recreala con init en otra ruta")
-    if not read_only and path != ":memory:" and \
-            not os.path.exists(_marker_path(path)):
+    if not read_only and path != ":memory:" and (
+            not os.path.exists(_marker_path(path))
+            or os.path.islink(_marker_path(path))):
         _write_marker(path)
     return db
 
@@ -7327,48 +7553,46 @@ def cmd_report(db, a):
 
 
 def _integrity(db):
-    """Integridad sin migrar: esquema completo + columnas + run.
-    Una db ajena o sin events no da ok."""
-    rows = [r[0] for r in db.execute("PRAGMA integrity_check")]
+    """Integridad sin migrar, honesta en legado: huecos reales
+    siempre listados y ok = integra o migrable (uv0/1/2 genuino
+    con huecos da ok con los huecos a la vista; uv<2 sin nucleo,
+    esquema envenenado, sin-run con datos o futuro da ok=False)."""
+    try:
+        rows = [r[0] for r in db.execute("PRAGMA integrity_check")]
+    except sqlite3.DatabaseError as e:
+        rows = [f"error: {e}"]
     tables = _tables(db)
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version >= 2:
-        # Esquema actual completo, o legado uv=2 al que solo le
-        # faltan columnas post-791e8f0 (migrable al abrir: integro,
-        # con los huecos listados). Tabla/columna nucleo caida en
-        # uv>=2 no da ok perdiendo datos en silencio (338).
-        migrable, missing_tables, missing_cols = \
-            _legacy_migratable_gaps(db, version)
-        if migrable and version == 2:
-            missing_tables, missing_cols = [], {}
-            # has_run/counts abajo necesitan tablas presentes: lo
-            # estan (migrable uv2 exige ninguna tabla ausente).
-    else:
-        missing_tables = sorted(SCHEMA_TABLES - tables)
-        missing_cols = {}
-        for table, cols in CORE_COLUMNS.items():
-            if table in tables:
-                miss = sorted(cols - set(_cols(db, table)))
-                if miss:
-                    missing_cols[table] = miss
-    fk = []
-    counts = {}
-    if not missing_tables and not missing_cols:
+    migrable, missing_tables, missing_cols = _legacy_migratable_gaps(
+        db, version)
+    if version > SCHEMA_VERSION:
+        migrable = False
+    problems = _schema_problems(db)
+    try:
         fk = [dict(r) for r in db.execute("PRAGMA foreign_key_check")]
-        for t in sorted(SCHEMA_TABLES):
-            counts[t] = db.execute(
-                f"SELECT COUNT(*) c FROM {t}").fetchone()["c"]
+    except sqlite3.DatabaseError as e:
+        fk = [{"error": str(e)}]
+    counts = {}
+    for t in sorted(SCHEMA_TABLES & tables):
+        counts[t] = db.execute(
+            f"SELECT COUNT(*) c FROM {t}").fetchone()["c"]
     has_run = False
     if "run" in tables and "id" in _cols(db, "run"):
         has_run = db.execute(
             "SELECT 1 FROM run WHERE id=1").fetchone() is not None
-    ok = (rows == ["ok"] and not fk and not missing_tables
-          and not missing_cols and has_run)
+    norun = _norun_with_data(db)
+    ok = (rows == ["ok"] and not fk and migrable and has_run
+          and not norun and not _schema_poisoned(problems))
     return {"ok": ok, "integrity_check": rows,
             "foreign_key_violations": fk,
             "missing_tables": missing_tables,
             "missing_columns": missing_cols, "has_run": has_run,
-            "user_version": db.execute("PRAGMA user_version").fetchone()[0],
+            "migrable": migrable, "norun_with_data": norun,
+            "extra_objects": problems["extra_objects"],
+            "bad_objects": problems["bad_objects"],
+            "extra_columns": problems["extra_columns"],
+            "missing_indexes": problems["missing_indexes"],
+            "user_version": version,
             "schema_version": SCHEMA_VERSION, "counts": counts}
 
 
@@ -7379,11 +7603,57 @@ def cmd_integrity(db, a):
         raise SystemExit(1)
 
 
+def _same_path(a, b):
+    if os.path.realpath(a) == os.path.realpath(b):
+        return True
+    try:
+        return os.path.exists(a) and os.path.exists(b) \
+            and os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _fsync_dir(path):
+    try:
+        fd = os.open(os.path.dirname(os.path.abspath(path)),
+                     os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _cleanup_tmp(tmp):
+    for suffix in ("", "-wal", "-shm"):
+        with contextlib.suppress(OSError):
+            os.unlink(tmp + suffix)
+    with contextlib.suppress(OSError):
+        os.unlink(_marker_path(tmp))
+
+
 def cmd_backup(db, a):
     dest = os.path.expanduser(a.path)
+    if not dest:
+        raise SystemExit("backup destino vacio")
     if os.path.isdir(dest):
         raise SystemExit(f"backup destino es un directorio: {dest}")
-    if os.path.exists(dest) and not a.force:
+    db_path = getattr(db, "db_path", None)
+    if db_path and db_path != ":memory:":
+        # La propia db, su -wal/-shm o su marcador como destino
+        # (tambien por alias/symlink/hardlink) pierde escrituras
+        # vivas al reemplazar el inodo: rechazado en el CLI, no
+        # solo en la guardia MCP.
+        for protected in (db_path, db_path + "-wal", db_path + "-shm",
+                          _marker_path(db_path)):
+            if _same_path(dest, protected):
+                raise SystemExit(
+                    f"backup destino es la propia pizarra o su"
+                    f" sidecar/marcador: {dest}; elige otro archivo")
+    if os.path.lexists(dest) and not a.force:
         raise SystemExit(f"backup ya existe: {dest} (usa --force)")
     result = _integrity(db)
     if not result["ok"]:
@@ -7393,71 +7663,230 @@ def cmd_backup(db, a):
     try:
         os.makedirs(parent, exist_ok=True)
         db.execute("VACUUM INTO ?", (tmp,))
+        mode = 0o600
+        if db_path and os.path.exists(db_path):
+            mode = os.stat(db_path).st_mode & 0o777
+        os.chmod(tmp, mode)
+        with open(tmp, "rb") as f:
+            os.fsync(f.fileno())
+        # Conteos e integridad del archivo publicado, no de antes
+        # del VACUUM (escritores concurrentes los descuadraban).
+        tdb = connect(tmp, read_only=True)
+        try:
+            tresult = _integrity(tdb)
+        finally:
+            tdb.close()
+        if not tresult["ok"]:
+            raise SystemExit(
+                f"backup generado no pasa integridad: {tresult}")
         with open(tmp, "rb") as f:
             digest = hashlib.sha256(f.read()).hexdigest()
-        os.replace(tmp, dest)
-    except OSError as e:
+        if a.force:
+            os.replace(tmp, dest)
+        else:
+            # Publicacion sin pisar: si el destino aparecio durante
+            # el backup, link falla EEXIST y el sentinel queda.
+            try:
+                os.link(tmp, dest)
+            except FileExistsError:
+                raise SystemExit(
+                    f"backup ya existe: {dest} (aparecio durante el"
+                    " backup; usa --force)")
+            os.unlink(tmp)
+        _fsync_dir(dest)
+    except SystemExit:
+        raise
+    except (OSError, sqlite3.Error) as e:
         raise SystemExit(f"backup no puede escribir en {dest}: {e}")
     finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+        _cleanup_tmp(tmp)
     out({"ok": True, "backup": dest, "sha256": digest,
-         "bytes": os.path.getsize(dest), "counts": result["counts"]})
+         "bytes": os.path.getsize(dest), "counts": tresult["counts"]})
+
+
+def _stat_fingerprint(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _classify_restore_target(install):
+    """Clasifica el destino SIN mutarlo: absent/empty/corrupt son
+    reemplazables, board (sana, incompleta, envenenada, sin-run o
+    legada) se restaura in-place, ajena sana y futura se rechazan.
+    Para board deja una conexion sonda abierta con data_version
+    capturado: detecta escrituras confirmadas durante la
+    validacion del backup (restore no las pisa en silencio)."""
+    info = {"kind": None, "probe": None, "fingerprint": None,
+            "data_version": None, "schema_version": None,
+            "user_version": None}
+    if os.path.isdir(install):
+        raise SystemExit(
+            f"restore destino es un directorio: {install}")
+    info["fingerprint"] = _stat_fingerprint(install)
+    if info["fingerprint"] is None:
+        info["kind"] = "absent"
+        return info
+    if info["fingerprint"][2] == 0:
+        info["kind"] = "empty"
+        return info
+    uri = "file:" + urllib.parse.quote(os.path.abspath(install)) \
+        + "?mode=ro"
+    try:
+        vdb = sqlite3.connect(uri, uri=True, timeout=5,
+                              isolation_level=None)
+        try:
+            vdb.row_factory = sqlite3.Row
+            version = vdb.execute(
+                "PRAGMA user_version").fetchone()[0]
+            tables = _tables(vdb)
+            is_board = _is_board_schema(vdb)
+        finally:
+            vdb.close()
+    except sqlite3.OperationalError as e:
+        if "unable to open" not in str(e).lower() \
+                and "readonly" not in str(e).lower():
+            info["kind"] = "corrupt"
+            return info
+        # WAL sin -shm legible solo RW: clasificar con la sonda.
+        version = tables = is_board = None
+    except sqlite3.DatabaseError:
+        info["kind"] = "corrupt"
+        return info
+    if version is not None:
+        if version > SCHEMA_VERSION:
+            raise SystemExit(
+                f"restore destino de version futura (user_version="
+                f"{version}); no se pisa, actualiza board.py")
+        if tables and not is_board:
+            raise SystemExit(
+                f"restore destino es una db ajena sana: {install};"
+                " no se pisa una db que no es pizarra")
+        if not tables:
+            info["kind"] = "empty"
+            return info
+    probe = sqlite3.connect(install, timeout=5, isolation_level=None)
+    probe.row_factory = sqlite3.Row
+    try:
+        probe.execute("PRAGMA busy_timeout=250")
+        version = probe.execute("PRAGMA user_version").fetchone()[0]
+        tables = _tables(probe)
+        if version > SCHEMA_VERSION:
+            raise SystemExit(
+                f"restore destino de version futura (user_version="
+                f"{version}); no se pisa, actualiza board.py")
+        if tables and not _is_board_schema(probe):
+            raise SystemExit(
+                f"restore destino es una db ajena sana: {install};"
+                " no se pisa una db que no es pizarra")
+        if not tables:
+            probe.close()
+            info["kind"] = "empty"
+            return info
+        info["data_version"] = probe.execute(
+            "PRAGMA data_version").fetchone()[0]
+        info["schema_version"] = probe.execute(
+            "PRAGMA schema_version").fetchone()[0]
+        info["user_version"] = version
+    except BaseException:
+        with contextlib.suppress(Exception):
+            probe.close()
+        if isinstance(sys.exc_info()[1], sqlite3.DatabaseError):
+            info["kind"] = "corrupt"
+            return info
+        raise
+    info["kind"] = "board"
+    info["probe"] = probe
+    return info
 
 
 def cmd_restore(db, a):
-    """Restore validado en tmp ANTES de tocar la actual: esquema
-    completo, integrity, FK y migracion del tmp; si algo falla, la
-    pizarra actual queda intacta. Rutas con ?/# escapadas en URI."""
+    """Restore validado en tmp ANTES de tocar el destino, tambien
+    sobre destino ausente/vacio/corrupto/incompleto (la
+    recuperacion de desastre no exige una pizarra ya sana).
+    Destino board se restaura in-place (backup API, mismo inodo);
+    corrupto se reemplaza el archivo tras revalidar identidad.
+    Escrituras confirmadas durante la validacion abortan el
+    restore con el destino intacto, no se pisan en silencio."""
     if not a.yes:
         raise SystemExit("restore reemplaza la pizarra actual: exige --yes")
     src = os.path.expanduser(a.path)
-    target = db.db_path
+    target = getattr(db, "db_path", None) or getattr(a, "db", None)
     if not target or target == ":memory:":
         raise SystemExit("restore necesita una pizarra en archivo")
     if os.path.isdir(src) or not os.path.exists(src):
         raise SystemExit(f"backup no existe: {src}")
-    if os.path.abspath(src) == os.path.abspath(target):
-        raise SystemExit("restore: origen y destino son el mismo archivo")
-    tmp = target + ".restore-" + secrets.token_hex(4)
+    install = os.path.realpath(target)
+    for protected in (target, install, install + "-wal",
+                      install + "-shm", _marker_path(target)):
+        if _same_path(src, protected):
+            raise SystemExit(
+                "restore: origen y destino son el mismo archivo"
+                " (o su sidecar/marcador)")
+    info = _classify_restore_target(install)
+    tmp = install + ".restore-" + secrets.token_hex(4)
     try:
+        # --- Validar el backup en tmp; destino aun no se toca. ---
         uri = "file:" + urllib.parse.quote(os.path.abspath(src)) \
             + "?mode=ro"
-        sdb = sqlite3.connect(uri, uri=True)
-        sdb.row_factory = sqlite3.Row
         try:
-            check = [r[0] for r in sdb.execute("PRAGMA integrity_check")]
-            version = sdb.execute("PRAGMA user_version").fetchone()[0]
-            if check != ["ok"]:
-                raise SystemExit(f"backup corrupto (integrity_check): {check}")
-            if version > SCHEMA_VERSION:
-                raise SystemExit(
-                    f"backup de version futura (user_version={version})")
-            if not _is_board_schema(sdb) or not _tables(sdb):
-                raise SystemExit(
-                    "backup no es una pizarra (faltan tablas/columnas"
-                    " del esquema completo)")
-            if version >= 2:
-                migrable, miss_t, miss_c = _legacy_migratable_gaps(
-                    sdb, version)
-                if not migrable:
+            sdb = sqlite3.connect(uri, uri=True)
+            sdb.row_factory = sqlite3.Row
+            try:
+                check = [r[0] for r in
+                         sdb.execute("PRAGMA integrity_check")]
+                version = sdb.execute(
+                    "PRAGMA user_version").fetchone()[0]
+                if check != ["ok"]:
                     raise SystemExit(
-                        "backup actual incompleto: faltan tablas"
-                        f" {miss_t} columnas {miss_c}; no se restaura"
-                        " perdiendo datos en silencio")
+                        f"backup corrupto (integrity_check): {check}")
+                if version > SCHEMA_VERSION:
+                    raise SystemExit(
+                        "backup de version futura"
+                        f" (user_version={version})")
+                if not _is_board_schema(sdb) or not _tables(sdb):
+                    raise SystemExit(
+                        "backup no es una pizarra (faltan"
+                        " tablas/columnas del esquema completo)")
+                problems = _schema_problems(sdb)
+                if _schema_poisoned(problems):
+                    raise SystemExit(
+                        "backup con esquema envenenado: objetos"
+                        f" extra {problems['extra_objects']}"
+                        " definiciones distintas"
+                        f" {problems['bad_objects']} columnas extra"
+                        f" {problems['extra_columns']}; no se"
+                        " restaura")
+                if version >= 2:
+                    migrable, miss_t, miss_c = \
+                        _legacy_migratable_gaps(sdb, version)
+                    if not migrable:
+                        raise SystemExit(
+                            "backup actual incompleto: faltan tablas"
+                            f" {miss_t} columnas {miss_c}; no se"
+                            " restaura perdiendo datos en silencio")
                 if _norun_with_data(sdb):
                     raise SystemExit(
                         "backup sin fila run pero con datos: no se"
                         " restaura huerfanando el run borrado")
-            tdb = sqlite3.connect(tmp)
-            try:
-                sdb.backup(tdb)
+                parent = os.path.dirname(os.path.abspath(install))
+                os.makedirs(parent, exist_ok=True)
+                tdb = sqlite3.connect(tmp)
+                try:
+                    sdb.backup(tdb)
+                finally:
+                    tdb.close()
             finally:
-                tdb.close()
-        finally:
-            sdb.close()
-        # Validar+migrar el tmp; la actual aun no se toca.
-        ndb = connect(tmp)
+                sdb.close()
+        except sqlite3.DatabaseError as e:
+            raise SystemExit(f"backup corrupto: {src}: {e}")
+        try:
+            ndb = connect(tmp)
+        except SystemExit as e:
+            raise SystemExit(
+                f"backup no restaurable: {e}; destino intacto")
         try:
             result = _integrity(ndb)
         finally:
@@ -7466,78 +7895,135 @@ def cmd_restore(db, a):
             raise SystemExit(
                 f"backup no pasa integridad completa: {result};"
                 " pizarra actual intacta")
-    except BaseException:
         with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
-    # Restore IN-PLACE sobre el mismo inodo (496): os.replace
-    # dejaba las conexiones ociosas abiertas escribiendo en el
-    # inodo viejo reemplazado, commit OK y evento perdido en
-    # silencio. Con la backup API de SQLite sobre el destino, una
-    # conexion ociosa ve el contenido nuevo y su escritura queda
-    # en la pizarra restaurada; un lector en txn conserva su
-    # snapshot y al intentar escribir recibe busy (ruidoso, no
-    # silencioso). Antes, lock exclusivo: si hay un escritor en
-    # curso, abortar sin tocar la pizarra (423).
-    db.close()
-    lock_db = sqlite3.connect(target, timeout=0.25,
-                              isolation_level=None)
-    try:
-        lock_db.execute("PRAGMA busy_timeout=250")
-        try:
-            lock_db.execute("BEGIN EXCLUSIVE")
-            lock_db.execute("ROLLBACK")
-        except sqlite3.OperationalError as e:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp)
+            os.unlink(_marker_path(tmp))
+        # --- Reverificar el destino antes de pisar. ---
+        kind = info["kind"]
+        now_fp = _stat_fingerprint(install)
+        if kind == "absent" and now_fp is not None:
             raise SystemExit(
-                "restore abortado: hay un escritor en curso en la"
-                f" pizarra destino ({e}); reintenta cuando termine,"
-                " la pizarra actual queda intacta")
-    finally:
-        lock_db.close()
-    src_db = sqlite3.connect(tmp)
-    dst_db = sqlite3.connect(target, timeout=0.25,
-                             isolation_level=None)
-    busy_since = [None]
-
-    def _progress(status, remaining, total):
-        # status 5 = SQLITE_BUSY (un escritor entro entre el
-        # chequeo y el backup): abortar a los 2s en vez de
-        # reintentar para siempre; el destino no se ha tocado.
-        if status == 5:
-            if busy_since[0] is None:
-                busy_since[0] = time.time()
-            elif time.time() - busy_since[0] > 2:
-                raise TimeoutError("destino ocupado")
+                "restore abortado: el destino aparecio durante la"
+                " validacion; no se pisa, reintenta")
+        if kind in ("empty", "corrupt") and now_fp != info["fingerprint"]:
+            raise SystemExit(
+                "restore abortado: el destino cambio durante la"
+                " validacion; no se pisa, reintenta")
+        if kind == "board":
+            if now_fp is None or now_fp[:2] != info["fingerprint"][:2]:
+                raise SystemExit(
+                    "restore abortado: el destino fue reemplazado"
+                    " durante la validacion; no se pisa, reintenta")
+            probe = info["probe"]
+            try:
+                probe.execute("BEGIN EXCLUSIVE")
+            except sqlite3.OperationalError as e:
+                raise SystemExit(
+                    "restore abortado: hay un escritor en curso en"
+                    f" la pizarra destino ({e}); reintenta cuando"
+                    " termine, la pizarra actual queda intacta")
+            try:
+                changed = (
+                    probe.execute("PRAGMA data_version").fetchone()[0]
+                    != info["data_version"]
+                    or probe.execute(
+                        "PRAGMA schema_version").fetchone()[0]
+                    != info["schema_version"]
+                    or probe.execute(
+                        "PRAGMA user_version").fetchone()[0]
+                    != info["user_version"])
+            finally:
+                with contextlib.suppress(sqlite3.Error):
+                    probe.execute("ROLLBACK")
+            if changed:
+                raise SystemExit(
+                    "restore abortado: hubo escrituras confirmadas"
+                    " en el destino durante la validacion del"
+                    " backup; no se pisan en silencio, reintenta"
+                    " cuando no haya escritores")
+        if info["probe"] is not None:
+            info["probe"].close()
+            info["probe"] = None
+        with contextlib.suppress(Exception):
+            db.close()
+        # --- Instalar. ---
+        if kind == "corrupt":
+            mode = info["fingerprint"] and \
+                (os.stat(install).st_mode & 0o777)
+            os.chmod(tmp, mode or 0o600)
+            with open(tmp, "rb") as f:
+                os.fsync(f.fileno())
+            if _stat_fingerprint(install) != info["fingerprint"]:
+                raise SystemExit(
+                    "restore abortado: el destino cambio durante"
+                    " la validacion; no se pisa, reintenta")
+            for suffix in ("-wal", "-shm"):
+                with contextlib.suppress(OSError):
+                    os.unlink(install + suffix)
+            os.replace(tmp, install)
+            _fsync_dir(install)
         else:
-            busy_since[0] = None
+            if kind == "absent":
+                # Crear exclusivo: si otro proceso creo el destino
+                # en la ventana, abortar en vez de pisarlo.
+                try:
+                    fd = os.open(install, os.O_WRONLY | os.O_CREAT
+                                 | os.O_EXCL, 0o600)
+                    os.close(fd)
+                except FileExistsError:
+                    raise SystemExit(
+                        "restore abortado: el destino aparecio"
+                        " durante la validacion; no se pisa,"
+                        " reintenta")
+            src_db = sqlite3.connect(tmp)
+            dst_db = sqlite3.connect(install, timeout=0.25,
+                                     isolation_level=None)
 
-    try:
-        dst_db.execute("PRAGMA busy_timeout=250")
-        src_db.backup(dst_db, pages=64, progress=_progress,
-                      sleep=0.05)
-    except (sqlite3.Error, TimeoutError) as e:
-        raise SystemExit(
-            "restore abortado: no se pudo escribir en la pizarra"
-            f" destino ({e}); la pizarra actual queda intacta")
+            def _progress(status, remaining, total):
+                # BUSY = un escritor entro tras la reverificacion:
+                # abortar ya (destino intacto), no esperar a que
+                # confirme para pisarlo despues.
+                if status == 5:
+                    raise TimeoutError("destino ocupado")
+
+            try:
+                dst_db.execute("PRAGMA busy_timeout=250")
+                src_db.backup(dst_db, pages=64, progress=_progress,
+                              sleep=0.05)
+            except (sqlite3.Error, TimeoutError) as e:
+                raise SystemExit(
+                    "restore abortado: no se pudo escribir en la"
+                    f" pizarra destino ({e}); la pizarra actual"
+                    " queda intacta")
+            finally:
+                src_db.close()
+                dst_db.close()
     finally:
-        src_db.close()
-        dst_db.close()
-        for suffix in ("", "-wal", "-shm"):
-            with contextlib.suppress(OSError):
-                os.unlink(tmp + suffix)
+        if info["probe"] is not None:
+            with contextlib.suppress(Exception):
+                info["probe"].close()
+        _cleanup_tmp(tmp)
     _write_marker(target)
     ndb = connect(target)
     try:
         result = _integrity(ndb)
     finally:
         ndb.close()
+    if not result["ok"]:
+        raise SystemExit(
+            f"restore aplicado pero la integridad posterior no es"
+            f" ok: {result}")
     out({"ok": True, "restored_from": src, "db": target,
-         "integrity": result})
+         "target_kind": info["kind"], "integrity": result})
 
 
 class _Parser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        # Sin abreviaturas de opciones largas: --d no es --db.
+        # En batch/serve la abreviatura saltaba el aislamiento de
+        # la db servida y los comandos bloqueados anidados.
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
+
     def _print_message(self, message, file=None):
         stream = getattr(_OUT_TLS, "stream", None)
         if stream is not None:
@@ -7734,20 +8220,35 @@ BLOCKED_NESTED = {"serve", "batch", "watch", "wait", "remember",
 
 
 def _argv_db_override(argv):
-    return any(isinstance(x, str) and (x == "--db" or x.startswith("--db=")
-                                       or x == "--socket"
-                                       or x.startswith("--socket="))
-               for x in argv)
+    """Override global solo puede venir ANTES del subcomando: tras
+    el, --db es literal tras -- o error de opcion del subparser
+    (allow_abbrev=False impide que --d se cuele como --db)."""
+    return bool(argv) and isinstance(argv[0], str) \
+        and argv[0].startswith("-") and argv[0] not in ("-h", "--help")
 
 
 def _validate_nested(argv, where):
     if not isinstance(argv, list) or not argv or \
             not all(isinstance(x, str) for x in argv):
         raise ValueError(f"{where}: argv debe ser lista de textos")
+    if len(argv) > MAX_NESTED_ARGV:
+        raise ValueError(
+            f"{where}: argv demasiado largo ({len(argv)} >"
+            f" {MAX_NESTED_ARGV} argumentos)")
+    for x in argv:
+        if len(x) > MAX_NESTED_ARG_CHARS:
+            raise ValueError(
+                f"{where}: argumento demasiado largo (>"
+                f" {MAX_NESTED_ARG_CHARS} caracteres)")
+        try:
+            x.encode("utf-8")
+        except UnicodeEncodeError:
+            raise ValueError(
+                f"{where}: argv con surrogates no permitido")
     if _argv_db_override(argv):
         raise ValueError(
-            f"{where}: --db/--socket no aceptados (ni --db=<otra>);"
-            " la db es la servida")
+            f"{where}: opciones globales (--db/--socket y"
+            " abreviaturas) no aceptadas; la db es la servida")
     if argv[0] in BLOCKED_NESTED:
         raise ValueError(f"{where}: comando no permitido: {argv[0]}")
 
@@ -7760,14 +8261,23 @@ def run_argv(argv, default_db=None):
     argv = [str(x) for x in argv]
     if default_db:
         if _argv_db_override(argv):
-            return ("--db/--socket no aceptados: la db es la servida\n", 1)
+            return ("opciones globales no aceptadas: la db es la"
+                    " servida\n", 1)
         argv = ["--db", default_db] + argv
     buf = io.StringIO()
     _OUT_TLS.stream = buf
     try:
         a = build_parser().parse_args(argv)
-        db = connect(a.db, allow_create=(a.cmd == "init"),
-                     read_only=(a.cmd == "integrity"))
+        if a.cmd == "restore":
+            # Restore no abre el destino con connect estricto: su
+            # trabajo es justamente reemplazar un destino ausente/
+            # vacio/corrupto/incompleto. cmd_restore clasifica el
+            # destino sin mutarlo y rechaza ajena sana/futura.
+            db = sqlite3.connect(":memory:", factory=BoardConn)
+            db.db_path = a.db
+        else:
+            db = connect(a.db, allow_create=(a.cmd == "init"),
+                         read_only=(a.cmd == "integrity"))
         try:
             a.fn(db, a)
         finally:
@@ -7775,10 +8285,12 @@ def run_argv(argv, default_db=None):
                 db.close()
         return buf.getvalue(), 0
     except SystemExit as e:
-        code = e.code if isinstance(e.code, int) else 1
-        if e.code and not isinstance(e.code, int):
-            buf.write(str(e.code) + "\n")
-        return buf.getvalue(), code or 1
+        if e.code is None:
+            return buf.getvalue(), 0
+        if isinstance(e.code, int):
+            return buf.getvalue(), e.code
+        buf.write(str(e.code) + "\n")
+        return buf.getvalue(), 1
     except sqlite3.DatabaseError as e:
         buf.write(f"error sqlite: {e}\n")
         return buf.getvalue(), 1
@@ -7792,12 +8304,23 @@ def run_argv(argv, default_db=None):
         _OUT_TLS.stream = None
 
 
+def _batch_emit(resp):
+    # ensure_ascii=True: la respuesta nunca lleva surrogates crudos
+    # que maten el proceso al codificar.
+    print(json.dumps(resp, ensure_ascii=True), flush=True)
+
+
 def cmd_batch(db, a):
     """Batch streaming: responde por linea con stdin abierto; rc
     refleja fallos parciales. Linea >MAX_LINE_BYTES se rechaza sin
     bufferizarla entera (se descarta por trozos hasta el salto) y
-    una linea parcial sin salto al EOF no se ejecuta."""
+    una linea parcial sin salto al EOF no se ejecuta. UTF-8
+    invalido se rechaza sin ejecutar (nunca se guarda corrupto
+    con ok:true)."""
     path = db.execute("PRAGMA database_list").fetchone()["file"]
+    if not path:
+        raise SystemExit(
+            "batch necesita una pizarra en archivo (no :memory:)")
     failures = 0
     stream = sys.stdin.buffer
     while True:
@@ -7807,25 +8330,27 @@ def cmd_batch(db, a):
         if len(raw) > MAX_LINE_BYTES + 1 or (
                 len(raw) == MAX_LINE_BYTES + 2
                 and not raw.endswith(b"\n")):
-            # Descartar el resto de la linea por trozos acotados.
             while raw and not raw.endswith(b"\n"):
                 raw = stream.readline(65536)
             failures += 1
-            print(json.dumps(
-                {"ok": False, "code": 1,
-                 "output": f"linea demasiado larga"
-                           f" (max {MAX_LINE_BYTES} bytes)"},
-                ensure_ascii=False), flush=True)
+            _batch_emit({"ok": False, "code": 1,
+                         "output": "linea demasiado larga"
+                                   f" (max {MAX_LINE_BYTES} bytes)"})
             continue
         if not raw.endswith(b"\n"):
             failures += 1
-            print(json.dumps(
-                {"ok": False, "code": 1,
-                 "output": "linea parcial sin salto de linea:"
-                           " no se ejecuta"},
-                ensure_ascii=False), flush=True)
+            _batch_emit({"ok": False, "code": 1,
+                         "output": "linea parcial sin salto de linea:"
+                                   " no se ejecuta"})
             break
-        line = raw.decode("utf-8", "replace").strip()
+        try:
+            line = raw.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            failures += 1
+            _batch_emit({"ok": False, "code": 1,
+                         "output": "linea no es UTF-8 valido:"
+                                   " no se ejecuta"})
+            continue
         if not line:
             continue
         try:
@@ -7837,25 +8362,27 @@ def cmd_batch(db, a):
             text, code = str(e), 1
         if code != 0:
             failures += 1
-        print(json.dumps({"ok": code == 0, "code": code,
-                          "output": text}, ensure_ascii=False),
-              flush=True)
+        _batch_emit({"ok": code == 0, "code": code, "output": text})
     if failures:
         raise SystemExit(1)
 
 
 def cmd_serve(db, a):
     """Serve sin secuestrar: fichero regular nunca se borra, socket
-    vivo no se roba, socket muerto se limpia, backlog amplio,
-    handlers instalados ANTES de bind/banner (listo implica
-    cleanup garantizado) y lock de escritura en proceso: los
-    comandos se serializan, sin autocontencion 'database is
-    locked' entre clientes del mismo serve."""
+    vivo no se roba, socket muerto se limpia solo si sigue siendo
+    el mismo inodo probado, y al cerrar solo se borra el socket
+    propio (nunca el de otro serve que ocupo la ruta). Socket nace
+    0600 (umask antes de bind). Handlers acotados con timeout de
+    lectura; cola de escritura con deadline: si no entra en
+    SERVE_QUEUE_TIMEOUT responde no-ejecutado sin ejecutar."""
     import signal
     import socket as socket_mod
     import socketserver
     import stat as stat_mod
     path = db.execute("PRAGMA database_list").fetchone()["file"]
+    if not path:
+        raise SystemExit(
+            "serve necesita una pizarra en archivo (no :memory:)")
     holder = {"srv": None}
     stop_requested = threading.Event()
 
@@ -7867,9 +8394,9 @@ def cmd_serve(db, a):
     for sig in (signal.SIGTERM, signal.SIGINT):
         with contextlib.suppress(ValueError, OSError):
             signal.signal(sig, _stop)
-    if os.path.exists(a.socket):
-        mode = os.stat(a.socket).st_mode
-        if not stat_mod.S_ISSOCK(mode):
+    if os.path.lexists(a.socket):
+        st = os.lstat(a.socket)
+        if not stat_mod.S_ISSOCK(st.st_mode):
             raise SystemExit(
                 f"serve: {a.socket} existe y no es un socket;"
                 " no se borra")
@@ -7880,7 +8407,19 @@ def cmd_serve(db, a):
             probe.connect(a.socket)
         except OSError:
             probe.close()
-            os.unlink(a.socket)  # socket muerto de un serve anterior
+            # Solo borrar si sigue siendo el inodo probado muerto.
+            try:
+                now_st = os.lstat(a.socket)
+            except OSError:
+                now_st = None
+            if now_st is not None and (now_st.st_dev, now_st.st_ino) \
+                    == (st.st_dev, st.st_ino) \
+                    and stat_mod.S_ISSOCK(now_st.st_mode):
+                os.unlink(a.socket)
+            elif now_st is not None:
+                raise SystemExit(
+                    f"serve: {a.socket} cambio durante la"
+                    " comprobacion; no se borra")
         else:
             probe.close()
             raise SystemExit(
@@ -7889,51 +8428,70 @@ def cmd_serve(db, a):
     write_lock = threading.Lock()
 
     class Handler(socketserver.StreamRequestHandler):
+        def _send(self, resp):
+            self.wfile.write(
+                (json.dumps(resp, ensure_ascii=True) + "\n").encode())
+            self.wfile.flush()
+
         def handle(self):
+            self.connection.settimeout(SERVE_READ_TIMEOUT)
             while True:
-                raw = self.rfile.readline(MAX_LINE_BYTES + 2)
+                try:
+                    raw = self.rfile.readline(MAX_LINE_BYTES + 2)
+                except (OSError, TimeoutError):
+                    return
                 if not raw:
                     return
                 if len(raw) > MAX_LINE_BYTES + 1:
-                    # Linea enorme sin salto: rechazar sin bufferizar
-                    # y cerrar esta conexion; otros clientes siguen.
                     with contextlib.suppress(OSError):
-                        self.wfile.write((json.dumps(
+                        self._send(
                             {"ok": False, "code": 1,
                              "output": "linea demasiado larga"
                                        f" (max {MAX_LINE_BYTES} bytes)"})
-                            + "\n").encode())
-                        self.wfile.flush()
                     return
                 if not raw.endswith(b"\n"):
-                    # Peticion parcial + cierre: no se ejecuta (un
-                    # reintento no duplica) y se avisa si se puede.
                     with contextlib.suppress(OSError):
-                        self.wfile.write((json.dumps(
+                        self._send(
                             {"ok": False, "code": 1,
                              "output": "peticion parcial sin salto"
                                        " de linea: no se ejecuta"})
-                            + "\n").encode())
-                        self.wfile.flush()
                     return
-                line = raw.decode("utf-8", "replace").strip()
+                try:
+                    line = raw.decode("utf-8").strip()
+                except UnicodeDecodeError:
+                    resp = {"ok": False, "code": 1,
+                            "output": "linea no es UTF-8 valido:"
+                                      " no se ejecuta"}
+                    try:
+                        self._send(resp)
+                    except OSError:
+                        return
+                    continue
                 if not line:
                     continue
                 try:
                     req = json.loads(line)
                     argv = req["argv"] if isinstance(req, dict) else req
                     _validate_nested(argv, "daemon")
-                    with write_lock:
-                        text, code = run_argv(argv, default_db=path)
-                    resp = {"ok": code == 0, "code": code, "output": text}
+                    if not write_lock.acquire(
+                            timeout=SERVE_QUEUE_TIMEOUT):
+                        resp = {"ok": False, "code": 1,
+                                "output": "cola de serve saturada:"
+                                          " peticion NO ejecutada,"
+                                          " reintenta"}
+                    else:
+                        try:
+                            text, code = run_argv(argv,
+                                                  default_db=path)
+                        finally:
+                            write_lock.release()
+                        resp = {"ok": code == 0, "code": code,
+                                "output": text}
                 except Exception as e:
                     resp = {"ok": False, "code": 1, "output": str(e)}
                 try:
-                    self.wfile.write(
-                        (json.dumps(resp, ensure_ascii=False)
-                         + "\n").encode())
-                    self.wfile.flush()
-                except OSError:
+                    self._send(resp)
+                except (OSError, UnicodeError):
                     return
 
     class Server(socketserver.ThreadingMixIn,
@@ -7941,10 +8499,43 @@ def cmd_serve(db, a):
         daemon_threads = True
         request_queue_size = 128
         allow_reuse_address = False
+        _handler_sem = threading.BoundedSemaphore(SERVE_MAX_HANDLERS)
 
-    srv = Server(a.socket, Handler)
-    holder["srv"] = srv
+        def process_request(self, request, client_address):
+            if not self._handler_sem.acquire(blocking=False):
+                with contextlib.suppress(OSError):
+                    request.sendall((json.dumps(
+                        {"ok": False, "code": 1,
+                         "output": "serve saturado: demasiadas"
+                                   " conexiones, peticion NO"
+                                   " ejecutada"},
+                        ensure_ascii=True) + "\n").encode())
+                with contextlib.suppress(OSError):
+                    request.shutdown(socket_mod.SHUT_RDWR)
+                request.close()
+                return
+            try:
+                super().process_request(request, client_address)
+            except BaseException:
+                self._handler_sem.release()
+                raise
+
+        def process_request_thread(self, request, client_address):
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                self._handler_sem.release()
+
+    old_umask = os.umask(0o177)
     try:
+        srv = Server(a.socket, Handler)
+    finally:
+        os.umask(old_umask)
+    holder["srv"] = srv
+    sock_id = None
+    try:
+        st = os.lstat(a.socket)
+        sock_id = (st.st_dev, st.st_ino)
         os.chmod(a.socket, 0o600)
         if stop_requested.is_set():
             return
@@ -7955,8 +8546,16 @@ def cmd_serve(db, a):
         srv.serve_forever(poll_interval=0.05)
     finally:
         srv.server_close()
-        with contextlib.suppress(OSError):
-            os.unlink(a.socket)
+        # Solo el socket propio: si otro serve ocupo la ruta, su
+        # socket sobrevive a nuestro cierre.
+        try:
+            st = os.lstat(a.socket)
+            if sock_id is not None \
+                    and (st.st_dev, st.st_ino) == sock_id \
+                    and stat_mod.S_ISSOCK(st.st_mode):
+                os.unlink(a.socket)
+        except OSError:
+            pass
 
 
 def _exit_broken_pipe():
@@ -7981,25 +8580,54 @@ def _write_stdout(text):
 
 def socket_client(sock_path, argv):
     import socket
+    sent = False
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sk:
-            sk.settimeout(30)
+            sk.settimeout(10)
             sk.connect(sock_path)
+            # La cola de serve es serializada: un timeout corto daba
+            # por fallida una peticion que luego confirmaba y el
+            # reintento duplicaba. Esperar mas que el deadline de
+            # cola del servidor (que responde NO ejecutada) y, si
+            # aun asi vence, decir resultado desconocido.
+            sk.settimeout(SOCKET_CLIENT_TIMEOUT)
             sk.sendall((json.dumps({"argv": argv}) + "\n").encode())
+            sent = True
             data = b""
             while not data.endswith(b"\n"):
                 chunk = sk.recv(65536)
                 if not chunk:
                     break
                 data += chunk
+    except (socket.timeout, TimeoutError) as e:
+        if sent:
+            raise SystemExit(
+                f"socket sin respuesta en {SOCKET_CLIENT_TIMEOUT}s:"
+                " resultado DESCONOCIDO, la peticion puede haberse"
+                " ejecutado; no reintentes a ciegas, verifica el"
+                f" estado antes ({sock_path}: {e})")
+        raise SystemExit(f"socket no disponible {sock_path}: {e}")
     except OSError as e:
+        if sent:
+            raise SystemExit(
+                "socket caido tras enviar: resultado DESCONOCIDO,"
+                " la peticion puede haberse ejecutado; verifica el"
+                f" estado antes de reintentar ({sock_path}: {e})")
         raise SystemExit(f"socket no disponible {sock_path}: {e}")
     if not data:
-        raise SystemExit(f"socket sin respuesta: {sock_path}")
+        raise SystemExit(
+            f"socket sin respuesta: {sock_path}; resultado"
+            " DESCONOCIDO si la peticion llego a ejecutarse")
     try:
         resp = json.loads(data.decode())
     except (ValueError, UnicodeDecodeError) as e:
         raise SystemExit(f"respuesta de socket invalida: {e}")
+    if not isinstance(resp, dict) \
+            or not isinstance(resp.get("output"), str) \
+            or not isinstance(resp.get("code"), int) \
+            or isinstance(resp.get("code"), bool):
+        raise SystemExit(
+            f"respuesta de socket invalida: {resp!r:.200}")
     _write_stdout(resp["output"])
     return resp["code"]
 

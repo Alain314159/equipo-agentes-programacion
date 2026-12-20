@@ -356,11 +356,28 @@ _SECRET_PATTERNS = [
     ("credencial-archivo", re.compile(
         r"^[^:\s#]{1,128}:\d{2,5}:[^:\s]{1,64}:[^:\s]{1,64}:"
         r"([^\s:]{4,})$"
-        r"|^[A-Za-z0-9._-]{2,32}:"
+        # SHA256:<huella> es una huella publica, no un htpasswd.
+        r"|^(?!(?i:sha-?\d+|md5|fingerprint|huella):)"
+        r"[A-Za-z0-9._-]{2,32}:"
         r"((?=[A-Za-z0-9._~+=-]{0,200}?\d)"
         r"(?=[A-Za-z0-9._~+=-]{0,200}?[a-z])"
         r"(?=[A-Za-z0-9._~+=-]{0,200}?[A-Z])"
-        r"[A-Za-z0-9._~+=-]{8,})$", re.M)),
+        r"[A-Za-z0-9._~+=-]{8,})$"
+        # htdigest pelado usuario:realm:hash (md5 hex o token).
+        r"|^[A-Za-z0-9._-]{1,64}:[^:\s]{1,64}:"
+        r"([0-9a-fA-F]{32}"
+        r"|(?=[A-Za-z0-9._~+=-]{0,200}?\d)"
+        r"(?=[A-Za-z0-9._~+=-]{0,200}?[a-z])"
+        r"(?=[A-Za-z0-9._~+=-]{0,200}?[A-Z])"
+        r"[A-Za-z0-9._~+=-]{16,})$", re.M)),
+    # DER base64 de clave privada sin cabecera PEM (prefijos
+    # PKCS8/RSA/EC/OpenSSH conocidos; un certificado MII...
+    # generico no casa).
+    ("clave-privada-der", re.compile(
+        r"\b(?:MIIEvQIBADAN|MIIEvgIBADAN|MIIEpAIBAAKC"
+        r"|MIIBOgIBAAJ|MIIBVAIBADAN|MHQCAQEEI"
+        r"|MIGHAgEAMBMGByqGSM49|b3BlbnNzaC1rZXktdjE)"
+        r"[A-Za-z0-9+/=_-]{20,}")),
 ]
 _PRIVATE_BEGIN_RE = re.compile(
     r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY(?: BLOCK)?-----")
@@ -377,8 +394,9 @@ _COMMENT_CORTO_RE = (r"(?:(?s:/\*.{0,200}?\*/)|//[^\n]{0,200}"
 _ASSIGN_RE = re.compile(
     r"(?<![\w.])(?P<q>[\"'`]?)(?P<name>\.?[\w]"
     r"[\w.\\-\u200b-\u200d\ufeff]{0,199}?)"
-    r"(?P=q)(?:[ \t]*" + _COMMENT_CORTO_RE + r")*[ \t]*"
-    r"(?P<sep>(?:<<-|<-|!==|!=|===|==|&&=|\|\|=|\?\?=|\?:=|\.=|&=|\|=|\^=|<<=|>>=|\+=|-=|\*=|\?=|:=|=>|[:=]))"
+    r"(?P=q)(?:[ \t]*" + _COMMENT_CORTO_RE + r")*"
+    r"(?:[ \t]*\r?\n)?[ \t]*"
+    r"(?P<sep>(?:<<-|<-|!==|!=|===|==|&&=|\|\|=|\?\?=|\?:=|\.=|&=|\|=|\^=|<<=|>>=|\+=|-=|\*=|\?=|:=|=>|＝|：|[:=]))"
     r"(?:\s*" + _COMMENT_CORTO_RE + r")*\s*\(?\s*"
     r"(?:&[\w-]+\s+|!!?[\w-]+\s+)?"
     r"(?:\"(?P<dq>[^\"\n]{0,500})\""
@@ -409,8 +427,9 @@ _PHRASE_ASSIGN_RE = re.compile(
     r"clave|credential|credentials|auth|session|cookie|"
     r"private|mnemonic|csrf)"
     r"(?:[ \t]+[\w.-]{1,30}){1,2})"
-    r"(?P=q)(?:[ \t]*" + _COMMENT_CORTO_RE + r")*[ \t]*"
-    r"(?P<sep>(?:<<-|<-|!==|!=|===|==|&&=|\|\|=|\?\?=|\?:=|\.=|&=|\|=|\^=|<<=|>>=|\+=|-=|\*=|\?=|:=|=>|[:=]))"
+    r"(?P=q)(?:[ \t]*" + _COMMENT_CORTO_RE + r")*"
+    r"(?:[ \t]*\r?\n)?[ \t]*"
+    r"(?P<sep>(?:<<-|<-|!==|!=|===|==|&&=|\|\|=|\?\?=|\?:=|\.=|&=|\|=|\^=|<<=|>>=|\+=|-=|\*=|\?=|:=|=>|＝|：|[:=]))"
     r"(?:\s*" + _COMMENT_CORTO_RE + r")*\s*\(?\s*"
     r"(?:\"(?P<dq>[^\"\n]{0,500})\""
     r"|'(?P<sq>[^'\n]{0,500})'"
@@ -445,7 +464,7 @@ _BRACKET_ASSIGN_RE = re.compile(
     r"(?P=q)|:(?P<name2>[^\W\d][\w.-]{0,199})"
     r"|(?P<name3>[^\W\d][\w.-]{0,199}))\s*\]"
     r"(?:[ \t]*" + _COMMENT_CORTO_RE + r")*[ \t]*"
-    r"(?P<sep>(?:<<-|<-|!==|!=|===|==|&&=|\|\|=|\?\?=|\?:=|\.=|&=|\|=|\^=|<<=|>>=|\+=|-=|\*=|\?=|:=|=>|[:=]))\s*\(?\s*"
+    r"(?P<sep>(?:<<-|<-|!==|!=|===|==|&&=|\|\|=|\?\?=|\?:=|\.=|&=|\|=|\^=|<<=|>>=|\+=|-=|\*=|\?=|:=|=>|＝|：|[:=]))\s*\(?\s*"
     r"(?:\"(?P<dq>[^\"\n]{0,500})\""
     r"|'(?P<sq>[^'\n]{0,500})'"
     r"|`(?P<bq>[^`\n]{0,500})`"
@@ -496,15 +515,21 @@ _PROSA_ETIQUETA = (
     r"(?:verification code|codigo de acceso|código de acceso|"
     r"codigo de verificacion|código de verificación|"
     r"pass phrase|clave secreta|security code|access code|"
-    r"recovery code|one[- ]time code|contraseña|contrasena|"
+    r"recovery code|one[- ]time code|seed phrase|"
+    r"recovery phrase|frase semilla|mnemonic|"
+    r"contraseña|contrasena|"
     r"clave|secreto|password|passwd|passcode|pin|cvv|cvc|otp|"
     r"token)")
+# Tambien sin separador ("clave <valor> para entrar",
+# "password <valor> for login"): el bucle exige valor con
+# digito/simbolo en ese caso, la prosa comun no bloquea.
 _PROSA_SECRET_RE = re.compile(
     r"(?i)(?:\b(?:mi|la|el|su|tu|the|my|your)\s+"
     r"(" + _PROSA_ETIQUETA + r")"
     r"(\s+(?:es|is)\s+[:=]?\s*|\s+[-–—]\s+|\s+)"
     r"|\b(" + _PROSA_ETIQUETA + r")"
-    r"(\s+(?:es|is)\s+[:=]?\s*|\s+[-–—]\s+))"
+    r"(\s+(?:es|is)\s+[:=]?\s*|\s+[-–—]\s+)"
+    r"|\b(" + _PROSA_ETIQUETA + r")([ \t]+))"
     r"[\"'`]?([^\s\"',;]{3,})")
 _PROSA_NO_VALOR = {
     "required", "empty", "invalid", "incorrect", "correct",
@@ -535,6 +560,7 @@ _SENSITIVE_SEGMENTS = {
     "dockerconfigjson", "requirepass", "bearer", "jwt", "creds",
     "psw", "pw", "csrf", "xsrf", "mnemonic", "psk", "sshpass",
     "passwort", "senha", "secreta", "rootpw", "masterauth",
+    "keytab", "ha1", "htpasswd",
 }
 _SENSITIVE_COMPOUNDS = (
     "apikey", "secretkey", "accesskey", "accountkey", "authtoken",
@@ -650,7 +676,7 @@ _EMAIL_ROLE_LOCALS = {
     "notifications", "notificaciones", "newsletter", "marketing",
     "billing", "facturacion", "rrhh", "hr", "jobs", "empleo",
     "administrador", "office", "oficina", "service", "servicio",
-    "atencion", "customerservice", "customer-service",
+    "atencion", "customerservice", "customer-service", "git",
 }
 _EMAIL_SAFE_DOMAINS = ("example.com", "example.org", "example.net",
                        "test.com", "invalid", "localhost",
@@ -681,8 +707,10 @@ _IBAN_RE = re.compile(
     r"(?<![A-Za-z0-9])[A-Za-z]{2}\d{2}(?:[ .-]?[A-Za-z0-9]{4}){2,7}"
     r"(?:[ .-]?[A-Za-z0-9]{1,3})?(?![A-Za-z0-9])")
 _HEX_LONG_RE = re.compile(r"(?<![0-9A-Za-z])[0-9a-fA-F]{64,}(?![0-9A-Za-z])")
-_HEX_SAFE_LABELS = ("sha256", "sha-256", "checksum", "integrity",
-                    "hash", "digest", "fingerprint", "huella")
+_HEX_SAFE_LABELS = ("sha256", "sha-256", "sha512", "sha-512",
+                    "sha384", "sha224", "md5", "checksum",
+                    "integrity", "hash", "digest",
+                    "fingerprint", "huella")
 # Hex40 generico: ambiguo, puede ser un SHA de git; solo bloquea
 # con etiqueta de secreto en la misma linea antes del valor y sin
 # etiqueta segura (commit/sha/hash...) que lo explique.
@@ -847,6 +875,19 @@ def _norm_name(name):
     sin zero-width ni acentos, confusables a latin."""
     import unicodedata
     s = name or ""
+    # pass/**/word, pass&#119;ord, pass%77ord: el nombre
+    # codificado es el mismo nombre al clasificarlo.
+    s = re.sub(r"/\*.*?\*/", "", s, flags=re.S)
+    s = re.sub(
+        r"&#x([0-9a-fA-F]{1,6});?",
+        lambda m: chr(int(m.group(1), 16))
+        if int(m.group(1), 16) < 0x110000 else "", s)
+    s = re.sub(
+        r"&#(\d{1,7});?",
+        lambda m: chr(int(m.group(1)))
+        if int(m.group(1)) < 0x110000 else "", s)
+    s = re.sub(r"%([0-9a-fA-F]{2})",
+               lambda m: chr(int(m.group(1), 16)), s)
     s = re.sub(r"\\u([0-9a-fA-F]{4})",
                lambda m: chr(int(m.group(1), 16)), s)
     s = unicodedata.normalize("NFKC", s)
@@ -1017,6 +1058,8 @@ def _sensitive_name(name):
     bases = [_segment_base(s) for s in segs]
     joined = "".join(bases)
     hits = [b for b in bases if b in _SENSITIVE_SEGMENTS]
+    hits += [x for x in segs
+             if x in _SENSITIVE_SEGMENTS and x not in hits]
     compound = any(c in joined for c in _SENSITIVE_COMPOUNDS)
     code = _code_sensitive(bases, joined)
     stem = any(_stem_sensitive(b) for b in bases)
@@ -1051,6 +1094,13 @@ def _unquoted_es_referencia(value):
     referencias y no bloquean.
     """
     v = value.rstrip(".,;")
+    # MY_SECRET_Xk9mQ2...: un segmento mixto con digito es el
+    # token pegado a un prefijo tipo variable, no la variable.
+    if any(any(c.isdigit() for c in parte)
+           and any(c.islower() for c in parte)
+           and any(c.isupper() for c in parte)
+           for parte in v.split("_")):
+        return False
     if v.lower() in ("getpass", "getenv", "environ", "prompt",
                      "input", "secrets", "hashlib"):
         return True
@@ -1193,6 +1243,24 @@ def _assign_is_secret(name, sep, value, quoted):
     # En asignacion compacta de config (password=<valor> sin
     # espacios) un token compacto tambien es literal; con
     # espacios (password = miPassword) sigue siendo referencia.
+    # Valor sin comillas con segmento sensible y otro segmento
+    # tipo token (MY_SECRET_Xk9mQ2..., MY_PASSWORD_IS_HUNTER2):
+    # es el literal aunque el nombre lleve espacios al rededor
+    # del separador; DB_PASSWORD pelado sigue siendo referencia.
+    partes_valor = v.split("_")
+    if len(partes_valor) >= 2 and any(
+            parte.lower() in ("secret", "password", "passwd",
+                              "token", "credential",
+                              "credentials", "private", "auth")
+            for parte in partes_valor) and any(
+            (len(parte) >= 4
+             and any(c.isdigit() for c in parte)
+             and any(c.isalpha() for c in parte))
+            or (len(parte) >= 6
+                and any(c.islower() for c in parte)
+                and any(c.isupper() for c in parte))
+            for parte in partes_valor):
+        return len(v) >= 8
     literal = sep in ("yaml", "env", "shell", "cli", "xml")
     if not env_name and _unquoted_es_referencia(v) and not literal \
             and not (sep == "=compact" and _token_compacto(v)):
@@ -1539,8 +1607,9 @@ _FSTRING_ASSIGN_RES = [
 _HEAD_ASSIGN_RE = re.compile(
     r"(?<![\w.-])(?P<q>[\"'`]?)(?P<name>\.?[\w]"
     r"[\w.\\-\u200b-\u200d\ufeff]{0,199}?)"
-    r"(?P=q)(?:[ \t]*" + _COMMENT_CORTO_RE + r")*[ \t]*"
-    r"(?P<sep>(?:<<-|<-|!==|!=|===|==|&&=|\|\|=|\?\?=|\?:=|\.=|&=|\|=|\^=|<<=|>>=|\+=|-=|\*=|\?=|:=|=>|[:=]))"
+    r"(?P=q)(?:[ \t]*" + _COMMENT_CORTO_RE + r")*"
+    r"(?:[ \t]*\r?\n)?[ \t]*"
+    r"(?P<sep>(?:<<-|<-|!==|!=|===|==|&&=|\|\|=|\?\?=|\?:=|\.=|&=|\|=|\^=|<<=|>>=|\+=|-=|\*=|\?=|:=|=>|＝|：|[:=]))"
     r"(?:\s*" + _COMMENT_CORTO_RE + r")*\s*")
 _HEAD_BRACKET_RE = re.compile(
     r"\[\s*(?:(?P<q>[\"'`])(?P<name>[^\W\d][\w .\\-\u200b-\u200d\ufeff]{0,199}?)"
@@ -1847,6 +1916,24 @@ def _expression_spans(text, name, expr_start, sep="="):
                           expr_start + m.end(grupo),
                           decodificado))
     parts.sort()
+    if not parts:
+        # private_key=[12,34,...] (Solana/ed25519): la lista
+        # numerica larga ES el material de clave.
+        m_num = re.fullmatch(
+            r"\s*[\[(]\s*(\d{1,3}(?:\s*,\s*\d{1,3})+)"
+            r"\s*,?\s*[\])]\s*", expr)
+        if m_num:
+            nums = [int(x) for x in
+                    re.findall(r"\d+", m_num.group(1))]
+            segs_num = [_segment_base(x)
+                        for x in _name_segments(name)]
+            if len(nums) >= 16 and all(x <= 255 for x in nums) \
+                    and (not generic or len(nums) >= 32) \
+                    and not _metadata_exempt(
+                        segs_num, "x" * 32):
+                return [(expr_start + m_num.start(1),
+                         expr_start + m_num.end(1),
+                         "secreto-asignado")]
     combined = "".join(c for _s, _e, c in parts)
     if not combined.strip() or _is_placeholder(combined.strip()):
         return []
@@ -1875,7 +1962,7 @@ _CLI_ARGV_RE = re.compile(
     r"|([\"'])--(?P<name2>[A-Za-z][\w-]{1,159})="
     r"(?P<value2>[^\"'\n]+)\4")
 _CLI_FLAG_VALUE_RE = re.compile(
-    r"(?<![\w-])-(?P<flag>[pPa])[ \t]*"
+    r"(?<![\w-])-(?P<flag>[pPawc])[ \t]*"
     r"(?P<value>\"[^\"\n]*\"|'[^'\n]*'|[^\s;|&]+)")
 _CLI_TOOL_FLAGS = {
     "p": {"sshpass", "mysql", "mysqldump", "mariadb",
@@ -1884,6 +1971,12 @@ _CLI_TOOL_FLAGS = {
           "usermod", "az"},
     "P": {"sqlcmd", "osql", "bcp", "zip", "unzip"},
     "a": {"redis-cli"},
+    # ldapsearch -w <valor> y snmpwalk -c <comunidad>: solo
+    # en esas herramientas (-w/-c en otras es otra cosa).
+    "w": {"ldapsearch", "ldapmodify", "ldapadd", "ldapdelete",
+          "ldappasswd", "ldapwhoami"},
+    "c": {"snmpwalk", "snmpget", "snmpbulkwalk", "snmpgetnext",
+          "snmpset"},
 }
 _CLI_USER_SEP_RE = re.compile(
     r"(?<![\w-])(?:-u|-U|--user)(?:\s*=\s*|\s*)"
@@ -2023,8 +2116,61 @@ def _cli_spans(text):
         if _is_placeholder(v) or len(v) < 4:
             continue
         out.append(_cli_value_span(m, value, quoted))
+    # consul kv put app/password <valor>: manda la ruta
+    # sensible; az keyvault secret set --value <valor> y
+    # ::add-mask::<valor> de GitHub Actions.
+    for m in re.finditer(
+            r"(?i)\bconsul\s+kv\s+put\s+(?:-\S+\s+)*"
+            r"(?P<path>[^\s]+)\s+"
+            r"(?P<value>\"[^\"\n]*\"|'[^'\n]*'|[^\s;|&]+)",
+            text):
+        ruta = m.group("path").replace("/", "_")
+        if not _sensitive_name(ruta)[0]:
+            continue
+        value = m.group("value")
+        quoted = value[:1] in "\"'"
+        v = value[1:-1] if quoted and len(value) >= 2 else value
+        if _assign_is_secret("password", "cli", v, quoted):
+            out.append(_cli_value_span(m, value, quoted))
+    # ipsec/strongswan: : PSK "<valor>" (comillas o token con
+    # digito; "PSK required" es prosa).
+    for m in re.finditer(
+            r"(?im)(?::[ \t]*|\b)PSK[ \t]+"
+            r"(?P<value>\"[^\"\n]*\"|'[^'\n]*'|[^\s;|&]+)",
+            text):
+        value = m.group("value")
+        quoted = value[:1] in "\"'"
+        v = value[1:-1] if quoted and len(value) >= 2 else value
+        if _is_placeholder(v) or len(v) < 4:
+            continue
+        if not quoted and not (
+                any(c.isdigit() for c in v)
+                or _token_compacto(v)):
+            continue
+        out.append(_cli_value_span(m, value, quoted))
+    # echo <valor> | pass insert <ruta> (printf igual, salvo
+    # el formato '%s' que no es el valor).
+    for m in re.finditer(
+            r"(?i)\b(?:echo|printf)[ \t]+(?:-n[ \t]+)?"
+            r"(?P<value>\"[^\"\n]*\"|'[^'\n]*'|[^\s;|&]+)"
+            r"[ \t]*\|[ \t]*(?:pass|gopass)[ \t]+insert\b",
+            text):
+        value = m.group("value")
+        quoted = value[:1] in "\"'"
+        v = value[1:-1] if quoted and len(value) >= 2 else value
+        if _is_placeholder(v) or len(v) < 4 or "%" in v:
+            continue
+        out.append(_cli_value_span(m, value, quoted))
     # Posicionales canonicos.
     for regex in (
+            # ::add-mask::<valor>
+            re.compile(r"::add-mask::(?P<value>[^\s]+)"),
+            # az keyvault secret set ... --value <valor>
+            re.compile(
+                r"(?i)\baz\s+keyvault\s+secret\s+set\b"
+                r"[^\n;]{0,300}?--value(?:\s*=\s*|\s+)"
+                r"(?P<value>\"[^\"\n]*\"|'[^'\n]*'"
+                r"|[^\s;|&]+)"),
             # echo "alice:valor" | chpasswd
             re.compile(
                 r"[A-Za-z0-9._-]{1,64}:(?P<value>[^\s\"'|]{4,})"
@@ -2648,6 +2794,7 @@ def _yaml_spans(text):
     stack = []
     pend_name = None
     pend_value = None
+    pend_complex = None
     kind_secret = False
     flow = None       # [nombre, cierre]
     cont = None       # [indent_clave, nombre, comilla_o_None]
@@ -2666,10 +2813,46 @@ def _yaml_spans(text):
             continue
         if content.strip() == "---":
             stack, pend_name, pend_value = [], None, None
+            pend_complex = None
             kind_secret, flow, cont = False, None, None
             continue
         if re.match(r"kind\s*:\s*Secret\b", content.strip()):
             kind_secret = True
+        # Clave compleja YAML: "? password" y en la linea
+        # siguiente ": <valor>" (o todo en una linea).
+        cm = re.match(
+            r"[ \t]*\?[ \t]+(?:[\"'](?P<qname>[^\"']+)[\"']"
+            r"|(?P<name>[^\W\d][\w.-]*))[ \t]*$",
+            content)
+        if cm:
+            pend_complex = cm.group("qname") or cm.group("name")
+            continue
+        cm2 = re.match(
+            r"[ \t]*\?[ \t]+(?:[\"'](?P<qname>[^\"']+)[\"']"
+            r"|(?P<name>[^\W\d][\w.-]*))[ \t]*:[ \t]*"
+            r"(?P<value>.+?)[ \t]*$",
+            content)
+        if cm2:
+            nombre_c = cm2.group("qname") or cm2.group("name")
+            span = _yaml_valor_span(
+                base, content, cm2.group("value"), nombre_c)
+            if span:
+                out.append(span)
+            pend_complex = None
+            continue
+        if pend_complex:
+            vm = re.match(
+                r"[ \t]*:[ \t]*(?P<value>.+?)[ \t]*$",
+                content)
+            if vm:
+                span = _yaml_valor_span(
+                    base, content, vm.group("value"),
+                    pend_complex)
+                if span:
+                    out.append(span)
+                pend_complex = None
+                continue
+            pend_complex = None
         indent = len(content) - len(content.lstrip(" \t"))
         item_m = _YAML_ITEM_RE.match(content)
         key_m = _YAML_KEY_RE.match(content)
@@ -3195,6 +3378,370 @@ def _long_name_spans(text):
     return out
 
 
+# --- R2: tablas, JWK, nombre codificado, auto-propiedad ---
+def _celdas_tabla(linea, sep):
+    """[(ini, fin, texto, quoted)] de una fila CSV/TSV/MD.
+
+    Comillas dobles protegen el separador (CSV entrecomillado);
+    en Markdown se pelan los pipes de los extremos. ini/fin
+    apuntan al contenido ya recortado (sin comillas)."""
+    if sep == "|":
+        ini = 0
+        while ini < len(linea) and linea[ini] in " \t":
+            ini += 1
+        if ini < len(linea) and linea[ini] == "|":
+            ini += 1
+        fin = len(linea)
+        while fin > ini and linea[fin - 1] in " \t":
+            fin -= 1
+        if fin > ini and linea[fin - 1] == "|" \
+                and (fin < 2 or linea[fin - 2] != "\\"):
+            fin -= 1
+        trozos = []
+        pos = ini
+        for i in range(ini, fin):
+            if linea[i] == "|" and linea[i - 1] != "\\":
+                trozos.append((pos, i))
+                pos = i + 1
+        trozos.append((pos, fin))
+    else:
+        trozos = []
+        pos, i, en_comillas = 0, 0, False
+        while i < len(linea):
+            c = linea[i]
+            if c == '"':
+                if en_comillas and linea[i + 1:i + 2] == '"':
+                    i += 2
+                    continue
+                en_comillas = not en_comillas
+            elif c == sep and not en_comillas:
+                trozos.append((pos, i))
+                pos = i + 1
+            i += 1
+        trozos.append((pos, len(linea)))
+    celdas = []
+    for ini, fin in trozos:
+        crudo = linea[ini:fin]
+        texto = crudo.strip()
+        if not texto:
+            celdas.append((ini, ini, "", False))
+            continue
+        desplazamiento = crudo.index(texto)
+        quoted = len(texto) >= 2 and texto[0] in "\"'" \
+            and texto[-1] == texto[0]
+        if quoted:
+            celdas.append((ini + desplazamiento + 1,
+                           ini + desplazamiento + len(texto) - 1,
+                           texto[1:-1], True))
+        else:
+            celdas.append((ini + desplazamiento,
+                           ini + desplazamiento + len(texto),
+                           texto, False))
+    return celdas
+
+
+def _tabla_spans(text):
+    """CSV/TSV/Markdown con cabecera sensible: la columna
+    manda sobre cada fila (user,password / ana,<valor>).
+    Cabecera = celdas tipo identificador con al menos una
+    sensible; las filas siguen hasta linea en blanco, sin
+    separador u otra cabecera. Metadato (password_hint) y
+    placeholder eximen via _assign_is_secret."""
+    out = []
+    lineas = text.splitlines(True)
+    bases = []
+    offset = 0
+    for raw in lineas:
+        bases.append(offset)
+        offset += len(raw)
+    i = 0
+    while i < len(lineas):
+        linea = lineas[i].rstrip("\r\n")
+        i += 1
+        if len(linea) > 2000 or not linea.strip():
+            continue
+        sep = next((c for c in (",", ";", "\t", "|")
+                    if c in linea), None)
+        if not sep:
+            continue
+        celdas = _celdas_tabla(linea, sep)
+        if len(celdas) < 2 and sep != "|":
+            continue
+        nombres = [texto.strip("`*_ ") for _s, _e, texto, _q
+                   in celdas]
+        if not all(re.fullmatch(r"[A-Za-z_][\w .-]{0,60}", n)
+                   for n in nombres if n):
+            continue
+        sensibles = [idx for idx, n in enumerate(nombres)
+                     if n and _sensitive_name(n)[0]]
+        if not sensibles:
+            continue
+        j = i
+        while j < len(lineas):
+            fila = lineas[j].rstrip("\r\n")
+            if not fila.strip() or sep not in fila:
+                break
+            celdas_fila = _celdas_tabla(fila, sep)
+            # Separador Markdown |---|---|: se salta.
+            if sep == "|" and all(
+                    re.fullmatch(r":?-{2,}:?", texto.strip())
+                    for _s, _e, texto, _q in celdas_fila
+                    if texto.strip()):
+                j += 1
+                continue
+            # Otra cabecera: la procesa el bucle exterior.
+            nombres_fila = [t.strip("`*_ ")
+                            for _s, _e, t, _q in celdas_fila]
+            if all(re.fullmatch(r"[A-Za-z_][\w .-]{0,60}", n)
+                   for n in nombres_fila if n) and any(
+                    _sensitive_name(n)[0]
+                    for n in nombres_fila if n) and any(
+                    n.lower() in ("user", "usuario", "name",
+                                  "nombre", "id", "email",
+                                  "username")
+                    for n in nombres_fila):
+                break
+            for idx in sensibles:
+                if idx >= len(celdas_fila):
+                    continue
+                s, e, valor, quoted = celdas_fila[idx]
+                if valor and _assign_is_secret(
+                        nombres[idx], "env", valor, quoted):
+                    out.append((bases[j] + s, bases[j] + e,
+                                "secreto-asignado"))
+            j += 1
+        if j > i:
+            i = j
+    return out
+
+
+def _jwk_spans(text):
+    """JWK privado: con kty en el objeto, los miembros
+    d/k/p/q/dp/dq/qi son material privado (n/e/x/y publicos
+    no). Sin kty, una clave "d" pelada no manda."""
+    out = []
+    for m in re.finditer(r"[\"']kty[\"']\s*:", text):
+        ini = text.rfind("{", 0, m.start())
+        if ini == -1 or m.start() - ini > 5000:
+            continue
+        profundidad, fin = 0, min(len(text), ini + 5000)
+        for i in range(ini, fin):
+            if text[i] == "{":
+                profundidad += 1
+            elif text[i] == "}":
+                profundidad -= 1
+                if profundidad == 0:
+                    fin = i + 1
+                    break
+        cuerpo = text[ini:fin]
+        for pm in re.finditer(
+                r"[\"'](?:d|k|p|q|dp|dq|qi)[\"']\s*:\s*"
+                r"[\"']([^\"']{8,})[\"']", cuerpo):
+            if _is_placeholder(pm.group(1)):
+                continue
+            out.append((ini + pm.start(1), ini + pm.end(1),
+                        "secreto-asignado"))
+    return out
+
+
+_NOMBRE_COD_RE = re.compile(
+    r"(?<![\w.])(?P<q>[\"'`]?)"
+    r"(?P<name>(?:[\w.-]|%[0-9a-fA-F]{2}"
+    r"|&#x?[0-9a-fA-F]+;?|/\*[^*]{0,200}?\*/){1,200}?)"
+    r"(?P=q)[ \t]*(?:\r?\n[ \t]*)?"
+    r"(?P<sep>[:=]|＝|：)[ \t]*"
+    r"(?:\"(?P<dq>[^\"]{0,500})\"|'(?P<sq>[^']{0,500})'"
+    r"|(?P<uq>[^\s,;)\]}<>]{1,500}))")
+_MARCADOR_COD_RE = re.compile(
+    r"%[0-9a-fA-F]{2}|&#x?[0-9a-fA-F]+;?|/\*[^*]{0,200}?\*/")
+
+
+def _nombre_codificado_spans(text):
+    """Nombre con entidad HTML, percent-encoding o comentario
+    dentro (pass&#119;ord=, pass%77ord=, pass/**/word= y la
+    etiqueta XML equivalente): se decodifica antes de
+    clasificar. Se busca desde el marcador en ventana acotada
+    para no barrer el texto entero con la regex ancha."""
+    out, vistos = [], set()
+    cubierto_hasta = -1
+    for mm in _MARCADOR_COD_RE.finditer(text):
+        # Marcadores densos (%77%77...): la ventana anterior ya
+        # cubre las asignaciones de los siguientes 700
+        # caracteres; sin el salto era cuadratico.
+        if mm.start() < cubierto_hasta:
+            continue
+        cubierto_hasta = mm.start() + 700
+        ini = max(0, mm.start() - 160)
+        ventana = text[ini:mm.start() + 1400]
+        if not re.search(r"[:=＝：<]", ventana):
+            continue
+        for m in _NOMBRE_COD_RE.finditer(ventana):
+            nombre_crudo = m.group("name")
+            if not _MARCADOR_COD_RE.search(nombre_crudo):
+                continue
+            nombre = _norm_name(nombre_crudo)
+            if not _sensitive_name(nombre)[0]:
+                continue
+            grupo = next((g for g in ("dq", "sq", "uq")
+                          if m.group(g) is not None), None)
+            if not grupo:
+                continue
+            sep = {"＝": "=", "：": ":"}.get(
+                m.group("sep"), m.group("sep"))
+            if not _assign_is_secret(
+                    nombre, sep, m.group(grupo),
+                    grupo != "uq"):
+                continue
+            s, e = ini + m.start(grupo), ini + m.end(grupo)
+            if (s, e) not in vistos:
+                vistos.add((s, e))
+                out.append((s, e, "secreto-asignado"))
+        for m in re.finditer(
+                r"<(?P<tag>(?:[\w.-]|&#x?[0-9a-fA-F]+;?"
+                r"|%[0-9a-fA-F]{2})+)(?:\s[^>]*)?>"
+                r"(?P<valor>[^<]{3,}?)</(?P=tag)>", ventana):
+            if not _MARCADOR_COD_RE.search(m.group("tag")):
+                continue
+            nombre = _norm_name(m.group("tag"))
+            valor = m.group("valor").strip()
+            if not _sensitive_name(nombre)[0] or not \
+                    _assign_is_secret(nombre, "xml", valor,
+                                      True):
+                continue
+            desplazamiento = m.group("valor").index(valor)
+            s = ini + m.start("valor") + desplazamiento
+            e = s + len(valor)
+            if (s, e) not in vistos:
+                vistos.add((s, e))
+                out.append((s, e, "secreto-asignado"))
+    return out
+
+
+_AUTOPROP_RE = re.compile(
+    r"(?<![\w.])(?P<name>[^\W\d][\w.-]{0,199})"
+    r"\s*\{[^{}]{0,120}?\}\s*=\s*")
+
+
+def _autoprop_define_spans(text):
+    """Auto-propiedad C# (Password { get; set; } = "<valor>"),
+    macro Erlang -define(PASSWORD, "<valor>") y C
+    #define PASSWORD "<valor>": el nombre sensible manda
+    sobre el literal/token que sigue."""
+    out = []
+    cabezas = [(m.group("name"), m.end())
+               for m in _AUTOPROP_RE.finditer(text)]
+    cabezas += [(m.group("name"), m.end()) for m in re.finditer(
+        r"-define\s*\(\s*(?P<name>[^\W\d][\w.-]*)\s*,\s*",
+        text)]
+    cabezas += [(m.group("name"), m.end()) for m in re.finditer(
+        r"(?m)^[ \t]*#define[ \t]+"
+        r"(?P<name>[^\W\d][\w.-]*)[ \t]+", text)]
+    for nombre, inicio in cabezas:
+        if not _sensitive_name(nombre)[0]:
+            continue
+        out.extend(_expression_spans(text, nombre, inicio))
+        token = re.match(r"[^\s;)\]}>\"'`]+", text[inicio:])
+        if token and _assign_is_secret(
+                nombre, "env", token.group(0), False):
+            out.append((inicio, inicio + token.end(),
+                        "secreto-asignado"))
+    return out
+
+
+_MNEMONIC_STOP = {
+    "the", "and", "for", "with", "this", "that", "from",
+    "have", "will", "your", "para", "como", "pero", "esta",
+    "este", "una", "los", "las", "del", "por", "con", "sin",
+    "sobre", "entre", "hasta", "desde", "donde", "cuando",
+    "tambien", "very", "just", "into", "over", "under",
+    "after", "before", "about", "there", "their", "these",
+    "those", "being", "been", "were", "are", "was", "que",
+    "son", "sus", "mas", "muy", "sin", "tras", "ante",
+    "uno", "dos", "tres", "cuatro", "cinco", "seis", "siete",
+    "ocho", "nueve", "diez", "once", "doce", "trece",
+    "catorce", "quince", "one", "two", "three", "four",
+    "five", "six", "seven", "eight", "nine", "ten",
+    "eleven", "twelve", "enero", "febrero", "marzo",
+    "abril", "mayo", "junio", "julio", "agosto",
+    "septiembre", "octubre", "noviembre", "diciembre",
+    "january", "february", "march", "april", "june",
+    "july", "august", "october", "november", "december",
+    "lunes", "martes", "miercoles", "jueves", "viernes",
+    "sabado", "domingo", "monday", "tuesday", "wednesday",
+    "thursday", "friday", "saturday", "sunday",
+}
+
+
+def _pelados_spans(text):
+    """Pelados con forma inequivoca: SSN con guiones y rangos
+    validos, email [at]/[dot], codigos de respaldo listados
+    tras su etiqueta y mnemonic BIP39 pelado (12/15/18/21/24
+    palabras minusculas en linea propia sin palabras de
+    prosa comun)."""
+    out = []
+    for m in re.finditer(r"(?<!\d)(\d{3})-(\d{2})-(\d{4})(?!\d)",
+                         text):
+        area, grupo, serial = (int(m.group(i))
+                               for i in (1, 2, 3))
+        if area in (0, 666) or area >= 900 or not grupo \
+                or not serial:
+            continue
+        out.append((m.start(), m.end(), "ssn"))
+    for m in re.finditer(
+            r"(?i)(?<![\w.%+-])([\w.%+-]{1,64})\s*[\[({]\s*"
+            r"(?:at|arroba)\s*[\])}]\s*([\w-]{1,63})\s*[\[({]\s*"
+            r"(?:dot|punto)\s*[\])}]\s*([a-z]{2,24})\b", text):
+        reconstruido = (m.group(1) + "@" + m.group(2)
+                        + "." + m.group(3))
+        if _email_es_pii(reconstruido):
+            out.append((m.start(), m.end(), "email-sensible"))
+    lineas = text.splitlines(True)
+    bases, offset = [], 0
+    for raw in lineas:
+        bases.append(offset)
+        offset += len(raw)
+    for idx, raw in enumerate(lineas):
+        linea = raw.rstrip("\r\n")
+        if re.search(
+                r"(?i)\b(?:backup|recovery|respaldo|"
+                r"recuperaci[oó]n)[ \t_-]*"
+                r"(?:codes?|c[oó]digos?)\b", linea):
+            for j in range(idx + 1, min(len(lineas), idx + 21)):
+                fila = lineas[j].strip()
+                if not fila:
+                    break
+                codigos = list(re.finditer(
+                    r"[A-Za-z0-9]{4,}(?:[- ][A-Za-z0-9]{4,})+"
+                    r"|\b\d{6,8}\b"
+                    r"|\b(?=[A-Za-z0-9]*\d)"
+                    r"(?=[A-Za-z0-9]*[a-z])"
+                    r"(?=[A-Za-z0-9]*[A-Z])[A-Za-z0-9]{8,}\b",
+                    fila))
+                resto = fila
+                for cm in reversed(codigos):
+                    resto = (resto[:cm.start()]
+                             + resto[cm.end():])
+                if not codigos or resto.strip(" ,;|-\t"):
+                    break
+                base_fila = bases[j] + lineas[j].index(fila)
+                out.extend(
+                    (base_fila + cm.start(),
+                     base_fila + cm.end(), "secreto-asignado")
+                    for cm in codigos)
+        desnuda = linea.strip().strip("\"'`,;[]()")
+        palabras = desnuda.split()
+        if len(palabras) in (12, 15, 18, 21, 24) and all(
+                re.fullmatch(r"[a-z]{3,8}", palabra)
+                for palabra in palabras) and not any(
+                palabra in _MNEMONIC_STOP
+                for palabra in palabras) and \
+                len(set(palabras)) >= 8:
+            ini = bases[idx] + linea.index(desnuda)
+            out.append((ini, ini + len(desnuda),
+                        "secreto-asignado"))
+    return out
+
+
 def _scan_spans(text):
     """[(inicio, fin, tipo, linea)] sin solapes; nunca el valor."""
     text = text or ""
@@ -3218,6 +3765,7 @@ def _scan_spans(text):
                            and m.group(g) is not None), None)
             value = m.group(quoted) if quoted else m.group("uq")
             sep = m.groupdict().get("sep") or "="
+            sep = {"＝": "=", "：": ":"}.get(sep, sep)
             if value is None:
                 continue
             if not quoted and re.match(r"[fF][\"']", value):
@@ -3237,23 +3785,73 @@ def _scan_spans(text):
                  ("name", "name2", "name3")
                  if m.groupdict().get(g)), "")
             if not quoted:
+                # Seed/mnemonic sin comillas de 12+ palabras:
+                # el valor es la frase entera (hasta 24), no
+                # la primera palabra.
+                nombre_bajo = _norm_name(nombre).lower()
+                if any(palabra in nombre_bajo for palabra in
+                       ("mnemonic", "seed", "recovery")):
+                    resto = text[end:]
+                    cola_palabras = re.match(
+                        r"(?:[ \t]+[a-z]{2,12})+", resto)
+                    if cola_palabras:
+                        total = 1 + len(
+                            cola_palabras.group(0).split())
+                        if total >= 12:
+                            tomar = min(total, 24) - 1
+                            fin_palabras = re.match(
+                                r"(?:[ \t]+[a-z]{2,12}){"
+                                + str(tomar) + r"}", resto)
+                            end += fin_palabras.end()
+                            value = text[start:end]
                 # Cola tras ,;) en config compacta: el valor
                 # puede llevar esos caracteres; extender si el
                 # fragmento siguiente no es otro par nombre=.
+                # Con espacio tras la coma (password=<s1>, <s2>)
+                # el fragmento debe parecer token, no prosa.
                 while end < len(text) and text[end] in ",;)":
                     frag = re.match(
-                        r"[,;)]([A-Za-z0-9._~+/=-]{2,})",
+                        r"[,;)]([ \t]*)"
+                        r"([A-Za-z0-9._~+/=-]{2,})",
                         text[end:])
-                    if not frag or "=" in frag.group(1):
+                    if not frag or "=" in frag.group(2):
                         break
-                    value += text[end] + frag.group(1)
-                    end += 1 + len(frag.group(1))
+                    if frag.group(1) and not (
+                            _token_compacto(frag.group(2))
+                            or (len(frag.group(2)) >= 8
+                                and any(c.isdigit() for c in
+                                        frag.group(2))
+                                and any(c.isalpha() for c in
+                                        frag.group(2)))):
+                        break
+                    value += text[end:end + frag.end()]
+                    end += frag.end()
             if not _assign_is_secret(
                     _effective_name(
                         nombre,
                         bool(m.groupdict().get("q"))),
                     sep, value, bool(quoted)):
                 continue
+            if quoted:
+                # password="<s1>", "<s2>": la segunda parte
+                # entrecomillada tras la coma es cola del
+                # valor si parece token y no es la clave
+                # siguiente ("user": ...).
+                cola_q = re.match(
+                    r"[\"'`][ \t]*,[ \t]*"
+                    r"([\"'`])([^\"'`\n]{4,})\1",
+                    text[end:])
+                if cola_q and text[
+                        end + cola_q.end():
+                        end + cola_q.end() + 10].lstrip()[:1] \
+                        != ":" and (
+                        _token_compacto(cola_q.group(2))
+                        or (len(cola_q.group(2)) >= 8
+                            and any(c.isdigit() for c in
+                                    cola_q.group(2))
+                            and any(c.isalpha() for c in
+                                    cola_q.group(2)))):
+                    end += cola_q.end() - 1
             spans.append((start, end, "secreto-asignado"))
     for m in _JOIN_ASSIGN_RE.finditer(text):
         if not _sensitive_name(m.group("name"))[0]:
@@ -3326,7 +3924,9 @@ def _scan_spans(text):
                                or m.groupdict().get("q7")
                                or m.groupdict().get("q8")
                                or m.groupdict().get("q9"))),
-                start, m.groupdict().get("sep") or "="))
+                start, {"＝": "=", "：": ":"}.get(
+                    m.groupdict().get("sep"),
+                    m.groupdict().get("sep") or "=")))
     spans.extend(_cli_spans(text))
     spans.extend(_header_spans(text))
     spans.extend(_compare_spans(text))
@@ -3342,6 +3942,11 @@ def _scan_spans(text):
     spans.extend(_xml_content_spans(text))
     spans.extend(_sql_insert_spans(text))
     spans.extend(_sql_copy_spans(text))
+    spans.extend(_tabla_spans(text))
+    spans.extend(_jwk_spans(text))
+    spans.extend(_nombre_codificado_spans(text))
+    spans.extend(_autoprop_define_spans(text))
+    spans.extend(_pelados_spans(text))
     for m in _XML_ATTR_VALUE_RE.finditer(text):
         quoted = next((g for g in ("dq", "sq")
                        if m.group(g) is not None), None)
@@ -3363,25 +3968,32 @@ def _scan_spans(text):
             continue
         spans.append((m.start(2), m.end(2), "secreto-asignado"))
     for m in _PROSA_SECRET_RE.finditer(text):
-        valor = m.group(5).rstrip(".,;:!?)]")
+        valor = m.group(7).rstrip(".,;:!?)]")
         low = valor.lower()
-        etiqueta = (m.group(1) or m.group(3)).lower()
-        separador = m.group(2) or m.group(4) or ""
+        etiqueta = (m.group(1) or m.group(3)
+                    or m.group(5)).lower()
+        separador = (m.group(2) or m.group(4)
+                     or m.group(6) or "")
         # Sin separador ("mi password abc123XYZ9") solo bloquea
         # si el valor parece credencial: "mi contrasena actual"
         # es prosa, no un secreto.
+        if "=" in valor:
+            continue  # asignacion/atributo: decide otra pasada
         sin_separador = not re.search(
             r"es|is|[-–—:=]", separador)
         if sin_separador and not (
-                any(c.isdigit() for c in valor) or any(
-                    not c.isalnum() and c not in "_-."
-                    for c in valor)):
+                any(c.isdigit() for c in valor)
+                or (any(c.isupper() for c in valor)
+                    and any(c.islower() for c in valor)
+                    and any(not c.isalnum()
+                            and c not in "_-."
+                            for c in valor))):
             continue
         # Passphrase con espacios tras es/is: "my password is
         # correct horse battery staple9" es el valor entero,
         # no el primer token. Sin palabras de frase comun.
         if re.search(r"\b(?:es|is)\b", separador):
-            resto = text[m.start(5):].split("\n", 1)[0]
+            resto = text[m.start(7):].split("\n", 1)[0]
             frase = resto.strip().rstrip(".,;:!?)]")
             palabras = frase.split()
             comunes = {"for", "the", "to", "of", "a", "an",
@@ -3391,8 +4003,8 @@ def _scan_spans(text):
             if len(palabras) >= 3 and len(frase) >= 12 and \
                     not any(p.lower().strip(".,;:") in comunes
                             for p in palabras):
-                spans.append((m.start(5),
-                              m.start(5) + len(frase),
+                spans.append((m.start(7),
+                              m.start(7) + len(frase),
                               "secreto-asignado"))
                 continue
         if low in _PROSA_NO_VALOR or _is_placeholder(valor):
@@ -3404,7 +4016,7 @@ def _scan_spans(text):
                                   "clave secreta", "pass phrase")
                     and len(valor) >= 6) \
                 or len(valor) >= 12:
-            spans.append((m.start(5), m.start(5) + len(valor),
+            spans.append((m.start(7), m.start(7) + len(valor),
                           "secreto-asignado"))
     for m in _IBAN_RE.finditer(text):
         largo = _iban_span(m.group(0))
@@ -3443,6 +4055,14 @@ def _scan_spans(text):
                     else len(text)]
         if any(lbl in line.lower() for lbl in _HEX_SAFE_LABELS):
             continue
+        # Exactamente 64 hex pelado es la forma canonica de un
+        # digest SHA-256: solo bloquea con etiqueta de secreto
+        # en la linea (signing/clave/token...). Mas largo, o
+        # asignado a nombre sensible, sigue bloqueando.
+        if len(m.group(0)) == 64 and not _label_in(
+                text[line_start:m.start()].lower(),
+                _HEX40_SECRET_LABELS):
+            continue
         if _is_placeholder(m.group(0)):
             continue
         spans.append((m.start(), m.end(), "hex-largo"))
@@ -3450,6 +4070,19 @@ def _scan_spans(text):
     # la linea. Solo se salvan buzones de rol publicos y dominios
     # de ejemplo/prueba.
     for m in _EMAIL_RE.finditer(text):
+        # Dentro de la autoridad de una URL (mongodb+srv://
+        # ana:<valor>@host, https://ana@host/ruta) el match
+        # no es un email: manda credencial-url, que redacta
+        # solo el valor y no se come host/ruta.
+        corte = max(text.rfind(" ", 0, m.start()),
+                    text.rfind("\n", 0, m.start()),
+                    text.rfind("\t", 0, m.start()),
+                    text.rfind('"', 0, m.start()),
+                    text.rfind("'", 0, m.start()))
+        antes = text[corte + 1:m.start()]
+        if "://" in antes and "/" not in \
+                antes.split("://", 1)[1]:
+            continue
         if _email_es_pii(m.group(0)):
             spans.append((m.start(), m.end(), "email-sensible"))
     for pat in _PHONE_RES:

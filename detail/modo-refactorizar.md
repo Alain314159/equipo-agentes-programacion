@@ -18,3 +18,24 @@ conservo. Nunca reescritura libre de un agente.
    por flag disenado antes.
 7. Retirada de lo viejo y auditoria final: grep de que no queda uso.
 Zona que no converge en dos rondas se aparca; las demas siguen.
+
+**Puerta de cierre en codigo** (check `paridad_completa`; tambien
+bloquea el `done` de cada tarea): cada tarea declara su zona al
+crearla, `task <id> --title ... --meta '{"zone":"<zona>"}'` (sin zona
+ni exencion, el `done` se rechaza: la paridad no es evadible), y cada
+zona declarada alguna vez necesita un `parity-result` vigente
+migrado: `publish <autor> parity-result "..." --meta
+'{"zone":"<zona>","green":true,"old_remaining":0,"command":"<comando de caracterizacion>"}'`
+(`green` + `old_remaining: 0` exige `command`; el ultimo resultado por
+zona manda, `snapshot --zones` lo muestra). El cierre exige >=1 zona
+migrada (o exencion aprobada) y todas las zonas migradas. Salidas
+aprobadas, nunca autodeclaradas:
+- Exencion de una tarea: `meta.parity_exempt` con motivo real (>=10
+  caracteres, o `true` + `meta.parity_exempt_reason`) en la tarea Y
+  `approval` de lider (no el dueno) con
+  `scope:"parity_exempt:<tarea>"`, `hash` y `expires` ISO.
+- Retirar/cambiar la zona declarada no lava su paridad: solo la retira
+  una `approval` de lider con
+  `scope:"zone_change:<tarea>:<origen>-><nueva|->"` y el destino debe
+  ser real (la tarea ya esta en `<nueva>`, o salio de `<origen>` si
+  `->-`).

@@ -65,3 +65,15 @@ en serie, tests tras cada merge.
 No escala si: modulo unico acoplado, especificacion negociandose,
 trabajo pequeno, o la coherencia visual es el producto (un hilo decide
 estilo, los demas siguen).
+
+**Puerta de cierre en codigo** (check `phase0`): sin evento `phase0`
+vigente no se reclama trabajo de implementacion (`claim` se rechaza
+salvo la tarea marcada `meta.phase0=true`), no se cierra tarea y
+`close --outcome success` bloquea. El plan del lanzador lo exige
+antes: tarea `kind: phase0` (o `meta.phase0`) o `validate` falla.
+Formato: `publish <autor> phase0 "..." --meta
+'{"scope":"<alcance real>","decision":"<decision real>","options":["<opcion A>","<opcion B>"],"kind":"existente|desde-cero|hibrido","reuse":["<que se reutiliza>"]}'`
+— `options` >=2 opciones distintas de verdad, `reuse` opcional,
+placeholders rechazados. Es el registro de la fase 0 de arriba
+(precedente/hotspot/vigencia), no un tramite aparte: publicarlo al
+terminar el analisis, antes de especificar.

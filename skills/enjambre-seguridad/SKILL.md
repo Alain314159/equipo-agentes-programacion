@@ -1,6 +1,6 @@
 ---
 name: enjambre-seguridad
-description: Extracto de Enjambre para agentes de seguridad/auditoría: modo seguridad, pipeline de hallazgos, pizarra, brief, perfiles/permisos y puertas de cierre. La skill completa vive en la raíz del repo equipo-programacion; este extracto es lo que carga un agente de perfil para no gastar ~14.800 tokens.
+description: Extracto de Enjambre para agentes de seguridad/auditoría: modo seguridad, pipeline de hallazgos, pizarra, brief, perfiles/permisos y puertas de cierre. La skill completa vive en la raíz del repo equipo-programacion (núcleo ~13,5 KB + el detail del modo, carga progresiva); este extracto junta seguridad+auditar+pizarra+brief en un solo fichero para el agente de perfil, sin cargar el resto de modos. Si diverge de la raíz, manda la raíz (SKILL.md + detail/).
 ---
 
 # Enjambre — extracto seguridad/auditar
@@ -9,12 +9,23 @@ Principio: agente solo fuerte por defecto; equipo solo en frentes
 independientes. Agentes = los que hagan falta según frentes reales tras
 explorar, nunca número fijo; reportar cuántos por fase y por qué.
 Herramienta: `scripts/board.py` (SQLite, stdlib). `B` =
-`python3 <skill>/scripts/board.py --db <trabajo>/board.db`.
+`python3 <repo>/scripts/board.py --db <trabajo>/board.db`, donde
+`<repo>` es la raíz del repo equipo-programacion —no esta carpeta del
+extracto (`skills/enjambre-seguridad/`), que no contiene `scripts/`—.
+**Identidad sin autenticación (residual)**: pizarra local, el nombre
+es una etiqueta, no una credencial; con shell y el mismo uid se actúa
+con cualquier nombre. Las puertas de líder/independencia/ack son
+integridad de proceso frente a agentes que usan la CLI, no seguridad
+frente a un actor local decidido (`--by` en `agent`/`agent-status`
+para cambios sobre otro; detalle en `detail/pizarra.md` del repo).
 Crear: `B init --objective ... --mode seguridad|auditar --level profundo`.
 Cerrar: `B close --outcome success|failed|dissolved|abandoned --reason ...`
 con `--report-resultado/--report-evidencia/--report-pendiente` y coste
-(`--input-tokens/--output-tokens` o `--cost-unknown-reason`, nunca ambos,
-cero no es conocido). Sin informe no hay success: `--agent <coordinador>`; `final-report` solo líder vigente no rechazado (`B report`); ack puerta cierre. Sin responder: leer pizarra; sin informe/cierre=NO terminado.
+(`close --input-tokens/--output-tokens` declara el total del run, o
+`--cost-unknown-reason`, nunca ambos, cero no es conocido; `cost`
+durante el trabajo registra un incremento con `--idempotency-key`,
+reintento seguro —sin clave, duplicado exacto en 120 s tampoco cuenta
+salvo `--force`—). Sin informe no hay success: `--agent <coordinador>`; `final-report` solo líder vigente no rechazado (`B report`); ack puerta cierre. Sin responder: leer pizarra; sin informe/cierre=NO terminado.
 Tras close no se muta; run nuevo solo `init --force-new`.
 
 ## Modo seguridad (buscar fallos / divulgación)
@@ -31,7 +42,7 @@ Laboratorio local propio; nada de sistemas ajenos sin programa/permiso.
 2. **Auditoría por frentes** (superficie privilegiada primero: setuid,
    demonios root, parsers de entrada no confiable, fronteras). Cada
    candidato = `finding` falsable (location/scenario/evidence/fix/check),
-   nadie se autoverifica.
+   nadie se autoverifica con su nombre.
 3. **Laboratorio**: versión exacta fijada, entorno desechable, sin red
    salvo necesidad escrita. Fuzzing/SAST = capas, no veredicto.
 4. **PoC segura independiente** (puerta): evento `poc` enlazado al finding
@@ -73,7 +84,17 @@ Severidad por impacto demostrado con prerrequisitos reales.
 - **Prioridad**: impacto×riesgo×exposición/esfuerzo → bucket
   hacer-ya/planificar/vigilar/no-hacer; `snapshot --findings` ordena
   por bucket+puntuación, paso y dueño.
-- **Retest**: tras arreglo, repetir el `check` y publicar enlazado.
+- **Retest**: tras arreglo, repetir el `check` y publicar enlazado:
+  `test-result` verde con `meta.retest_of: <seq>`, de agente distinto
+  del autor y posterior al verdict; o excepción en el meta del
+  finding (`retest_exception` + `retest_exception_expires` futura) Y
+  `approval` estructurada de líder/verificador (nunca el autor) con
+  `scope:"retest_exception:<seq>"`, `hash` y `expires` ISO. La
+  approval es siempre estructurada, nunca prosa (`deploy:<artefacto>`,
+  `parity_exempt:<tarea>`, `zone_change:<tarea>:<origen>-><destino>`
+  o token sin espacios; solo cuenta de líder sin caducar y atada a su
+  objeto). Cierre auditar: sin findings pending/uncertain, confirmados
+  con retest/excepción y cobertura o findings decididos.
 - **Búsqueda negativa**: «sin hallazgos» solo con herramienta, consulta
   exacta, alcance, resultado cero y límites registrados.
 - **Estricta** (profundo/defecto seguridad): alcance/criterio antes de
@@ -97,7 +118,8 @@ Severidad por impacto demostrado con prerrequisitos reales.
 | Comando | Cuándo |
 |---|---|
 | `init --mode --level [--force-new]` / `close --outcome` | enrutado y cierre |
-| `agent/task/claim/task-status` | montar y repartir |
+| `agent [--by]` / `agent-status <nombre> planned\|active\|done [--by]` | registrar/estado; `--by` líder si actúas sobre otro |
+| `task/claim/task-status` | montar y repartir |
 | `publish finding --meta {...}` / `verdict` | pipeline auditoría |
 | `verdict`/`reject`/`answer` | verdict solo finding/claim, confirmed=`--evidence`, nunca autor; reject solo retirables (resto supersedes); answer nunca auto/rechazada |
 | `publish security-scope/poc/disclosure --meta {...}` | modo seguridad |
@@ -105,8 +127,9 @@ Severidad por impacto demostrado con prerrequisitos reales.
 | `inbox [--digest]` / `ack` / `ack-all` / `wait` | buzón; ack solo important/critical |
 | `context [--delta] [--namespace]` | paquete mínimo por referencias |
 | `reserve/release` | dueño único por zona |
-| `heartbeat` / `reclaim` / `next-actions` | alquiler, caídos, acciones |
-| `snapshot` / `watch` / `report` / `cost` | estado y métricas |
+| `heartbeat` / `reclaim [--by] [--task <id>]` / `next-actions` | alquiler, caídos (todas las caducadas, o solo `--task`), acciones |
+| `snapshot [--findings\|--security\|…]` / `watch` / `report` / `cost --idempotency-key` | estado y métricas |
+| `backup <ruta> [--force]` / `restore <ruta> --yes` / `integrity` | copia validada, restauración validada antes de tocar destino, chequeo (sale 1 si corrupta) |
 | `serve --socket` / `--socket` / `batch` | muchos agentes |
 | `scripts/board_mcp.py` | MCP stdio, paridad casi completa |
 
@@ -141,13 +164,29 @@ en el repo: `manifiesto.json` (v2) + `perfiles/` + snapshot `skills/`.
 Manifiesto declara permisos por perfil (`fs` solo-lectura/lab/escritura,
 `write` rutas escribibles, `exec`, `red`, `board`); el plan estrecha con
 `permisos`, nunca amplía. `validate` rechaza perfil/skill inexistente,
-tarea write fuera de `permisos.write`, role que sobrescribe el perfil,
-review sin reviews o revisor=autor. En seguridad, agente sin perfil se
-rechaza salvo `sin_perfil_motivo` registrado. `launch` persiste
+tarea que escribe fuera de `permisos.write`, role que sobrescribe el
+perfil, review sin reviews o revisor=autor. Matriz kind→capacidades:
+escriben en su zona (cabe en `permisos.write`)
+`write/docs/integration/deploy/campaign/phase0`; leen sin escribir en
+su zona `read/audit/review/scope/research/test`; `exec>=lab` para
+`test/integration`, `exec=si` para `deploy`; `red=true` para
+`deploy/campaign`; `board: lectura` con tareas es error;
+`solo-lectura`/`lab` solo escriben en `lab/**` e `informe/**`. En
+seguridad, agente sin perfil se rechaza salvo `sin_perfil_motivo`
+registrado, y sin `permisos` declarados recibe solo-lectura por
+defecto (`write: []`, `exec: no`, `red: false`) con aviso: declarar
+`permisos` es la vía para escribir. Esquema completo del plan
+(`objective/agents/tasks`, `coordinator`, `presupuesto_bytes`,
+campos de tarea) en `detail/brief.md` del repo. `launch` persiste
 perfil/permisos y publica registro con hashes; el brief inyecta perfil,
 skills, método, restricciones y permisos. Límite honesto: validate no
 impide escritura de un agente con shell y mismo uid; eso exige frontera
-del sistema operativo. Una skill en la biblioteca no mejora a nadie si
+del sistema operativo. Donde haya bubblewrap,
+`enjambre.comando_solo_lectura(argv, escribibles=['lab','informe'])`
+(raíz solo-lectura, solo esos directorios escribibles; sin red, y si
+`--unshare-net` no funciona falla cerrado salvo declaración con
+aviso) es esa frontera para
+procesos lanzados envueltos; sin bwrap se declara, no se simula. Una skill en la biblioteca no mejora a nadie si
 su brief no se la mete.
 
 Nunca asumir credenciales/permisos/alcance/datos personales/público.

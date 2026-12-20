@@ -49,3 +49,13 @@ Salidas validas, cada una con su evidencia:
 - **No es bug / duplicado / bloqueado externo / riesgo aceptado**:
   con la especificacion citada, el original enlazado, el bloqueo y su
   dueno, o la aceptacion con caducidad, respectivamente.
+
+**Puerta de cierre en codigo** (check `evidencia_test_o_errores`):
+`close --outcome success` exige un `test-result` verde vigente
+(`meta.command`, `meta.exit_code: 0`, `meta.sha`) o errores contados
+antes/despues con mejora (`close --errors-before N --errors-after M`,
+M < N). En nivel profundo, si dos tareas `done` solapan archivos, se
+exige ademas `integration` con `meta.state: "merged"` cuyo
+`merged_sha` case un `test-result` verde y cuyo autor no sea ninguno
+de los duenos solapados (integracion independiente, check
+`integracion_profunda`).

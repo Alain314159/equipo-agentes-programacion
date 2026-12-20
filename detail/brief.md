@@ -32,11 +32,33 @@ PoC, divulgacion, coordinador. El manifiesto v2 declara permisos por
 perfil (`fs` solo-lectura/lab/escritura, `write` con las rutas escribibles,
 `exec`, `red`, `board`); el plan puede estrecharlos con `permisos` en el
 agente, nunca ampliarlos. `validate` rechaza perfil/archivo/skill
-inexistente, tarea `write` fuera de `permisos.write`, `role` que
-sobrescribe el perfil y tarea `review` sin `reviews`, con revisor = autor
-o sin `depends` transitivo hasta la tarea revisada. En modo seguridad,
-agente sin perfil se rechaza salvo `sin_perfil_motivo` explicito, que
-queda registrado. `launch` persiste agent/kind/reviews/perfil/permisos en
+inexistente, tarea que escribe fuera de `permisos.write` (matriz de
+kinds abajo), `role` que sobrescribe el perfil y tarea `review` sin
+`reviews`, con revisor = autor o sin `depends` transitivo hasta la
+tarea revisada. En modo seguridad, agente sin perfil se rechaza salvo
+`sin_perfil_motivo` explicito, que queda registrado; y ese agente sin
+perfil y sin `permisos` declarados en el plan recibe **solo-lectura
+por defecto** (`fs: solo-lectura`, `write: []`, `exec: no`,
+`red: false`, `board: publish`) con aviso en brief y registro:
+declarar `permisos` en el agente es la via para que pueda escribir
+(igual que un perfil de manifiesto v1 sin permisos en seguridad;
+fuera de seguridad, v1 conserva el comportamiento legado con aviso,
+y un manifiesto v2 sin `permisos` es error de esquema siempre).
+
+**Matriz kind -> capacidades** (la aplica `validate` a todo kind con
+`files`, contra los permisos efectivos; sin permisos —legado fuera de
+seguridad— no hay puerta). Escriben en su zona, que debe caber en
+`permisos.write`: `write`, `docs`, `integration`, `deploy`,
+`campaign`, `phase0`. Leen su zona y no escriben en ella: `read`,
+`audit`, `review`, `scope`, `research`, `test`. Exigen
+`permisos.exec` minimo: `test` e `integration` >= `lab`, `deploy` =
+`si`. Exigen `permisos.red: true`: `deploy`, `campaign`.
+`permisos.board: lectura` con tareas asignadas es error (el brief
+manda claim/publish/done). Coherencia fs/write: `solo-lectura` y
+`lab` solo escriben en `lab/**` e `informe/**`. Alias de kind:
+`fix|edit|implement|implementation|code` = `write`, `verify` =
+`review`; kind ausente = `write`. `launch` persiste
+agent/kind/reviews/perfil/permisos en
 la tarea y publica el registro del agente (perfil, permisos,
 `sin_perfil_motivo`, hashes sha256 de perfil/manifiesto/skills); el brief
 inyecta perfil, skills a leer enteras, metodo, restricciones y permisos,
@@ -44,7 +66,19 @@ y el rol en la pizarra es el perfil. Sin `perfil`/`skills`, el plan y el
 brief se comportan como antes (fuera de seguridad). **Limite honesto**:
 validate+registro no impide una escritura en el sistema de archivos de un
 agente con shell y el mismo uid; prevenirla exige frontera del sistema
-operativo (montaje solo-lectura, uid distinto o sandbox). Una skill en la
+operativo (montaje solo-lectura, uid distinto o sandbox). Esa frontera
+existe en el repo donde haya bubblewrap: `enjambre.comando_solo_lectura(argv,
+escribibles=['lab','informe'])` en `scripts/enjambre.py` devuelve el
+comando envuelto con `bwrap --ro-bind / /` (raiz solo-lectura, solo
+los directorios escribibles declarados —existentes— en escritura,
+`--dev /dev --proc /proc --die-with-parent`, sin red: si
+`--unshare-net` no funciona en esa maquina falla cerrado, salvo
+`permitir_red_sin_aislar=True` declarado, con aviso; nunca se simula
+un aislamiento que no existe). El brief lo anuncia a
+agentes `solo-lectura`/`lab` cuando `bwrap` existe. Sin bubblewrap,
+`comando_solo_lectura` falla claro: se declara, no se simula. Y solo
+protege los procesos lanzados envueltos asi; un agente con shell sin
+envolver sigue pudiendo escribir. Una skill en la
 biblioteca no mejora a un agente si su brief no se la mete.
 
 Protocolo de ambiguedad, preguntar vs asumir. **Preguntar** (una
@@ -65,3 +99,51 @@ consulta exacta (terminos y variantes), alcance (rutas, refs, fecha),
 resultado cero y limites (generado, dinamico, privado, otro idioma).
 Sin eso se dice "no encontrado en <alcance>", que es otra afirmacion.
 Aplica a precedente, variantes de un bug, fuentes y hallazgos.
+
+**Esquema del plan** (`scripts/enjambre.py validate|launch <plan.json>`;
+claves desconocidas en plan/agente/tarea se rechazan —un typo no
+desactiva una puerta—; esta es la fuente canonica, el README solo la
+resume):
+
+Plan (objeto JSON):
+- `objective` obligatorio: texto de una linea, <=4096, sin controles
+  ni separadores Unicode de linea/parrafo.
+- `agents` y `tasks`: listas no vacias (abajo).
+- `mode`: `arreglar|crear|auditar|refactorizar|optimizar|investigar|desplegar|seguridad|datos|campana`
+  (defecto `crear` si falta; declararlo siempre). `level`:
+  `expres|estandar|profundo` (defecto `estandar`; `expres` con >1
+  agente o >1 tarea se rechaza —va solo— y seguridad nunca es expres).
+- `acceptance` opcional: una linea, <=4096. `coordinator` opcional:
+  nombre de un agente del plan (defecto: el primer agente; es quien
+  cierra y firma el informe).
+- `presupuesto_bytes` opcional: entero positivo, bytes de arranque
+  por agente (brief+skills+SKILL/detail; tokens ~bytes/4). Si viene
+  en el plan es puerta en `validate` y en `launch`; sin el, el
+  defecto 32768 solo avisa en brief/registro.
+- `perfiles_dir` / `skills_dir` opcionales: override de la biblioteca
+  (ver arriba; relativos resuelven contra el directorio del plan).
+
+Agente: `name` obligatorio (seguro, <=64, unico). Opcionales: `role`
+(una linea; con `perfil` debe coincidir o se omite, el perfil manda),
+`perfil`, `skills`, `permisos` (estrecha los del perfil, nunca
+amplia; sin perfil en seguridad, es la via para escribir, arriba) y
+`sin_perfil_motivo` (una linea, <=200; obligatorio en seguridad sin
+perfil).
+
+Tarea: obligatorios `id` (seguro, <=64, unico), `agent` (del plan) y
+los cinco textos de una linea (<=8192) `dentro`, `fuera`, `contrato`,
+`evidencia`, `parada`. Opcionales: `kind` (matriz arriba; defecto
+`write`), `title` (una linea, <=4096), `files` (lista de rutas
+relativas a la zona, <=64; `write` exige zona), `depends` (lista de
+ids existentes, sin ciclos ni auto-dependencia; zonas de escritura
+solapadas exigen dependencia entre las tareas), `reviews` (exigido en
+`kind: review`: id de la tarea revisada, revisor != autor y `depends`
+transitivo hasta ella) y `meta` (objeto JSON, <=60000 bytes; p. ej.
+`{"phase0": true}` en crear, `{"zone": "..."}` en refactorizar).
+Exigencias por modo en `validate`: crear pide tarea `kind: phase0`
+(o `meta.phase0`); seguridad pide tareas `kind: scope` y
+`kind: review`. `launch` ademas toma un lock `<db>.launch-lock`
+(O_EXCL) durante todo el lanzamiento y nunca sobrescribe briefs ni
+db existentes: si un launch muere con `kill -9` y deja el lock
+huerfano, hay que borrarlo a mano tras comprobar que no hay otro
+launch vivo.

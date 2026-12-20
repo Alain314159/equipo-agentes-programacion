@@ -33,15 +33,29 @@ hagan falta según los frentes reales, nunca un número fijo.
   dependencias y alquiler con caducidad (`heartbeat`/`reclaim`),
   suscripciones por tema/archivo, eventos tipados y validados
   (`finding`, `claim`, `source`, `hypothesis`, `measurement`,
-  `mode-change`, `placement`, `redemption`, `protocol`…), veredicto
-  independiente (`verdict`, nadie se autoverifica), decisiones con
+  `mode-change`, `placement`, `redemption`, `protocol`, `phase0`,
+  `parity-result`, `delivery`, `approval` estructurada —scope
+  `deploy:<artefacto>` y similares, nunca prosa—, `incident`…),
+  puertas de cierre por modo (el evento exacto que exige cada
+  `close success` está en `detail/modo-<modo>.md`), veredicto
+  independiente entre agentes que usan la CLI (`verdict`), decisiones con
   compare-and-set
   (`publish --expect-version`), namespaces por problema, buzón con
   resumen (`inbox --digest`), contexto por diferencia
   (`context --delta`), controlador determinista (`next-actions`),
   reservas de zona, memoria de proyecto, espera bloqueante (`wait`),
-  vigilante (`watch`), métricas y coste (`report`, `cost`) y proceso
-  residente para muchos agentes (`serve --socket`, `batch`).
+  vigilante (`watch`), métricas y coste idempotente (`report`, `cost`
+  registra un incremento con `--idempotency-key`; `close` declara el
+  total), copia/restauración/integridad (`backup`, `restore --yes`,
+  `integrity`) y proceso residente para muchos agentes
+  (`serve --socket`, `batch`). **Identidad sin autenticación
+  (residual declarado)**: la pizarra es local y el nombre de agente es
+  una etiqueta, no una credencial; quien tenga shell con el mismo uid
+  puede actuar con cualquier nombre registrado. Las puertas de
+  líder/independencia/ack son integridad de proceso frente a agentes
+  que usan la CLI, no seguridad frente a un actor local decidido
+  (mitigaciones: `warning` al re-registrar/promover y `--by` en
+  `agent`/`agent-status`; detalle en `detail/pizarra.md`).
 - `scripts/enjambre.py` — el lanzador: plan JSON validado
   (`validate`: zonas de escritura disjuntas o con dependencia, revisor
   distinto del autor con `depends` transitivo hasta la tarea revisada,
@@ -97,7 +111,8 @@ python3 -m unittest discover -s tests   # comprobar que todo pasa
 
 El bloque siguiente es ejecutable tal cual desde la raíz del repo y
 termina en `close --outcome success` (exit 0). Fíjate en lo que la
-pizarra exige y no se puede saltar: el `lease_token` que devuelve
+pizarra exige a quien usa la CLI (integridad de proceso, no
+autenticación: ver identidad arriba): el `lease_token` que devuelve
 `claim` para cerrar cada tarea, un `test-result` verificado ligado a
 la tarea antes de su `done`, el `ack` de cada aviso importante, el
 coste registrado (o `--cost-unknown-reason` en el cierre) y el
@@ -131,7 +146,8 @@ $B publish implementador test-result "suite verde" --task implementa \
    --confidence verified \
    --meta "{\"command\":\"python3 -m unittest discover -s tests\",\"exit_code\":0,\"sha\":\"$SHA\"}"
 $B cost implementa --agent implementador \
-   --input-tokens 12000 --output-tokens 3000 --provider ejemplo
+   --input-tokens 12000 --output-tokens 3000 --provider ejemplo \
+   --idempotency-key implementa-final
 $B task-status implementa done --evidence "tests en verde" \
    --by implementador --lease-token "$TOKEN"
 $B next-actions
@@ -156,7 +172,12 @@ crear/estandar" --meta '{"from":"arreglar","to":"crear/estandar",
 "reason":"el frente resulto ser capacidad nueva, no un bug"}'`. Si un
 agente cae, su alquiler de tarea caduca a los 15 min sin latido y
 `reclaim [--by <agente>]` recupera todas las tareas con alquiler
-caducado (no una concreta). Con decenas de agentes, el coste es arrancar
+caducado; `reclaim --task <id>` recupera solo esa, sin tocar las
+demás. El `cost` de arriba registra un incremento con clave de
+idempotencia (repetir el mismo comando no cuenta dos veces; sin
+clave, un duplicado exacto en 120 s tampoco, salvo `--force`),
+mientras los tokens de `close` declaran el total del run. Con decenas
+de agentes, el coste es arrancar
 Python por comando: usa el proceso residente (`board.py --db <db> serve
 --socket <ruta>` y cliente `board.py --socket <ruta> <comando>`, sin
 `--db`: la db es la servida y el daemon lo rechaza) o `batch`.
@@ -247,6 +268,26 @@ python3 scripts/enjambre.py launch work/perfil/plan.json \
 grep -l "verificador-independiente" work/perfil/briefs/verificador.md
 ```
 
+Esquema del plan (resumen; la fuente canónica es
+`detail/brief.md`, «Esquema del plan»): objeto JSON con `objective`
+obligatorio (una línea), `agents` y `tasks` no vacías, y opcionales
+`mode` (defecto `crear`), `level` (defecto `estandar`), `acceptance`,
+`coordinator` (un agente del plan; defecto el primero),
+`presupuesto_bytes` (entero positivo: bytes de arranque por agente;
+explícito es puerta en `validate` y `launch`, el defecto 32768 solo
+avisa), `perfiles_dir` y `skills_dir`. Cada agente: `name`
+obligatorio y opcionales `role`, `perfil`, `skills`, `permisos`,
+`sin_perfil_motivo`. Cada tarea: `id`, `agent` y los textos
+`dentro`/`fuera`/`contrato`/`evidencia`/`parada` obligatorios, y
+opcionales `kind` (defecto `write`; alias `fix|edit|implement|code` =
+`write`, `verify` = `review`), `title`, `files`, `depends`, `reviews`
+(exigido en `kind: review`) y `meta`. Claves desconocidas se rechazan.
+Crear exige tarea `kind: phase0`; seguridad, tareas `kind: scope` y
+`kind: review`; exprés con equipo se rechaza. `launch` toma el lock
+`<db>.launch-lock` y nunca sobrescribe briefs/db: un lock huérfano
+tras `kill -9` se borra a mano tras comprobar que no hay otro launch
+vivo.
+
 Perfiles de agente en el plan: cada agente puede llevar `perfil`
 (nombre) y/o `skills` (nombres lógicos o rutas contenidas en las
 raíces de skills). La biblioteca vive dentro del repo:
@@ -295,15 +336,33 @@ perfil se rechaza salvo `sin_perfil_motivo` explícito (una línea, sin
 caracteres de control ni separadores Unicode de línea/párrafo
 U+2028/U+2029/U+0085, máximo 200 caracteres; `objective` y el
 `title` de tarea rechazan lo mismo),
-que queda registrado; `launch` persiste
+que queda registrado, y ese agente sin perfil y sin `permisos`
+declarados recibe solo-lectura por defecto (`write: []`, `exec: no`,
+`red: false`) con aviso: declarar `permisos` en el agente es la vía
+para que pueda escribir. La matriz kind→capacidades que aplica
+`validate` contra los permisos efectivos: escriben en su zona (debe
+caber en `permisos.write`) `write`/`docs`/`integration`/`deploy`/
+`campaign`/`phase0`; leen sin escribir en su zona
+`read`/`audit`/`review`/`scope`/`research`/`test`; exigen
+`exec >= lab` `test` e `integration` y `exec = si` `deploy`; exigen
+`red: true` `deploy` y `campaign`; `board: lectura` con tareas es
+error; y `fs` `solo-lectura`/`lab` solo escriben en `lab/**` e
+`informe/**`. `launch` persiste
 agent/kind/reviews/perfil/permisos en la pizarra, con los hashes
 sha256 de perfil, manifiesto y skills, y rechaza si un brief destino
 ya existe en `--out` (nunca sobrescribe ni borra briefs de un run
 anterior: `--out` nuevo por run, como la db). Límite honesto: esa
 puerta es validate+registro; la pizarra no puede impedir una
 escritura en el sistema de archivos de un agente con shell y el
-mismo uid — prevenirla exige frontera del sistema operativo
-(montaje solo-lectura, uid distinto o sandbox). Sin `perfil` ni
+mismo uid — prevenirla exige frontera del sistema operativo. Donde
+exista bubblewrap, el repo trae esa frontera:
+`enjambre.comando_solo_lectura(argv, escribibles=['lab','informe'])`
+envuelve el comando con la raíz en solo-lectura y solo esos
+directorios en escritura (sin red: si `--unshare-net` no funciona
+ahí falla cerrado salvo declaración explícita con aviso; nunca se
+simula un aislamiento que no existe). Solo protege
+los procesos lanzados envueltos; sin bubblewrap se declara, no se
+simula. Sin `perfil` ni
 `skills`, el brief es el genérico de siempre.
 
 Investigación profunda con protocolo pre-registrado (completo y antes

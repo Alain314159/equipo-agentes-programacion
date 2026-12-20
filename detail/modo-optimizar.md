@@ -15,3 +15,17 @@ como aviso). 1 escritor en el bucle; lectura de perfiles en paralelo si;
 prototipos rivales medidos en serie, nunca benchmarks simultaneos.
 En VM/CI compartidos solo reclamar ganancias grandes o metricas
 deterministas (bytes, consultas); pocos % no son demostrables ahi.
+
+**Puerta de cierre en codigo**: `done` de la tarea y `close --outcome
+success` exigen un par `measurement` baseline/after valido (check
+`baseline_y_after`), y para `done` las mediciones van ligadas a ESA
+tarea (`--task <id>`), no globales. Formato:
+`publish <autor> measurement "..." --task <id> --meta
+'{"metric":"<m>","unit":"<u>","value":<n>,"phase":"baseline|aa|after","direction":"lower|higher","dispersion":<n opcional>}'`.
+Misma metrica/unidad/direccion en todo el par, >=3 baselines (o
+`meta.baseline_exception` con texto real en una medicion), `after`
+posterior a los baselines y mejor que la media baseline mas alla de
+la dispersion (la mayor declarada en baseline/aa). Cada intento se
+registra ademas como `attempt` con `meta.change` y
+`meta.verdict` `keep|revert` (registro de intentos; la puerta que
+bloquea es el par de mediciones).

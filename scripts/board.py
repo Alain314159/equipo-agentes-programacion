@@ -178,6 +178,9 @@ INDEXES = [
     ("idx_events_supersedes",
      "CREATE INDEX IF NOT EXISTS idx_events_supersedes"
      " ON events(supersedes) WHERE supersedes IS NOT NULL"),
+    ("idx_events_run_type_seq",
+     "CREATE INDEX IF NOT EXISTS idx_events_run_type_seq"
+     " ON events(run_id, type, seq)"),
     ("idx_events_finding_locnull",
      "CREATE INDEX IF NOT EXISTS idx_events_finding_locnull"
      " ON events(type) WHERE type='finding' AND location_norm IS NULL"),
@@ -230,7 +233,6 @@ MAX_TOKENS = 10 ** 15
 # de cualquier run real y muy por debajo del overflow int64.
 MAX_TOTAL_TOKENS = 2 ** 53
 MAX_COST_WORD_CHARS = 128
-MAX_RESERVE_PATTERNS = 256
 MAX_USD = 10 ** 9
 MAX_META_BYTES = 65536
 MAX_META_DEPTH = 32
@@ -258,7 +260,10 @@ MAX_RESERVATIONS_PER_AGENT = 256
 MAX_REMEMBER_CHARS = 2000
 MAX_MEMORY_BYTES = 1048576
 BOARD_STATE_CAPS = {"decisions": 50, "open_questions": 100,
-                    "unacked": 200, "recent_events": 30}
+                    "unacked": 200, "recent_events": 30,
+                    "tasks": 500, "agents": 500,
+                    "reservations": 500, "blockers": 20}
+MAX_NEXT_ACTIONS_PER_TYPE = 100
 MAX_AGENT_NAME_CHARS = 64
 MAX_ROLE_CHARS = 64
 MAX_WAIT_SECONDS = 86400
@@ -614,7 +619,7 @@ _CONFUSABLES.update({
     "ᚥ": "e", "ᚫ": "a", "ᚬ": "o", "ᚭ": "a", "ᚮ": "o", "ᚯ": "o",
     "ᚰ": "o", "ᚴ": "k", "ᚵ": "g", "ᚶ": "g", "ᚸ": "g", "ᚻ": "h",
     "ᚼ": "h", "ᚽ": "h", "ᚿ": "n", "ᛀ": "n", "ᛂ": "e", "ᛄ": "j",
-    "ᛅ": "a", "ᛆ": "a", "ᛈ": "p", "ᛉ": "z", "ᛊ": "s", "ᛌ": "s",
+    "ᛅ": "a", "ᛆ": "a", "ᛊ": "s", "ᛌ": "s",
     "ᛍ": "c", "ᛎ": "z", "ᛐ": "t", "ᛑ": "d", "ᛓ": "b", "ᛔ": "p",
     "ᛕ": "p", "ᛘ": "m", "ᛙ": "m", "ᛛ": "l", "ᛝ": "n", "ᛡ": "i",
     "ᛢ": "k", "ᛣ": "k", "ᛤ": "k", "ᛥ": "s", "ᛦ": "r", "ᛧ": "x",
@@ -795,27 +800,44 @@ def _norm_word(s):
 # verdict/retest/PoC/answer, autoria de cadena, rol lider
 # (Iider/ƚider no es lider) y supersede de autor. Ahi un alias
 # registrado distinto sigue sin contar como otro agente.
-def norm_agent(name):
-    """Identidad exacta normalizada: invisibles fuera, acentos
-    plegados (ñ conservada), casefold, espacios colapsados.
-    'ÁNA', 'ana' y 'ana<ZW>' resuelven al mismo agente; 'ana.',
-    'a-na', '4na', 'аna' (cirilica) y 'z03' son otros agentes."""
+@functools.lru_cache(maxsize=8192)
+def _norm_agent_cached(name):
     t = _strip_format(name)
     t = _fold_accents(t, keep_enye=True)
     return " ".join(t.split())
 
 
+def norm_agent(name):
+    """Identidad exacta normalizada: invisibles fuera, acentos
+    plegados (ñ conservada), casefold, espacios colapsados.
+    'ÁNA', 'ana' y 'ana<ZW>' resuelven al mismo agente; 'ana.',
+    'a-na', '4na', 'аna' (cirilica) y 'z03' son otros agentes.
+    Cacheada (513): next-actions/stuck la llamaban x2 por evento."""
+    name = str(name or "")
+    return _norm_agent_cached(name) if len(name) <= 512 else \
+        " ".join(_fold_accents(_strip_format(name),
+                               keep_enye=True).split())
+
+
 # Pre-mapeo anti-alias: glifos que el esqueleto general lee de
 # otra forma (ʌ->v) pero como nombre se leen a/l.
-_ALIAS_PRE = {"ᶏ": "a", "ʌ": "a", "ꮁ": "l", "Ꮁ": "l", "æ": "a",
-              "Æ": "a", "œ": "o", "Œ": "o"}
+_ALIAS_PRE = {"ᶏ": "a", "ʌ": "a", "ꮁ": "l", "Ꮁ": "l", "æ": "ae",
+              "Æ": "ae", "œ": "oe", "Œ": "oe"}
 # Leet ambiguo por clases: 3 puede ser e o i (l3der y lid3r son
 # lider), 1 es i/l, 6 es b/g, 9 es g/q. La i/l literal tambien
 # es una clase (Iider = lider); la e literal no se pliega con
 # i/l (lina != lena, beto != bito).
 _ALIAS_LEET = {"0": "o", "1": "il", "2": "z", "3": "ei", "4": "a",
                "5": "s", "6": "bg", "7": "t", "8": "b", "9": "gq"}
-_ALIAS_SYMBOLS = {"@": "a", "$": "s", "|": "il", "!": "il", "+": "t"}
+# Simbolos que se leen como letra (493): moneda/copyright no se
+# descartan (€va=eva, £ider=lider, ©lara=clara); el resto de
+# simbolos no-ASCII (categoria S*) es comodin fail-closed en
+# _alias_units, como las letras fuera de tabla.
+_ALIAS_SYMBOLS = {"@": "a", "$": "s", "|": "il", "!": "il", "+": "t",
+                  "€": "e", "£": "l", "¢": "c", "¥": "y",
+                  "©": "c", "®": "r", "§": "s", "₿": "b",
+                  "₽": "p", "₹": "r", "₩": "w", "₺": "t",
+                  "₸": "t", "¶": "p", "†": "t"}
 
 
 def _alias_units(name):
@@ -837,7 +859,9 @@ def _alias_units(name):
         if c.isdigit() and not c.isascii():
             d = unicodedata.digit(c, None)
             c = str(d) if d is not None else c
-        if c.isalnum() or c in _ALIAS_SYMBOLS:
+        if c.isalnum() or c in _ALIAS_SYMBOLS or (
+                not c.isascii()
+                and unicodedata.category(c).startswith("S")):
             chars.append(c)
     trailing = 0
     while trailing < len(chars) and chars[-1 - trailing].isdigit():
@@ -853,6 +877,13 @@ def _alias_units(name):
                 tokens.append(frozenset(_ALIAS_LEET.get(c, c)))
         elif c in _ALIAS_SYMBOLS:
             tokens.append(frozenset(_ALIAS_SYMBOLS[c]))
+        elif not c.isascii() \
+                and unicodedata.category(c).startswith("S"):
+            # Simbolo no-ASCII sin lectura conocida (¤, ™, ⌘...):
+            # comodin, no separador: sustituir una letra por el
+            # simbolo no acorta el esqueleto ni da independencia.
+            tokens.append(frozenset(
+                "abcdefghijklmnopqrstuvwxyzñ"))
         elif c in "il":
             tokens.append(frozenset("il"))
         elif not c.isascii() and c != "ñ" \
@@ -1933,13 +1964,14 @@ def patterns_overlap(p1, p2):
     return False
 
 
+@functools.lru_cache(maxsize=8192)
 def _literal_segments(pattern):
     segs = []
     for seg in norm_path(pattern).split("/"):
         if _has_glob(seg):
             break
         segs.append(seg)
-    return segs
+    return tuple(segs)
 
 
 def _patterns_may_overlap(p1, p2):
@@ -1968,13 +2000,19 @@ def _cols(db, table):
 def _superseded_by_vigente(db, run_id=None):
     """Seqs superados por un evento vigente (no rechazado). Si el
     superseding se rechaza, el original resucita: deja de estar aqui."""
+    # UNION de dos seeks (run_id=? / IS NULL) en vez de OR, que
+    # escaneaba el run entero (514); el indice parcial de
+    # supersedes acota a eventos que superan a otro.
+    if run_id is None:
+        q = ("SELECT supersedes FROM events"
+             " WHERE supersedes IS NOT NULL AND status<>'rejected'")
+        return {r[0] for r in db.execute(q)}
     q = ("SELECT supersedes FROM events WHERE supersedes IS NOT NULL"
-         " AND status<>'rejected'")
-    params = ()
-    if run_id is not None:
-        q += " AND (run_id IS NULL OR run_id=?)"
-        params = (run_id,)
-    return {r[0] for r in db.execute(q, params)}
+         " AND status<>'rejected' AND run_id=?"
+         " UNION SELECT supersedes FROM events"
+         " WHERE supersedes IS NOT NULL AND status<>'rejected'"
+         " AND run_id IS NULL")
+    return {r[0] for r in db.execute(q, (run_id,))}
 
 
 def _subscriptions(db):
@@ -2289,13 +2327,76 @@ def _index_semantics(db, table, name, unique, partial):
     return (table, bool(unique), tuple(cols), bool(partial), tuple(shape))
 
 
+def _norm_dflt(value):
+    """DEFAULT normalizado para la huella (436): parentesis y
+    formato numerico no son semantica; 'verified' si lo es."""
+    if value is None:
+        return None
+    v = str(value).strip()
+    while len(v) >= 2 and v[0] == "(" and v[-1] == ")":
+        depth = 0
+        wraps = True
+        for i, c in enumerate(v):
+            depth += (c == "(") - (c == ")")
+            if depth == 0 and i < len(v) - 1:
+                wraps = False
+                break
+        if not wraps:
+            break
+        v = v[1:-1].strip()
+    if re.fullmatch(r"[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?", v):
+        return repr(float(v))
+    if v.upper() in ("NULL",):
+        return None
+    if v.upper() in ("TRUE", "FALSE"):
+        return "1.0" if v.upper() == "TRUE" else "0.0"
+    if re.fullmatch(r"[A-Za-z_]+", v):
+        return v.upper()
+    return v
+
+
+def _check_exprs(sql):
+    """Expresiones CHECK de un CREATE TABLE, normalizadas."""
+    out = []
+    text = sql or ""
+    for m in re.finditer(r"\bCHECK\s*\(", text, re.IGNORECASE):
+        i = m.end()
+        depth, j = 1, i
+        while j < len(text) and depth:
+            depth += (text[j] == "(") - (text[j] == ")")
+            j += 1
+        expr = text[i:j - 1] if depth == 0 else text[i:]
+        expr = re.sub(r"\s+", "", expr).casefold()
+        expr = expr.replace('"', "").replace("`", "") \
+            .replace("[", "").replace("]", "")
+        out.append(expr)
+    return out
+
+
+def _migration_col_variants():
+    """(notnull, default) legitimos de columnas anadidas por
+    ALTER en pizarras legadas: difieren del CREATE actual en
+    columnas NOT NULL sin default (usage.ts DEFAULT '' al
+    migrar) y la huella no debe declararlas envenenadas."""
+    variants = {}
+    for table, col, ddl in MIGRATION_COLUMNS:
+        m = re.search(r"\bDEFAULT\s+(.+)$", ddl, re.IGNORECASE)
+        variants.setdefault((table, col), set()).add((
+            1 if re.search(r"\bNOT\s+NULL\b", ddl,
+                           re.IGNORECASE) else 0,
+            _norm_dflt(m.group(1)) if m else None))
+    return variants
+
+
 def _expected_schema():
     """Huella semantica esperada derivada de SCHEMA+INDEXES.
 
     No se compara el sql literal de las tablas: una pizarra migrada
     con ALTER ADD COLUMN tiene otro orden/texto que una recien
     creada y es igual de valida. Se comparan objetos, columnas
-    (nombre/tipo/pk/oculta), FK e indices (tabla/unique/columnas)."""
+    (nombre/tipo/pk/oculta/NOT NULL/DEFAULT, con variantes de
+    migracion legada), CHECK/COLLATE del CREATE, FK con sus
+    acciones e indices (tabla/unique/columnas)."""
     global _EXPECTED_SCHEMA
     if _EXPECTED_SCHEMA is None:
         mem = sqlite3.connect(":memory:")
@@ -2305,13 +2406,18 @@ def _expected_schema():
                 mem.execute(ddl)
             tables = {}
             for t in SCHEMA_TABLES:
-                cols = {r[1]: ((r[2] or "").upper(), r[5], r[6])
+                cols = {r[1]: ((r[2] or "").upper(), r[5], r[6],
+                               r[3], _norm_dflt(r[4]))
                         for r in mem.execute(f"PRAGMA table_xinfo({t})")}
-                fks = {(r[3], r[2], r[4]) for r in
+                fks = {(r[3], r[2], r[4]): (r[5], r[6], r[7]) for r in
                        mem.execute(f"PRAGMA foreign_key_list({t})")}
+                sql = mem.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table'"
+                    " AND name=?", (t,)).fetchone()[0]
                 wr = [r[4] for r in mem.execute("PRAGMA table_list")
                       if r[1] == t][0]
-                tables[t] = {"cols": cols, "fks": fks, "wr": wr}
+                tables[t] = {"cols": cols, "fks": fks, "wr": wr,
+                             "checks": set(_check_exprs(sql))}
             indexes = {}
             for t in SCHEMA_TABLES:
                 for r in mem.execute(f"PRAGMA index_list({t})"):
@@ -2327,7 +2433,11 @@ def _expected_schema():
 def _schema_problems(db):
     """Objetos/definiciones fuera de la huella: tablas/vistas/
     triggers/indices extra, indice unico degradado (o definicion
-    distinta), columnas extra/ocultas/de otro tipo y FK ajenas.
+    distinta), columnas extra/ocultas/de otro tipo/NOT NULL o
+    DEFAULT distintos, CHECK/COLLATE ajenos, UNIQUE de columna
+    y FK ajenas o con acciones distintas (436). CHECK esperado
+    ausente y FK ausente en columna migrada son legado declarado:
+    no se marcan; lo que se marca es la semantica anadida.
     missing_indexes se lista aparte: es hueco migrable (se recrea
     al abrir RW), no envenenamiento. Un indice no unico legado con
     columnas prefijo del actual (idx_events_type historico) vale."""
@@ -2368,6 +2478,9 @@ def _schema_problems(db):
     problems["missing_indexes"] = sorted(
         set(exp["indexes"]) - present_indexes)
     wr_map = {r[1]: r[4] for r in db.execute("PRAGMA table_list")}
+    variants = _migration_col_variants()
+    table_sql = {r[0]: r[1] for r in db.execute(
+        "SELECT name,sql FROM sqlite_master WHERE type='table'")}
     for t in sorted(SCHEMA_TABLES & tables):
         want = exp["tables"][t]
         extra = []
@@ -2375,11 +2488,28 @@ def _schema_problems(db):
             col, typ, pk, hidden = r[1], (r[2] or "").upper(), r[5], r[6]
             if col not in want["cols"]:
                 extra.append(col)
-            elif hidden or typ != want["cols"][col][0] \
-                    or pk != want["cols"][col][1]:
+                continue
+            w = want["cols"][col]
+            nd = (r[3], _norm_dflt(r[4]))
+            if hidden or typ != w[0] or pk != w[1] or (
+                    nd != (w[3], w[4])
+                    and nd not in variants.get((t, col), set())):
                 problems["bad_objects"].append(f"column:{t}.{col}")
         if extra:
             problems["extra_columns"][t] = sorted(extra)
+        for expr in _check_exprs(table_sql.get(t)):
+            if expr not in want["checks"]:
+                problems["bad_objects"].append(
+                    f"check:{t}:{expr[:80]}")
+        for m in re.finditer(
+                r"\bCOLLATE\s+[\"\[\'`]?(\w+)",
+                table_sql.get(t) or "", re.IGNORECASE):
+            if m.group(1).upper() != "BINARY":
+                problems["bad_objects"].append(
+                    f"collate:{t}:{m.group(1).upper()}")
+        for r in db.execute(f"PRAGMA index_list({t})"):
+            if r[3] == "u":  # UNIQUE de columna/tabla: no hay ninguno
+                problems["bad_objects"].append(f"unique:{t}:{r[1]}")
         if wr_map.get(t, 0) != want["wr"]:
             problems["bad_objects"].append(f"table:{t}")
         for r in db.execute(f"PRAGMA foreign_key_list({t})"):
@@ -2388,9 +2518,14 @@ def _schema_problems(db):
                 pks = [c for c, v in exp["tables"][r[2]]["cols"].items()
                        if v[1] == 1]
                 to = pks[0] if len(pks) == 1 else None
-            if (r[3], r[2], to) not in want["fks"]:
+            key = (r[3], r[2], to)
+            if key not in want["fks"]:
                 problems["bad_objects"].append(
                     f"fk:{t}.{r[3]}->{r[2]}.{to}")
+            elif (r[5], r[6], r[7]) != want["fks"][key]:
+                problems["bad_objects"].append(
+                    f"fk:{t}.{r[3]}->{r[2]}.{to}:"
+                    f"{r[5]}/{r[6]}/{r[7]}")
     problems["extra_objects"].sort()
     problems["bad_objects"].sort()
     return problems
@@ -2732,6 +2867,22 @@ def _validate_board(db, path, strict):
                 " silencio: restaura un backup integro")
 
 
+def _require_regular_file(path, what):
+    """438: fifo/dispositivo/socket como db o backup cuelga la
+    apertura sqlite sin timeout util; se rechaza por tipo antes
+    de abrir. Symlink a regular vale; enlace colgante no existe
+    todavia y lo trata el flujo de ausente."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if not _stat.S_ISREG(st.st_mode):
+        raise SystemExit(
+            f"{what} no es un archivo regular: {path} "
+            "(fifo/dispositivo/socket no es una pizarra)")
+    return True
+
+
 def connect(path, allow_create=False, read_only=False,
             allow_memory=False):
     """Abre la pizarra. Una db borrada/vaciada NO renace en silencio;
@@ -2752,6 +2903,7 @@ def connect(path, allow_create=False, read_only=False,
     if path != ":memory:":
         if os.path.isdir(path):
             raise SystemExit(f"la ruta de pizarra es un directorio: {path}")
+        _require_regular_file(path, "la ruta de pizarra")
         exists = os.path.exists(path)
         empty = exists and os.path.getsize(path) == 0
         marker = os.path.exists(_marker_path(path))
@@ -4266,14 +4418,25 @@ def _current_events(db, where="", params=()):
 
 
 def _vigente_events(db, type_=None, superseded=None):
-    """Eventos del run vigente, no rechazados ni superados."""
+    """Eventos del run vigente, no rechazados ni superados.
+    Sin superseded explicito: anti-join SQL por tipo (indice
+    run/type/seq), sin escanear el run ni cargar superados
+    en cada llamada (513/514: next-actions lo llamaba 14 veces)."""
+    if superseded is None:
+        run = current_run(db)
+        rid = run["run_id"] if run else None
+        where, params = _vigente_where(rid)
+        if type_:
+            where += " AND e.type=?"
+            params = (*params, type_)
+        return db.execute(
+            f"SELECT e.* FROM events e WHERE {where} ORDER BY e.seq",
+            params).fetchall()
     where = "status<>'rejected'"
     params = ()
     if type_:
         where += " AND type=?"
         params = (type_,)
-    if superseded is None:
-        superseded = _superseded_seqs(db)
     return [e for e in _current_events(db, where, params)
             if e["seq"] not in superseded]
 
@@ -5462,7 +5625,8 @@ def _identity_change_gate(db, by, target, promoting, changing):
             " --by de ese lider (no auto-promocion)")
     if changing and not same and not is_lead(actor):
         raise SystemExit(
-            "cambiar rol/estado de otro agente exige --by lider")
+            "cambiar rol/estado/suscripciones de otro agente"
+            " exige --by lider")
     return actor
 
 
@@ -5527,31 +5691,6 @@ def cmd_agent(db, a):
                 " nombre exacto registrado para re-registrarlo o"
                 " elige otro nombre; no se sobrescribe en silencio")
         name = existing["name"] if existing else a.name.strip()
-        # Re-registro/promocion visibles (identidad sin credencial):
-        # cambiar el rol/estado de un agente existente o nacer/
-        # pasar a lider habiendo otro lider nunca es silencioso.
-        new_is_lead = is_lead({"name": name, "role": a.role})
-        was_lead = bool(existing and is_lead(existing))
-        promoting = new_is_lead and not was_lead
-        changing = bool(existing and (
-            _norm_word(existing["role"] or "") != _norm_word(a.role)
-            or existing["status"] != a.status))
-        _identity_change_gate(db, getattr(a, "by", None), name,
-                              promoting, changing)
-        if changing:
-            warnings.append(
-                f"re-registro de {name}: rol/estado cambia"
-                f" ({existing['role']}/{existing['status']} ->"
-                f" {a.role}/{a.status}) sin credencial de"
-                " identidad; si no lo pidio el coordinador,"
-                " revisalo")
-        if promoting and any(
-                norm_agent(r["name"]) != norm_agent(name)
-                and is_lead(r)
-                for r in db.execute("SELECT * FROM agents")):
-            warnings.append(
-                f"{name} pasa a lider habiendo ya otro lider"
-                " registrado (identidad local sin credencial)")
         # Sin --topics/--files en re-registro: conservar, no borrar
         # en silencio. Limpiar es explicito: --clear-topics /
         # --clear-files (con --topics/--files nuevos manda lo nuevo).
@@ -5570,6 +5709,39 @@ def cmd_agent(db, a):
                 ([] if clear_files or not existing
                  else jlist(existing["files"]))
             kept = False
+        # Re-registro/promocion visibles (identidad sin credencial):
+        # cambiar rol/estado O suscripciones (494: quitarle el
+        # topic a otro con el mismo rol era silencioso) de un
+        # agente existente, o nacer/pasar a lider habiendo otro
+        # lider, nunca es silencioso; con --by ajeno exige lider.
+        new_is_lead = is_lead({"name": name, "role": a.role})
+        was_lead = bool(existing and is_lead(existing))
+        promoting = new_is_lead and not was_lead
+        subs_change = bool(existing and (
+            set(norm_topics(jlist(existing["topics"]))) != set(topics)
+            or set(norm_files(jlist(existing["files"])))
+            != set(files)))
+        changing = bool(existing and (
+            _norm_word(existing["role"] or "") != _norm_word(a.role)
+            or existing["status"] != a.status or subs_change))
+        _identity_change_gate(db, getattr(a, "by", None), name,
+                              promoting, changing)
+        if changing:
+            warnings.append(
+                f"re-registro de {name}: rol/estado/suscripciones"
+                f" cambia ({existing['role']}/{existing['status']}"
+                f" topics={jlist(existing['topics'])}"
+                f" files={jlist(existing['files'])} ->"
+                f" {a.role}/{a.status} topics={topics}"
+                f" files={files}) sin credencial de identidad;"
+                " si no lo pidio el coordinador, revisalo")
+        if promoting and any(
+                norm_agent(r["name"]) != norm_agent(name)
+                and is_lead(r)
+                for r in db.execute("SELECT * FROM agents")):
+            warnings.append(
+                f"{name} pasa a lider habiendo ya otro lider"
+                " registrado (identidad local sin credencial)")
         db.execute(
             "INSERT INTO agents(name,role,topics,files,status,"
             "heartbeat_at,created_at) VALUES(?,?,?,?,?,?,?)"
@@ -5713,7 +5885,9 @@ def cmd_heartbeat(db, a):
             if not live:
                 db.execute("UPDATE agents SET heartbeat_at=? WHERE name=?",
                            (now(), name))
-    result = {"ok": not (a.token and expired and not renewed),
+    # 498: sin token y con tarea viva no se renovo nada: ok=false,
+    # no exito falso para scripts que solo miran ok.
+    result = {"ok": bool(renewed) or (not a.token and not live),
               "leases_renewed": renewed,
               "reservations_renewed": reservations,
               "expired_tasks": expired, "run_id": run["run_id"]}
@@ -5929,6 +6103,7 @@ def cmd_claim(db, a):
                            "heartbeat_at=? WHERE name=?", (now(), agent))
                 backfilled = _backfill_deliveries(db, only_agent=agent)
                 out({"ok": True, "task": a.task, "owner": agent,
+                     "status": status,
                      "lease_token": token,
                      "lease_expires_at": lease_until(),
                      "released_reservations": released,
@@ -5940,17 +6115,23 @@ def cmd_claim(db, a):
         token = new_token()
         released = _release_task_reservations(db, owner, a.task) \
             if owner and norm_agent(owner) != norm_agent(agent) else 0
+        # 496: claim con lease caducado preserva blocked/review
+        # como reclaim; solo pending/failed pasan a running.
+        new_status = status if status in ("blocked", "review") \
+            else "running"
         cur = db.execute(
-            "UPDATE tasks SET owner=?,status='running',started_at=?,"
+            "UPDATE tasks SET owner=?,status=?,started_at=?,"
             "lease_expires_at=?,lease_token=?,finished_at=NULL"
             " WHERE id=? AND status=?",
-            (agent, now(), lease_until(), token, a.task, status))
+            (agent, new_status, now(), lease_until(), token,
+             a.task, status))
         if not cur.rowcount:
             raise SystemExit(f"tarea {a.task} cambio durante el claim")
         db.execute("UPDATE agents SET status='active',heartbeat_at=?"
                    " WHERE name=?", (now(), agent))
         backfilled = _backfill_deliveries(db, only_agent=agent)
     out({"ok": True, "task": a.task, "owner": agent,
+         "status": new_status,
          "lease_token": token, "lease_expires_at": lease_until(),
          "released_reservations": released, "backfilled": backfilled})
 
@@ -6685,10 +6866,18 @@ def cmd_ack_all(db, a):
             % ",".join("?" * len(severities)),
             (now(), a.impact, agent, a.impact, run["run_id"],
              *severities))
+        # 497: pending es el estado DESPUES, no el resto previo:
+        # bloqueado sigue pendiente (tambien el recien ackado
+        # como bloqueado y el bloqueado important sin incluir).
+        pending = {r["severity"]: r["c"] for r in db.execute(
+            "SELECT e.severity, COUNT(*) c FROM deliveries d"
+            " JOIN events e ON e.seq=d.event_seq WHERE d.recipient=?"
+            " AND " + PENDING_ACK_SQL + " AND e.run_id=?"
+            " AND e.status<>'rejected' GROUP BY e.severity",
+            (agent, run["run_id"]))}
     out({"ok": True, "acked": cur.rowcount,
          "acked_by_severity": {s: counts.get(s, 0) for s in severities},
-         "pending_by_severity": {s: counts.get(s, 0)
-                                 for s in counts if s not in severities}})
+         "pending_by_severity": pending})
 
 
 def cmd_reserve(db, a):
@@ -6755,17 +6944,41 @@ def cmd_reserve(db, a):
                     f" {mine['task_id']}: no se mueve a"
                     f" {task_id or 'sin tarea'} en silencio;"
                     " release primero si de verdad cambia")
-        conflicts = []
+        # 519: indice por primer segmento literal bajo el lock.
+        # Solo pueden solapar reservas con el mismo primer
+        # segmento literal o sin segmento literal (glob inicial);
+        # el resto ni se compara (antes 128 x todas las ajenas
+        # con _overlap por par dentro de write_txn).
+        by_first, wild, all_rows = {}, [], []
         for row in db.execute("SELECT * FROM reservations WHERE owner<>?",
                               (agent,)):
             if norm_agent(row["owner"]) == norm_agent(agent):
                 continue
-            if any(_overlap(row["pattern"], p) for p in patterns):
-                conflicts.append({"pattern": row["pattern"],
-                                  "owner": row["owner"],
-                                  "expires_at": row["expires_at"]})
+            all_rows.append(row)
+            segs = _literal_segments(row["pattern"])
+            if segs:
+                by_first.setdefault(segs[0], []).append(row)
+            else:
+                wild.append(row)
+        conflicts, seen_conf = [], set()
+        for p in patterns:
+            segs = _literal_segments(p)
+            candidates = (wild + by_first.get(segs[0], [])) \
+                if segs else all_rows
+            for row in candidates:
+                key = (row["pattern"], row["owner"])
+                if key in seen_conf:
+                    continue
+                if _overlap(row["pattern"], p):
+                    seen_conf.add(key)
+                    conflicts.append({"pattern": row["pattern"],
+                                      "owner": row["owner"],
+                                      "expires_at": row["expires_at"]})
         if conflicts:
-            raise SystemExit(f"conflicto de reserva: {conflicts}")
+            raise SystemExit(
+                f"conflicto de reserva: {conflicts[:20]}"
+                + (f" (+{len(conflicts) - 20} mas)"
+                   if len(conflicts) > 20 else ""))
         for p in patterns:
             db.execute(
                 "INSERT INTO reservations(pattern,owner,created_at,"
@@ -6780,13 +6993,66 @@ def cmd_reserve(db, a):
 
 
 def cmd_release(db, a):
+    """495: liberar reservas ligadas a tarea VIVA exige fencing
+    (--lease-token de esa tarea) o --by lider ajeno; por nombre y sin
+    agente activo ya no se liberan reservas ajenas en silencio.
+    Reservas sin tarea o de tarea no viva/caducada: agente activo
+    (o limpieza por lider con --by)."""
     run = require_open_run(db, "release")
     agent = canon_agent(db, a.agent)
     task_id = None
     if a.task:
-        # Typo de tarea != exito con released:0 (z13 F5).
         task_id = require_task_run(db, a.task, run)["id"]
     with write_txn(db):
+        run = require_open_run(db, "release")
+        if task_id:
+            task_id = require_task_run(db, task_id, run)["id"]
+        by = getattr(a, "by", None)
+        lead_by = False
+        if by:
+            by_row = require_active_agent(db, by, "actor")
+            lead_by = is_lead(by_row) and \
+                norm_agent(by_row["name"]) != norm_agent(agent)
+            if norm_agent(by_row["name"]) != norm_agent(agent) \
+                    and not lead_by:
+                raise SystemExit(
+                    "release de reservas de otro agente exige"
+                    " --by lider")
+        agent_row = require_agent(db, agent)
+        if agent_row["status"] != "active" and not lead_by:
+            raise SystemExit(
+                f"release: {agent} esta {agent_row['status']}:"
+                " no libera reservas; reactivalo o usa --by lider")
+        if task_id:
+            rows = db.execute(
+                "SELECT * FROM reservations WHERE owner=?"
+                " AND task_id=?", (agent, task_id)).fetchall()
+        else:
+            rows = db.execute(
+                "SELECT * FROM reservations WHERE owner=?",
+                (agent,)).fetchall()
+        live_tasks = {}
+        for r in rows:
+            if not r["task_id"] or r["task_id"] in live_tasks:
+                continue
+            t = db.execute("SELECT * FROM tasks WHERE id=?",
+                           (r["task_id"],)).fetchone()
+            if t and t["status"] in ("running", "blocked", "review") \
+                    and norm_agent(t["owner"] or "") \
+                    == norm_agent(agent) \
+                    and not (t["lease_expires_at"]
+                             and t["lease_expires_at"] < now()):
+                live_tasks[r["task_id"]] = t
+        if live_tasks and not lead_by:
+            token = getattr(a, "lease_token", None)
+            if not token or any(
+                    token != t["lease_token"]
+                    for t in live_tasks.values()):
+                raise SystemExit(
+                    "release de reservas de tarea viva"
+                    f" {sorted(live_tasks)} exige --lease-token"
+                    " vigente de la tarea (o --by lider);"
+                    " libera por --task con su token")
         if task_id:
             cur = db.execute(
                 "DELETE FROM reservations WHERE owner=? AND task_id=?",
@@ -6819,37 +7085,95 @@ def _public_event(e):
     return d
 
 
+def _vigente_where(rid):
+    """Anti-join de superados (514): vigente = no rechazado y sin
+    superseding vigente del run (o legado sin run), sin cargar
+    el conjunto de superados ni escanear el run por tipo."""
+    if rid is None:
+        return ("e.run_id IS NULL AND e.status<>'rejected'"
+                " AND NOT EXISTS (SELECT 1 FROM events s"
+                " WHERE s.supersedes=e.seq"
+                " AND s.status<>'rejected')", ())
+    return ("e.run_id=? AND e.status<>'rejected'"
+            " AND NOT EXISTS (SELECT 1 FROM events s"
+            " WHERE s.supersedes=e.seq"
+            " AND s.status<>'rejected'"
+            " AND (s.run_id=? OR s.run_id IS NULL))", (rid, rid))
+
+
+def _vigente_tail(db, rid, type_, cap):
+    where, params = _vigente_where(rid)
+    rows = db.execute(
+        f"SELECT e.* FROM events e WHERE {where}"
+        " AND e.type=? ORDER BY e.seq DESC LIMIT ?",
+        (*params, type_, cap)).fetchall()
+    return list(reversed(rows))
+
+
+def _vigente_count(db, rid, type_):
+    where, params = _vigente_where(rid)
+    return db.execute(
+        f"SELECT COUNT(*) FROM events e WHERE {where}"
+        " AND e.type=?", (*params, type_)).fetchone()[0]
+
+
 def board_state(db):
-    """Estado acotado: superseded se calcula una vez, recientes con
-    LIMIT en SQL, preguntas abiertas con respuestas agrupadas en
-    una consulta, listas con tope + conteos totales, y eventos sin
-    meta interna (_board) ni namespace."""
+    """Estado acotado en SQL (514), no solo en la salida: tasks/
+    agents/reservations con LIMIT + conteo total, decisions/
+    blockers cola vigente por anti-join con LIMIT, preguntas
+    abiertas en columnas ligeras y solo la cola completa.
+    Eventos sin meta interna (_board) ni namespace."""
     run = current_run(db)
     rid = run["run_id"] if run else None
-    superseded = _superseded_seqs(db)
     tasks = []
-    for r in db.execute("SELECT * FROM tasks WHERE run_id=? ORDER BY id",
-                        (rid,)):
+    for r in db.execute(
+            "SELECT * FROM tasks WHERE run_id=? ORDER BY id LIMIT ?",
+            (rid, BOARD_STATE_CAPS["tasks"])):
         d = dict(r)
         d.pop("lease_token", None)
         d.pop("namespace", None)
         tasks.append(d)
+    tasks_total = db.execute(
+        "SELECT COUNT(*) FROM tasks WHERE run_id=?",
+        (rid,)).fetchone()[0]
     reservations = [dict(r) for r in db.execute(
         "SELECT * FROM reservations WHERE expires_at IS NULL"
-        " OR expires_at>=? ORDER BY owner,pattern LIMIT 500", (now(),))]
-    decisions = _vigente_events(db, "decision", superseded)
-    questions = _vigente_events(db, "question", superseded)
+        " OR expires_at>=? ORDER BY owner,pattern LIMIT ?",
+        (now(), BOARD_STATE_CAPS["reservations"]))]
+    reservations_total = db.execute(
+        "SELECT COUNT(*) FROM reservations WHERE expires_at IS NULL"
+        " OR expires_at>=?", (now(),)).fetchone()[0]
+    decisions = _vigente_tail(db, rid, "decision",
+                              BOARD_STATE_CAPS["decisions"])
+    decisions_total = _vigente_count(db, rid, "decision")
+    blockers = _vigente_tail(db, rid, "blocker",
+                             BOARD_STATE_CAPS["blockers"])
+    blockers_total = _vigente_count(db, rid, "blocker")
+    where, params = _vigente_where(rid)
+    questions = db.execute(
+        f"SELECT e.seq,e.author,e.supersedes FROM events e"
+        f" WHERE {where} AND e.type='question' ORDER BY e.seq",
+        params).fetchall()
     answers = {}
     if questions:
-        marks = ",".join("?" * len(questions))
+        # JOIN por reply_to (indice) en una pasada: el IN en
+        # trozos reescaneaba las notes por trozo (514).
+        sup_n = ("NOT EXISTS (SELECT 1 FROM events s"
+                 " WHERE s.supersedes=n.seq"
+                 " AND s.status<>'rejected'"
+                 + ("" if rid is None else
+                    " AND (s.run_id=? OR s.run_id IS NULL)") + ")")
+        qwhere, qparams = _vigente_where(rid)
+        qwhere = qwhere.replace("e.", "q.")
+        aparams = (*qparams, *([rid] if rid is not None else []))
         for n in db.execute(
-                "SELECT * FROM events WHERE type='note'"
-                " AND status<>'rejected'"
-                f" AND reply_to IN ({marks})",
-                [q["seq"] for q in questions]):
-            if n["seq"] not in superseded:
-                answers.setdefault(n["reply_to"], []).append(n)
-    open_questions = []
+                "SELECT n.seq,n.reply_to,n.author,n.summary"
+                " FROM events q JOIN events n ON n.reply_to=q.seq"
+                f" WHERE {qwhere} AND q.type='question'"
+                " AND n.type='note' AND n.status<>'rejected'"
+                f" AND {sup_n}", aparams):
+            answers.setdefault(n["reply_to"], []).append(n)
+    open_seqs = []
     for q in questions:
         chain = None
         answered = False
@@ -6862,7 +7186,14 @@ def board_state(db):
                 answered = True
                 break
         if not answered:
-            open_questions.append(q)
+            open_seqs.append(q["seq"])
+    open_tail = open_seqs[-BOARD_STATE_CAPS["open_questions"]:]
+    open_questions = []
+    if open_tail:
+        marks = ",".join("?" * len(open_tail))
+        open_questions = db.execute(
+            f"SELECT * FROM events WHERE seq IN ({marks})"
+            " ORDER BY seq", open_tail).fetchall()
     recent = list(reversed(db.execute(
         "SELECT * FROM events WHERE run_id=? ORDER BY seq DESC LIMIT ?",
         (rid, BOARD_STATE_CAPS["recent_events"])).fetchall())) \
@@ -6874,34 +7205,37 @@ def board_state(db):
         " WHERE " + PENDING_ACK_SQL + " AND e.run_id=?"
         " AND e.severity IN ('important','critical')"
         " AND e.status<>'rejected' ORDER BY d.id LIMIT ?",
-        (rid, BOARD_STATE_CAPS["unacked"] + 1)).fetchall()
+        (rid, BOARD_STATE_CAPS["unacked"])).fetchall()
     unacked_total = db.execute(
         "SELECT COUNT(*) FROM deliveries d JOIN events e"
         " ON e.seq=d.event_seq WHERE " + PENDING_ACK_SQL
         + " AND e.run_id=?"
         " AND e.severity IN ('important','critical')"
         " AND e.status<>'rejected'", (rid,)).fetchone()[0]
+    agents = [dict(r) for r in db.execute(
+        "SELECT * FROM agents ORDER BY name LIMIT ?",
+        (BOARD_STATE_CAPS["agents"],))]
+    agents_total = db.execute(
+        "SELECT COUNT(*) FROM agents").fetchone()[0]
     return {
         "version": board_version(db),
         "run": dict(run) if run else None,
-        "agents": [dict(r) for r in db.execute(
-            "SELECT * FROM agents ORDER BY name LIMIT 500")],
+        "agents": agents,
         "tasks": tasks,
-        "decisions": [_public_event(r) for r in
-                      decisions[-BOARD_STATE_CAPS["decisions"]:]],
-        "open_blockers": [_public_event(r) for r in reversed(
-            _vigente_events(db, "blocker", superseded)[-20:])],
+        "decisions": [_public_event(r) for r in decisions],
+        "open_blockers": [_public_event(r) for r in
+                          reversed(blockers)],
         "recent_events": [_public_event(r) for r in recent],
-        "open_questions": [_public_event(r) for r in
-                           open_questions[-BOARD_STATE_CAPS[
-                               "open_questions"]:]],
+        "open_questions": [_public_event(r) for r in open_questions],
         "reservations": reservations,
-        "unacked": [dict(r) for r in
-                    unacked_rows[:BOARD_STATE_CAPS["unacked"]]],
-        "counts": {"decisions": len(decisions),
-                   "open_questions": len(open_questions),
+        "unacked": [dict(r) for r in unacked_rows],
+        "counts": {"decisions": decisions_total,
+                   "open_questions": len(open_seqs),
+                   "open_blockers": blockers_total,
                    "unacked": unacked_total,
-                   "tasks": len(tasks)},
+                   "tasks": tasks_total,
+                   "agents": agents_total,
+                   "reservations": reservations_total},
     }
 
 BUCKET_ORDER = {"hacer-ya": 0, "hacer ya": 0, "planificar": 1,
@@ -6914,10 +7248,21 @@ def _event_view(e):
 
 def findings_view(db):
     confirmed, uncertain, rejected, pending = [], [], [], []
-    superseded = _superseded_seqs(db)
-    for e in _current_events(db, "type='finding'"):
-        if e["seq"] in superseded and e["status"] != "rejected":
-            continue  # corregido: manda el superseding, no cuentan 2
+    run = current_run(db)
+    rid = run["run_id"] if run else None
+    # Superado no rechazado fuera por anti-join; rechazado se
+    # conserva aunque este superado (manda el superseding).
+    sup = ("EXISTS (SELECT 1 FROM events s WHERE s.supersedes=e.seq"
+           " AND s.status<>'rejected'"
+           + ("" if rid is None else
+              " AND (s.run_id=? OR s.run_id IS NULL)") + ")")
+    run_cond = "e.run_id=?" if rid else "e.run_id IS NULL"
+    params = ((rid, rid) if rid else ())
+    for e in db.execute(
+            f"SELECT e.* FROM events e WHERE {run_cond}"
+            f" AND e.type='finding'"
+            f" AND (e.status='rejected' OR NOT {sup})"
+            " ORDER BY e.seq", params):
         d = _event_view(e)
         if e["status"] == "verified":
             confirmed.append(d)
@@ -7540,6 +7885,9 @@ def cmd_snapshot(db, a):
                      f"(dueno: {t['owner'] or '-'}; depende de: {t['depends_on']})")
         if t["evidence"]:
             lines.append(f"  evidencia: {_one_line(t['evidence'])}")
+    if st["counts"].get("tasks", 0) > len(st["tasks"]):
+        lines.append(f"(+{st['counts']['tasks'] - len(st['tasks'])}"
+                     " tareas mas; conteos en snapshot --json)")
     if st["reservations"]:
         lines += ["", "## Reservas activas"]
         for r in st["reservations"]:
@@ -7852,12 +8200,18 @@ def stuck_actions(db):
     max_seq = db.execute("SELECT COALESCE(MAX(seq),0) FROM events"
                          " WHERE run_id=?", (rid,)).fetchone()[0]
     groups = {}
-    for e in _current_events(db):
-        if norm_agent(e["author"]) not in active \
-                or norm_agent(e["author"]) not in live_owners:
+    # 513: ventana en SQL y columnas ligeras; antes escaneaba
+    # todo el run con norm_agent x2 por evento para quedarse
+    # con los ultimos 100.
+    run_cond = "run_id=?" if rid else "run_id IS NULL"
+    params = ((rid, max_seq - 100) if rid else (max_seq - 100,))
+    for e in db.execute(
+            f"SELECT seq,author,summary FROM events WHERE {run_cond}"
+            " AND seq>=? ORDER BY seq", params):
+        author_norm = norm_agent(e["author"])
+        if author_norm not in active \
+                or author_norm not in live_owners:
             continue  # sin tarea viva: ruido, no atasco
-        if e["seq"] < max_seq - 100:
-            continue
         key = (e["author"], _norm_summary(e["summary"]))
         if key[1]:
             groups.setdefault(key, []).append(e)
@@ -7896,17 +8250,26 @@ def stuck_actions(db):
 
 
 def cmd_next_actions(db, a):
+    # 513: salida acotada por tipo de accion con conteos totales;
+    # las consultas caras (finding/ack/reservas) tambien con
+    # LIMIT+COUNT en SQL, no generar 10k acciones para recortar.
     actions = []
+    extra_totals = {}
+    cap = MAX_NEXT_ACTIONS_PER_TYPE
     run = current_run(db)
     rid = run["run_id"] if run else None
     if not run or not run["mode"]:
         actions.append({"action": "modo-sin-registrar",
                         "detail": "init --mode o mode-change"})
-    elif run["mode"] == "crear" and not _vigente_events(db, "phase0"):
+    elif run["mode"] == "crear" and not _vigente_count(db, rid, "phase0"):
         actions.append({"action": "phase0-pendiente",
                         "detail": "modo crear sin phase0: no se reclama ni"
                                   " se cierra"})
-    cv = campaign_view(db)
+    has_campaign = db.execute(
+        "SELECT 1 FROM events WHERE run_id=? AND type IN"
+        " ('placement','redemption') LIMIT 1", (rid,)).fetchone()
+    cv = campaign_view(db) if has_campaign else {
+        "placements": [], "count_regressions": []}
     for p in cv["placements"]:
         if p["warning"]:
             actions.append({"action": "placement-warning", "seq": p["seq"],
@@ -7934,8 +8297,10 @@ def cmd_next_actions(db, a):
                         "detail": "modo campana sin registro maestro: cada"
                                   " placement entra como evento placement"
                                   " con disclosure al publicar"})
-    if run and run["mode"] == "investigar" and run["level"] == "profundo" \
-            and not research_view(db)["protocol_pre_registered"]:
+    rv = None
+    if run and run["mode"] == "investigar" and run["level"] == "profundo":
+        rv = research_view(db)
+    if rv is not None and not rv["protocol_pre_registered"]:
         actions.append({"action": "protocol-pendiente",
                         "detail": "investigar profundo sin protocolo"
                                   " completo pre-registrado antes de"
@@ -7959,7 +8324,8 @@ def cmd_next_actions(db, a):
                                       " confirmado tras su PoC, o"
                                       " no-finding con cobertura"})
     tasks = [dict(t) for t in db.execute(
-        "SELECT * FROM tasks WHERE run_id=? ORDER BY id", (rid,))]
+        "SELECT id,title,status,owner,namespace,depends_on,meta,"
+        "reopens FROM tasks WHERE run_id=? ORDER BY id", (rid,))]
     by_id = {t["id"]: t for t in tasks}
     for t in tasks:
         if t["status"] == "review":
@@ -7986,7 +8352,10 @@ def cmd_next_actions(db, a):
         elif t["status"] == "failed":
             actions.append({"action": "failed-sin-resolver",
                             "task": t["id"], "owner": t["owner"]})
-    for t in expired_tasks(db):
+    expired = expired_tasks(db)
+    if len(expired) > cap:
+        extra_totals["reclaim-expired"] = len(expired)
+    for t in expired[:cap]:
         actions.append({"action": "reclaim-expired", "task": t["id"],
                         "owner": t["owner"],
                         "lease_expires_at": t["lease_expires_at"]})
@@ -7996,6 +8365,15 @@ def cmd_next_actions(db, a):
                         "author": q["author"], "summary": q["summary"]})
     cutoff = (datetime.now(timezone.utc)
               - timedelta(minutes=10)).isoformat(timespec="milliseconds")
+    ack_total = db.execute(
+        "SELECT COUNT(*) FROM deliveries d"
+            " JOIN events e ON e.seq=d.event_seq"
+        " WHERE " + PENDING_ACK_SQL + " AND e.run_id=?"
+        " AND e.status<>'rejected'"
+        " AND e.severity IN ('important','critical')"
+        " AND d.created_at<?", (rid, cutoff)).fetchone()[0]
+    if ack_total > cap:
+        extra_totals["ack-overdue"] = ack_total
     for r in db.execute(
             "SELECT d.recipient, d.event_seq, d.created_at,"
             " d.ack_impact, e.summary"
@@ -8003,23 +8381,43 @@ def cmd_next_actions(db, a):
             " WHERE " + PENDING_ACK_SQL + " AND e.run_id=?"
             " AND e.status<>'rejected'"
             " AND e.severity IN ('important','critical')"
-            " AND d.created_at<? ORDER BY d.id", (rid, cutoff)):
+            " AND d.created_at<? ORDER BY d.id LIMIT ?",
+            (rid, cutoff, cap)):
         actions.append({"action": "ack-overdue", "agent": r["recipient"],
                         "seq": r["event_seq"], "since": r["created_at"],
                         "ack_impact": r["ack_impact"] or "",
                         "summary": r["summary"]})
-    _sup = _superseded_seqs(db)
-    for e in _current_events(db, "type='finding' AND status='proposed'"):
-        if e["seq"] in _sup:
-            continue
-        if not meta_of(e).get("verdict"):
-            actions.append({"action": "finding-sin-verdict", "seq": e["seq"],
-                            "author": e["author"], "summary": e["summary"],
-                            "location": meta_of(e).get("location")})
-        elif meta_of(e).get("verdict") == "uncertain":
-            actions.append({"action": "finding-uncertain", "seq": e["seq"],
-                            "author": e["author"], "summary": e["summary"]})
-    for c in research_view(db)["claims"]:
+    where, wparams = _vigente_where(rid)
+    verdict_expr = ("CASE WHEN json_valid(e.meta) THEN"
+                    " json_extract(e.meta,'$.verdict') END")
+    for action_name, cond in (
+            ("finding-sin-verdict",
+             f"COALESCE({verdict_expr},'')=''"),
+            ("finding-uncertain", f"{verdict_expr}='uncertain'")):
+        total = db.execute(
+            f"SELECT COUNT(*) FROM events e WHERE {where}"
+            f" AND e.type='finding' AND e.status='proposed'"
+            f" AND {cond}", wparams).fetchone()[0]
+        if total > cap:
+            extra_totals[action_name] = total
+        for e in db.execute(
+                f"SELECT e.seq,e.author,e.summary,"
+                f" CASE WHEN json_valid(e.meta) THEN"
+                f" json_extract(e.meta,'$.location') END AS location"
+                f" FROM events e WHERE {where}"
+                f" AND e.type='finding' AND e.status='proposed'"
+                f" AND {cond} ORDER BY e.seq LIMIT ?",
+                (*wparams, cap)):
+            act = {"action": action_name, "seq": e["seq"],
+                   "author": e["author"], "summary": e["summary"]}
+            if action_name == "finding-sin-verdict":
+                act["location"] = e["location"]
+            actions.append(act)
+    if rv is None and db.execute(
+            "SELECT 1 FROM events WHERE run_id=? AND type='claim'"
+            " LIMIT 1", (rid,)).fetchone():
+        rv = research_view(db)
+    for c in (rv or {"claims": []})["claims"]:
         if c["state"] not in ("rejected",) and \
                 c["independent_sources"] < 2:
             actions.append({"action": "claim-fuentes-insuficientes",
@@ -8081,9 +8479,16 @@ def cmd_next_actions(db, a):
         if t["reopens"] >= 2 and t["status"] not in ("done", "failed"):
             actions.append({"action": "tarea-reabierta", "task": t["id"],
                             "reopens": t["reopens"], "owner": t["owner"]})
+    res_total = db.execute(
+            "SELECT COUNT(*) FROM reservations"
+            " WHERE expires_at IS NOT NULL AND expires_at<?",
+            (now(),)).fetchone()[0]
+    if res_total > cap:
+        extra_totals["reserva-caducada"] = res_total
     for r in db.execute(
             "SELECT * FROM reservations WHERE expires_at IS NOT NULL"
-            " AND expires_at<? ORDER BY owner", (now(),)):
+            " AND expires_at<? ORDER BY owner LIMIT ?",
+            (now(), cap)):
         actions.append({"action": "reserva-caducada", "pattern": r["pattern"],
                         "owner": r["owner"], "expires_at": r["expires_at"]})
     undelivered = db.execute(
@@ -8117,7 +8522,16 @@ def cmd_next_actions(db, a):
                         "deliveries": n_del, "tasks": n_tasks,
                         "deliveries_per_task": round(n_del / n_tasks, 2)})
     actions.extend(stuck_actions(db))
-    out({"actions": actions})
+    counts, capped = {}, []
+    for act in actions:
+        name = act.get("action", "?")
+        counts[name] = counts.get(name, 0) + 1
+        if counts[name] <= cap:
+            capped.append(act)
+    counts.update(extra_totals)
+    truncated = {k: v - cap for k, v in counts.items() if v > cap}
+    out({"actions": capped, "action_counts": counts,
+         "truncated": truncated})
 
 
 def cmd_cost(db, a):
@@ -8322,12 +8736,13 @@ def cmd_report(db, a):
                           - datetime.fromisoformat(run["created_at"]))
                          .total_seconds(), 1)
     agent_time = 0.0
-    for t in st["tasks"]:
-        if t["started_at"]:
-            end = t["finished_at"] or now()
-            agent_time += max(0.0, (datetime.fromisoformat(end)
-                                    - datetime.fromisoformat(t["started_at"]))
-                              .total_seconds())
+    for t in db.execute(
+            "SELECT started_at,finished_at FROM tasks"
+            " WHERE run_id=? AND started_at IS NOT NULL", (rid,)):
+        end = t["finished_at"] or now()
+        agent_time += max(0.0, (datetime.fromisoformat(end)
+                                - datetime.fromisoformat(t["started_at"]))
+                          .total_seconds())
     cost_known = _cost_known(db, current_run(db)) if run else False
     by_provider, by_phase, by_agent = {}, {}, {}
     for key, dest in (("provider", by_provider), ("phase", by_phase),
@@ -8623,6 +9038,8 @@ def cmd_backup(db, a):
         raise SystemExit("backup destino vacio")
     if os.path.isdir(dest):
         raise SystemExit(f"backup destino es un directorio: {dest}")
+    if not os.path.islink(dest):
+        _require_regular_file(dest, "backup destino")
     db_path = getattr(db, "db_path", None)
     if db_path and db_path != ":memory:":
         # La propia db, su -wal/-shm o su marcador como destino
@@ -8707,6 +9124,7 @@ def _classify_restore_target(install):
     if os.path.isdir(install):
         raise SystemExit(
             f"restore destino es un directorio: {install}")
+    _require_regular_file(install, "restore destino")
     info["fingerprint"] = _stat_fingerprint(install)
     if info["fingerprint"] is None:
         info["kind"] = "absent"
@@ -8800,6 +9218,7 @@ def cmd_restore(db, a):
         raise SystemExit("restore necesita una pizarra en archivo")
     if os.path.isdir(src) or not os.path.exists(src):
         raise SystemExit(f"backup no existe: {src}")
+    _require_regular_file(src, "backup origen")
     install = os.path.realpath(target)
     for protected in (target, install, install + "-wal",
                       install + "-shm", _marker_path(target)):
@@ -9139,7 +9558,10 @@ def build_parser():
     s.set_defaults(fn=cmd_reserve)
 
     s = sub.add_parser("release"); s.add_argument("agent")
-    s.add_argument("--task", default=None); s.set_defaults(fn=cmd_release)
+    s.add_argument("--task", default=None)
+    s.add_argument("--lease-token", default=None)
+    s.add_argument("--by", default=None)
+    s.set_defaults(fn=cmd_release)
 
     s = sub.add_parser("snapshot"); s.add_argument("--json", action="store_true")
     s.add_argument("--full", action="store_true")

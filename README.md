@@ -73,6 +73,11 @@ hagan falta según los frentes reales, nunca un número fijo.
   búsqueda en memoria, choques entre ramas y acceso MCP a la pizarra
   (paridad casi completa con el CLI; excluidos `serve`/`batch`/`watch`,
   que son daemon/streaming).
+- `scripts/_escaner.py` — escáner de secretos/PII, fuente única:
+  lo importan `gemini_worker.py`, `pr_review.py` y el `publish` de
+  `board.py` (summary/detail/evidence/meta con secreto se rechazan
+  sin imprimir el valor). La carpeta `scripts/` viaja junta; un
+  script suelto sin su hermano `_escaner.py` no es un modo soportado.
 - `scripts/gemini_worker.py`, `scripts/pr_review.py` — segunda mirada
   con modelos externos gratuitos. Opcionales: necesitan claves/conector
   propios y solo deben ver código público (ver privacidad en

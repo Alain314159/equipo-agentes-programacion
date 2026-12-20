@@ -2485,6 +2485,8 @@ def _migration_needed(db):
     for table, col, _ddl in MIGRATION_COLUMNS:
         if col not in cols.get(table, set()):
             return True
+    if _definition_gaps(db):
+        return True
     return _reconcile_needed(db)
 
 
@@ -2632,6 +2634,18 @@ def _migration_col_variants():
     return variants
 
 
+def _index_where(sql):
+    """WHERE de un indice parcial normalizado (667: WHERE 0 no es
+    el parcial esperado aunque partial=1 coincida)."""
+    m = re.search(r"\bWHERE\b(.+)$", sql or "", re.IGNORECASE
+                  | re.DOTALL)
+    if not m:
+        return None
+    expr = re.sub(r"\s+", "", m.group(1)).casefold()
+    return expr.replace('"', "").replace("`", "") \
+        .replace("[", "").replace("]", "").rstrip(";")
+
+
 def _expected_schema():
     """Huella semantica esperada derivada de SCHEMA+INDEXES.
 
@@ -2661,35 +2675,58 @@ def _expected_schema():
                 wr = [r[4] for r in mem.execute("PRAGMA table_list")
                       if r[1] == t][0]
                 tables[t] = {"cols": cols, "fks": fks, "wr": wr,
-                             "checks": set(_check_exprs(sql))}
+                             "checks": set(_check_exprs(sql)),
+                             "autoinc": bool(re.search(
+                                 r"\bAUTOINCREMENT\b", sql or "",
+                                 re.IGNORECASE)),
+                             "sql": sql}
             indexes = {}
+            index_where = {}
             for t in SCHEMA_TABLES:
                 for r in mem.execute(f"PRAGMA index_list({t})"):
                     if not r[1].startswith("sqlite_"):
                         indexes[r[1]] = _index_semantics(
                             mem, t, r[1], r[2], r[4])
-            _EXPECTED_SCHEMA = {"tables": tables, "indexes": indexes}
+                        isql = mem.execute(
+                            "SELECT sql FROM sqlite_master"
+                            " WHERE type='index' AND name=?",
+                            (r[1],)).fetchone()[0]
+                        index_where[r[1]] = _index_where(isql)
+            _EXPECTED_SCHEMA = {"tables": tables, "indexes": indexes,
+                                "index_where": index_where}
         finally:
             mem.close()
     return _EXPECTED_SCHEMA
 
 
 def _schema_problems(db):
-    """Objetos/definiciones fuera de la huella: tablas/vistas/
-    triggers/indices extra, indice unico degradado (o definicion
-    distinta), columnas extra/ocultas/de otro tipo/NOT NULL o
-    DEFAULT distintos, CHECK/COLLATE ajenos, UNIQUE de columna
-    y FK ajenas o con acciones distintas (436). CHECK esperado
-    ausente y FK ausente en columna migrada son legado declarado:
-    no se marcan; lo que se marca es la semantica anadida.
-    missing_indexes se lista aparte: es hueco migrable (se recrea
-    al abrir RW), no envenenamiento. Un indice no unico legado con
-    columnas prefijo del actual (idx_events_type historico) vale."""
+    """Huella completa (665-667): objetos/definiciones fuera de la
+    huella son envenenamiento (extra/bad: trigger/vista/tabla/indice
+    extra, indice con semantica distinta -unico exacto; no unico
+    solo vale prefijo legado de columnas con misma forma y mismo
+    WHERE parcial-, columna extra/oculta/tipo/NOT NULL/DEFAULT
+    distintos, CHECK/COLLATE ajenos, UNIQUE de columna, FK ajena,
+    con acciones distintas o DEFERRABLE).
+    FK/CHECK esperados AUSENTES no envenenan: son hueco migrable
+    declarado (missing_fks/missing_checks) que la migracion
+    reconstruye a la definicion exacta sin perder datos.
+    AUTOINCREMENT ausente si envenena (666, ver _schema_poisoned).
+    Integrity da no-ok los tres (una pizarra sin FK o sin
+    AUTOINCREMENT no es integra aunque migre) y los
+    datos huerfanos/reutilizables los caza _data_problems. FK de
+    columna anadida por ALTER legado no se lista: su ausencia es
+    el estado normal de una pizarra migrada antigua (la
+    reconstruccion la anade cuando otro hueco la dispara).
+    missing_indexes: hueco migrable listado (se recrea al abrir)."""
     exp = _expected_schema()
     problems = {"extra_objects": [], "bad_objects": [],
-                "missing_indexes": [], "extra_columns": {}}
+                "missing_indexes": [], "extra_columns": {},
+                "missing_fks": [], "missing_autoincrement": [],
+                "missing_checks": []}
     present_indexes = set()
     tables = _tables(db)
+    index_sql = {r[0]: r[1] for r in db.execute(
+        "SELECT name,sql FROM sqlite_master WHERE type='index'")}
     for typ, name, tbl in db.execute(
             "SELECT type,name,tbl_name FROM sqlite_master"):
         if name.startswith("sqlite_"):
@@ -2709,12 +2746,17 @@ def _schema_problems(db):
                 problems["bad_objects"].append(f"index:{name}")
                 continue
             got = _index_semantics(db, tbl, name, rows[0][2], rows[0][4])
-            bad = (got[0] != want[0] or got[1] != want[1]
-                   or None in got[2] or not got[2]
-                   or got[2][0] != want[2][0])
-            if want[1]:  # unico: definicion exacta, sin parcial
-                bad = bad or got[2] != want[2] or got[3] != want[3] \
-                    or got[4] != want[4]
+            if want[1]:  # unico: definicion exacta
+                bad = got != want
+            else:  # no unico: prefijo legado, forma y WHERE exactos
+                bad = (got[0] != want[0] or got[1] != want[1]
+                       or not got[2] or None in got[2]
+                       or want[2][:len(got[2])] != got[2]
+                       or want[4][:len(got[4])] != got[4]
+                       or got[3] != want[3])
+            if _index_where(index_sql.get(name)) != \
+                    exp["index_where"].get(name):
+                bad = True
             if bad:
                 problems["bad_objects"].append(f"index:{name}")
         else:  # view/trigger: la pizarra no tiene ninguno
@@ -2723,6 +2765,7 @@ def _schema_problems(db):
         set(exp["indexes"]) - present_indexes)
     wr_map = {r[1]: r[4] for r in db.execute("PRAGMA table_list")}
     variants = _migration_col_variants()
+    migration_cols = {(t, c) for t, c, _d in MIGRATION_COLUMNS}
     table_sql = {r[0]: r[1] for r in db.execute(
         "SELECT name,sql FROM sqlite_master WHERE type='table'")}
     for t in sorted(SCHEMA_TABLES & tables):
@@ -2741,10 +2784,24 @@ def _schema_problems(db):
                 problems["bad_objects"].append(f"column:{t}.{col}")
         if extra:
             problems["extra_columns"][t] = sorted(extra)
-        for expr in _check_exprs(table_sql.get(t)):
+        got_checks = set(_check_exprs(table_sql.get(t)))
+        for expr in got_checks:
             if expr not in want["checks"]:
                 problems["bad_objects"].append(
                     f"check:{t}:{expr[:80]}")
+        for expr in want["checks"] - got_checks:
+            problems["missing_checks"].append(f"check:{t}:{expr[:80]}")
+        if want["autoinc"] and not re.search(
+                r"\bAUTOINCREMENT\b", table_sql.get(t) or "",
+                re.IGNORECASE):
+            problems["missing_autoincrement"].append(t)
+        if re.search(r"\bDEFERRABLE\b", table_sql.get(t) or "",
+                     re.IGNORECASE) and not re.search(
+                r"\bNOT\s+DEFERRABLE\b", table_sql.get(t) or "",
+                re.IGNORECASE):
+            # foreign_key_list no muestra DEFERRABLE: sin esto una
+            # FK diferida (huerfanos hasta el COMMIT) era invisible.
+            problems["bad_objects"].append(f"fk-deferrable:{t}")
         for m in re.finditer(
                 r"\bCOLLATE\s+[\"\[\'`]?(\w+)",
                 table_sql.get(t) or "", re.IGNORECASE):
@@ -2756,6 +2813,7 @@ def _schema_problems(db):
                 problems["bad_objects"].append(f"unique:{t}:{r[1]}")
         if wr_map.get(t, 0) != want["wr"]:
             problems["bad_objects"].append(f"table:{t}")
+        got_fks = {}
         for r in db.execute(f"PRAGMA foreign_key_list({t})"):
             to = r[4]
             if to is None and r[2] in exp["tables"]:
@@ -2763,6 +2821,7 @@ def _schema_problems(db):
                        if v[1] == 1]
                 to = pks[0] if len(pks) == 1 else None
             key = (r[3], r[2], to)
+            got_fks[key] = (r[5], r[6], r[7])
             if key not in want["fks"]:
                 problems["bad_objects"].append(
                     f"fk:{t}.{r[3]}->{r[2]}.{to}")
@@ -2770,14 +2829,54 @@ def _schema_problems(db):
                 problems["bad_objects"].append(
                     f"fk:{t}.{r[3]}->{r[2]}.{to}:"
                     f"{r[5]}/{r[6]}/{r[7]}")
+        for (col, ref_t, ref_c) in want["fks"]:
+            if (col, ref_t, ref_c) not in got_fks \
+                    and (t, col) not in migration_cols:
+                problems["missing_fks"].append(
+                    f"fk:{t}.{col}->{ref_t}.{ref_c}")
     problems["extra_objects"].sort()
     problems["bad_objects"].sort()
+    problems["missing_fks"].sort()
+    problems["missing_autoincrement"].sort()
+    problems["missing_checks"].sort()
     return problems
 
 
+def _definition_gaps(db):
+    """Tablas cuya definicion no es la exacta (FK -incluidas las de
+    columnas migradas- o CHECK ausentes): la migracion las
+    reconstruye. Solo tablas presentes."""
+    exp = _expected_schema()
+    tables = _tables(db)
+    table_sql = {r[0]: r[1] for r in db.execute(
+        "SELECT name,sql FROM sqlite_master WHERE type='table'")}
+    gaps = []
+    for t in sorted(SCHEMA_TABLES & tables):
+        want = exp["tables"][t]
+        sql = table_sql.get(t) or ""
+        if want["checks"] - set(_check_exprs(sql)):
+            gaps.append(t)
+            continue
+        got = set()
+        for r in db.execute(f"PRAGMA foreign_key_list({t})"):
+            to = r[4]
+            if to is None and r[2] in exp["tables"]:
+                pks = [c for c, v in exp["tables"][r[2]]["cols"].items()
+                       if v[1] == 1]
+                to = pks[0] if len(pks) == 1 else None
+            got.add((r[3], r[2], to))
+        if set(want["fks"]) - got:
+            gaps.append(t)
+    return gaps
+
+
 def _schema_poisoned(problems):
+    # missing_autoincrement envenena (666): reconstruir la tabla
+    # sembraria sequence=max actual y el proximo id reutilizaria
+    # uno borrado ya referenciado fuera; no hay migracion segura.
     return bool(problems["extra_objects"] or problems["bad_objects"]
-                or problems["extra_columns"])
+                or problems["extra_columns"]
+                or problems["missing_autoincrement"])
 
 
 def norm_location(loc):
@@ -2840,6 +2939,56 @@ def _assign_legacy_run(db, run_id, created_at):
                " AND ts>=?", (run_id, created_at))
 
 
+def _rebuild_tables(db):
+    """Reconstruye TODAS las tablas a la definicion exacta de
+    SCHEMA cuando alguna carece de FK/CHECK (665): legado
+    migrado por ALTER queda con la huella completa
+    sin perder filas ni sqlite_sequence (el proximo id nunca
+    reutiliza uno ya emitido). Corre dentro de la txn de
+    migracion con foreign_keys=OFF (connect lo apaga antes del
+    BEGIN y lo restaura tras el COMMIT); si los datos violan la
+    definicion exacta (run id!=1, NULL en NOT NULL) la copia
+    falla y la txn entera se revierte: nada queda a medias."""
+    gaps = _definition_gaps(db)
+    if not gaps:
+        return
+    exp = _expected_schema()
+    seqs = {}
+    if "sqlite_sequence" in _tables(db):
+        seqs = {r[0]: r[1] for r in db.execute(
+            "SELECT name,seq FROM sqlite_sequence")}
+    for t in sorted(SCHEMA_TABLES):
+        sql = exp["tables"][t]["sql"]
+        new_sql = re.sub(
+            rf"CREATE TABLE (?:IF NOT EXISTS )?{t}\b",
+            f"CREATE TABLE __rebuild_{t}", sql,
+            count=1, flags=re.IGNORECASE)
+        db.execute(new_sql)
+        common = [c for c in exp["tables"][t]["cols"]
+                  if c in _cols(db, t)]
+        collist = ",".join(common)
+        db.execute(f"INSERT INTO __rebuild_{t}({collist})"
+                   f" SELECT {collist} FROM {t}")
+    for t in sorted(SCHEMA_TABLES):
+        db.execute(f"DROP TABLE {t}")
+    for t in sorted(SCHEMA_TABLES):
+        db.execute(f"ALTER TABLE __rebuild_{t} RENAME TO {t}")
+    # sqlite_sequence: la copia siembra max(pk); restaurar el
+    # maximo historico si era mayor (ids borrados no se reutilizan).
+    for t, old_seq in seqs.items():
+        if t not in SCHEMA_TABLES:
+            continue
+        row = db.execute("SELECT seq FROM sqlite_sequence"
+                         " WHERE name=?", (t,)).fetchone()
+        if row is None:
+            if old_seq:
+                db.execute("INSERT INTO sqlite_sequence(name,seq)"
+                           " VALUES(?,?)", (t, old_seq))
+        elif row[0] < old_seq:
+            db.execute("UPDATE sqlite_sequence SET seq=?"
+                       " WHERE name=?", (old_seq, t))
+
+
 def _migrate(db):
     """Migracion aditiva idempotente; dentro de BEGIN IMMEDIATE."""
     for stmt in SCHEMA.split(";"):
@@ -2853,6 +3002,7 @@ def _migrate(db):
     if status_added:
         db.execute("UPDATE events SET status='verified'"
                    " WHERE confidence='verified' AND status='proposed'")
+    _rebuild_tables(db)
     # Suscripciones: union JSON legado + normalizadas, conservando
     # since_seq de las que ya existian.
     for ag in db.execute("SELECT name,topics,files FROM agents").fetchall():
@@ -2967,10 +3117,6 @@ def _migrate(db):
         if e["location_norm"] != want:
             db.execute("UPDATE events SET location_norm=? WHERE seq=?",
                        (want, e["seq"]))
-    db.execute(
-        "DELETE FROM deliveries WHERE id NOT IN"
-        " (SELECT COALESCE(MIN(CASE WHEN ack_at IS NOT NULL THEN id END),"
-        " MIN(id)) FROM deliveries GROUP BY event_seq,recipient)")
     for _name, ddl in INDEXES:
         try:
             db.execute(ddl)
@@ -3067,6 +3213,34 @@ def _norun_with_data(db):
     return True
 
 
+def _sequence_problems(db):
+    """sqlite_sequence por detras del maximo de una tabla
+    AUTOINCREMENT (666): el proximo insert reutilizaria un id."""
+    tables = _tables(db)
+    if "sqlite_sequence" not in tables:
+        return []
+    try:
+        seqs = {r[0]: r[1] for r in db.execute(
+            "SELECT name,seq FROM sqlite_sequence")}
+    except sqlite3.Error:
+        return []
+    table_sql = {r[0]: r[1] for r in db.execute(
+        "SELECT name,sql FROM sqlite_master WHERE type='table'")}
+    out = []
+    for t, pk in (("events", "seq"), ("deliveries", "id"),
+                  ("usage", "id"), ("verdicts", "id")):
+        if t not in tables or pk not in _cols(db, t):
+            continue
+        if not re.search(r"\bAUTOINCREMENT\b",
+                         table_sql.get(t) or "", re.IGNORECASE):
+            continue
+        top = db.execute(
+            f"SELECT COALESCE(MAX({pk}),0) FROM {t}").fetchone()[0]
+        if top and seqs.get(t, 0) < top:
+            out.append(f"sequence:{t}:seq={seqs.get(t)}<max={top}")
+    return out
+
+
 def _validate_board(db, path, strict):
     """Validacion sin mutar: version futura, db ajena y, en modo
     estricto (apertura RW), esquema actual incompleto y sin-run
@@ -3092,6 +3266,12 @@ def _validate_board(db, path, strict):
                 " se adopta (un trigger/indice degradado ejecutaria"
                 " dano en operaciones normales): restaura un backup"
                 " integro")
+        seq_problems = _sequence_problems(db)
+        if seq_problems:
+            raise SystemExit(
+                f"sqlite_sequence por detras del maximo en {path}:"
+                f" {seq_problems}; abrirla reutilizaria ids ya"
+                " emitidos: restaura un backup integro")
         if _norun_with_data(db):
             raise SystemExit(
                 f"pizarra sin fila run pero con datos: {path}; el"
@@ -3213,9 +3393,15 @@ def connect(path, allow_create=False, read_only=False,
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA synchronous=NORMAL")
         if not read_only and _migration_needed(db):
-            with write_txn(db):
-                if _migration_needed(db):
-                    _migrate(db)
+            # La reconstruccion de tablas (665/666) exige FK OFF
+            # fuera de la txn; se restaura tras el COMMIT.
+            db.execute("PRAGMA foreign_keys=OFF")
+            try:
+                with write_txn(db):
+                    if _migration_needed(db):
+                        _migrate(db)
+            finally:
+                db.execute("PRAGMA foreign_keys=ON")
     except sqlite3.DatabaseError as e:
         raise SystemExit(
             f"pizarra ilegible/corrupta: {path}: {e}; restaura un backup"
@@ -7683,7 +7869,9 @@ def _one_line(text, cap=1000):
 def _public_event(e):
     """Evento serializable sin fugas: meta sin _board (destinatarios/
     routing internos), sin namespace ni location_norm."""
-    d = dict(e)
+    d = {k: (v.decode("utf-8", "replace")
+             if isinstance(v, bytes) else v)
+         for k, v in dict(e).items()}
     d["meta"] = public_meta(e)
     d.pop("namespace", None)
     d.pop("location_norm", None)
@@ -8729,11 +8917,16 @@ def cmd_context(db, a):
 
 def cmd_watch(db, a):
     """Streaming de eventos del run VIGENTE: el run_id se relee en
-    cada iteracion (z47 F1: congelarlo perdia el run nuevo tras
-    init --force-new y colgaba para siempre). Al cambiar de run se
-    emite una linea de control run-changed y se sigue con el
-    nuevo desde seq 0 de ese run; sin run se espera a que exista
-    (o vence el deadline); run cerrado: drena y emite run-closed."""
+    cada iteracion (z47 F1). Al cambiar de run se emite
+    run-changed y se sigue con el nuevo desde seq 0; sin run se
+    espera; run cerrado: drena y emite run-closed.
+    671: si el archivo de la pizarra se reemplaza (restore sobre
+    corrupto cambia el inodo) se detecta por stat, se emite
+    board-replaced, se reabre y se sigue desde seq 0 en vez de
+    quedarse ciego en el inodo viejo; si la nueva aun no abre se
+    emite board-unavailable una vez y se reintenta hasta el
+    deadline. El deadline se comprueba tambien drenando el
+    backlog (cada 50 filas), no solo entre lotes."""
     _valid_seconds(a.seconds)
     if a.since:
         _valid_seq(a.since, "--since")
@@ -8742,7 +8935,76 @@ def cmd_watch(db, a):
     rid = None
     started = False
     delay = 0.05
+    path = getattr(db, "db_path", None) or getattr(a, "db", None)
+
+    def _inode():
+        try:
+            st = os.stat(path)
+            return (st.st_dev, st.st_ino)
+        except (OSError, TypeError):
+            return None
+
+    inode = _inode() if path and path != ":memory:" else None
+    unavailable = False
+    corrupt_since = None
+    replaced_announced = None
     while True:
+        if deadline and time.time() >= deadline:
+            return
+        if inode is not None:
+            # Ventana de restore: archivo truncado/corrupto o
+            # ausente antes del reemplazo. Consultar el inodo
+            # viejo ahi muere malformed; se espera con aviso.
+            try:
+                with open(path, "rb") as f:
+                    header_ok = f.read(16) == b"SQLite format 3\x00"
+            except OSError:
+                header_ok = False
+            if not header_ok:
+                if corrupt_since is None:
+                    corrupt_since = time.time()
+                    _emit(json.dumps(
+                        {"event": "board-unavailable", "db": path,
+                         "error": "archivo ausente o no SQLite"
+                                  " (restore en curso?)"},
+                        ensure_ascii=False))
+                if time.time() - corrupt_since > 10:
+                    raise SystemExit(
+                        f"watch: la pizarra {path} lleva 10 s"
+                        " ausente/corrupta; se sale en vez de"
+                        " esperar para siempre")
+                time.sleep(delay)
+                delay = min(delay * 1.5, 0.5)
+                continue
+            corrupt_since = None
+        if inode is not None and _inode() != inode:
+            if replaced_announced != _inode():
+                replaced_announced = _inode()
+                _emit(json.dumps(
+                    {"event": "board-replaced", "db": path},
+                    ensure_ascii=False))
+            with contextlib.suppress(Exception):
+                db.close()
+            try:
+                db = connect(path)
+            except SystemExit as e:
+                if not unavailable:
+                    _emit(json.dumps(
+                        {"event": "board-unavailable", "db": path,
+                         "error": str(e)}, ensure_ascii=False))
+                    unavailable = True
+                if deadline and time.time() >= deadline:
+                    return
+                time.sleep(delay)
+                delay = min(delay * 1.5, 0.5)
+                continue
+            unavailable = False
+            replaced_announced = None
+            inode = _inode()
+            rid = None
+            started = False
+            last = 0
+            delay = 0.05
         run = current_run(db)
         new_rid = run["run_id"] if run else None
         if started and new_rid != rid:
@@ -8764,9 +9026,15 @@ def cmd_watch(db, a):
                         "SELECT event_seq,recipient FROM deliveries"
                         f" WHERE event_seq IN ({marks})",
                         [r["seq"] for r in rows]):
+                    recip = x["recipient"]
+                    if isinstance(recip, bytes):
+                        recip = recip.decode("utf-8", "replace")
                     delivered.setdefault(x["event_seq"], []).append(
-                        x["recipient"])
-                for r in rows:
+                        recip)
+                for i, r in enumerate(rows):
+                    if deadline and i % 50 == 0 \
+                            and time.time() >= deadline:
+                        return
                     last = r["seq"]
                     if a.important_only and r["severity"] not in (
                             "important", "critical"):
@@ -8774,7 +9042,8 @@ def cmd_watch(db, a):
                     d = _public_event(r)
                     d["delivered_to"] = delivered.get(r["seq"], [])
                     _emit(json.dumps(d, ensure_ascii=False,
-                                     allow_nan=False))
+                                     allow_nan=False,
+                                     default=str))
                 if len(rows) == 500:
                     continue
             if run and run["finished_at"]:
@@ -9605,6 +9874,194 @@ def cmd_report(db, a):
     })
 
 
+# Dominios de datos que integrity/restore exigen (668): un status
+# inventado, un verified sin verdict, JSON roto, coste negativo o
+# un BLOB en columna TEXT no son una pizarra integra aunque el
+# esquema y integrity_check digan ok.
+_DATA_ENUMS = [
+    ("events", "status", {"proposed", "verified", "rejected"}),
+    ("events", "severity", SEVERITIES),
+    ("events", "confidence", CONFIDENCES),
+    ("events", "type", EVENT_TYPES),
+    ("tasks", "status", TASK_STATUSES),
+    ("agents", "status", {"planned", "active", "done"}),
+    ("verdicts", "status", VERDICT_STATUSES),
+    ("verdicts", "final_severity", FINAL_SEVERITIES),
+    ("run", "mode", MODES),
+    ("run", "level", LEVELS),
+    ("run", "outcome", OUTCOMES),
+]
+_DATA_JSON = [
+    ("agents", "topics", list), ("agents", "files", list),
+    ("tasks", "depends_on", list), ("tasks", "files", list),
+    ("tasks", "meta", dict), ("events", "topics", list),
+    ("events", "files", list), ("events", "meta", dict),
+    ("run", "modes_visited", list), ("run", "close_history", list),
+]
+_DATA_NONNEG = [
+    ("tasks", "input_tokens"), ("tasks", "output_tokens"),
+    ("tasks", "cost_usd"), ("tasks", "reopens"),
+    ("usage", "input_tokens"), ("usage", "output_tokens"),
+    ("usage", "cost_usd"), ("run", "errors_before"),
+    ("run", "errors_after"), ("run", "state_version"),
+    ("run", "reconciled_seq"), ("agents", "last_seen_seq"),
+    ("agents", "backfill_from_seq"), ("agent_seen", "last_seen_seq"),
+    ("agent_topics", "since_seq"), ("agent_files", "since_seq"),
+]
+
+
+def _data_problems(db):
+    """Problemas de datos (lista acotada de textos) sobre las
+    tablas/columnas presentes: legado incompleto no explota, solo
+    se comprueba lo que existe. Huerfanos por relacion esperada
+    aunque la FK falte en el esquema (665), duplicados que el
+    indice unico prohibe aunque el indice falte (667), tipos
+    SQLite ajenos a la columna (BLOB en TEXT, texto en INTEGER),
+    NULL en NOT NULL, enums, JSON, rangos, verified/rejected de
+    finding/claim sin verdict que lo sostenga, run id!=1 y
+    sqlite_sequence por detras del maximo (reutilizacion, 666)."""
+    exp = _expected_schema()
+    tables = _tables(db)
+    cols = {t: set(_cols(db, t)) for t in SCHEMA_TABLES & tables}
+    problems = []
+
+    def add(msg):
+        if len(problems) < 50:
+            problems.append(msg)
+
+    def count(sql, params=()):
+        try:
+            return db.execute(sql, params).fetchone()[0]
+        except sqlite3.Error:
+            return 0
+
+    # Tipos y NOT NULL segun la columna esperada.
+    type_ok = {"TEXT": ("text", "null"), "INTEGER": ("integer", "null"),
+               "REAL": ("integer", "real", "null")}
+    for t in sorted(cols):
+        for col, (typ, _pk, _hidden, notnull, _dflt) in \
+                exp["tables"][t]["cols"].items():
+            if col not in cols[t] or typ not in type_ok:
+                continue
+            ok_types = ",".join(f"'{x}'" for x in type_ok[typ])
+            n = count(f"SELECT COUNT(*) FROM {t}"
+                      f" WHERE typeof({col}) NOT IN ({ok_types})")
+            if n:
+                add(f"tipo:{t}.{col}:{n} filas no {typ}")
+            if notnull:
+                n = count(f"SELECT COUNT(*) FROM {t}"
+                          f" WHERE {col} IS NULL")
+                if n:
+                    add(f"notnull:{t}.{col}:{n} filas NULL")
+    # Huerfanos de cada relacion esperada, FK presente o no.
+    for t in sorted(cols):
+        for (col, ref_t, ref_c) in exp["tables"][t]["fks"]:
+            if col not in cols[t] or ref_t not in cols \
+                    or ref_c not in cols[ref_t]:
+                continue
+            n = count(f"SELECT COUNT(*) FROM {t} x"
+                      f" WHERE x.{col} IS NOT NULL AND NOT EXISTS"
+                      f" (SELECT 1 FROM {ref_t} y"
+                      f"  WHERE y.{ref_c}=x.{col})")
+            if n:
+                add(f"huerfano:{t}.{col}->{ref_t}.{ref_c}:{n}")
+    # Duplicados que los indices unicos prohiben.
+    if {"event_seq", "recipient"} <= cols.get("deliveries", set()):
+        n = count("SELECT COUNT(*) FROM (SELECT 1 FROM deliveries"
+                  " GROUP BY event_seq,recipient HAVING COUNT(*)>1)")
+        if n:
+            add(f"duplicado:deliveries(event_seq,recipient):{n} grupos")
+    if {"run_id", "idempotency_key"} <= cols.get("usage", set()):
+        n = count("SELECT COUNT(*) FROM (SELECT 1 FROM usage"
+                  " WHERE idempotency_key IS NOT NULL"
+                  " GROUP BY run_id,idempotency_key"
+                  " HAVING COUNT(*)>1)")
+        if n:
+            add(f"duplicado:usage(run_id,idempotency_key):{n} grupos")
+    # Enums (NULL vale donde la columna lo admite).
+    for t, col, domain in _DATA_ENUMS:
+        if col not in cols.get(t, set()):
+            continue
+        marks = ",".join("?" * len(domain))
+        n = count(f"SELECT COUNT(*) FROM {t} WHERE {col} IS NOT NULL"
+                  f" AND {col} NOT IN ({marks})", sorted(domain))
+        if n:
+            add(f"enum:{t}.{col}:{n} filas fuera de dominio")
+    # JSON parseable del tipo esperado ('' legado = vacio).
+    for t, col, kind in _DATA_JSON:
+        if col not in cols.get(t, set()):
+            continue
+        bad = 0
+        try:
+            rows = db.execute(f"SELECT {col} FROM {t}").fetchall()
+        except sqlite3.Error:
+            continue
+        for (value,) in rows:
+            if value is None or value == "":
+                continue
+            try:
+                parsed = json.loads(value)
+            except (ValueError, TypeError, RecursionError):
+                bad += 1
+                continue
+            # jlist legado acepta un string JSON como lista de uno.
+            if not isinstance(parsed, kind) and not (
+                    kind is list and isinstance(parsed, str)):
+                bad += 1
+        if bad:
+            add(f"json:{t}.{col}:{bad} filas no {kind.__name__} JSON")
+    # Rangos: coste/tokens/contadores nunca negativos ni infinitos.
+    for t, col in _DATA_NONNEG:
+        if col not in cols.get(t, set()):
+            continue
+        n = count(f"SELECT COUNT(*) FROM {t} WHERE {col}<0"
+                  f" OR {col}!= {col}")
+        if n:
+            add(f"rango:{t}.{col}:{n} filas negativas")
+    for t in ("tasks", "usage"):
+        if "cost_usd" in cols.get(t, set()):
+            n = count(f"SELECT COUNT(*) FROM {t}"
+                      " WHERE cost_usd>1e308")
+            if n:
+                add(f"rango:{t}.cost_usd:{n} filas no finitas")
+    # finding/claim verified o rejected exige verdict que lo diga.
+    if {"status", "type", "seq"} <= cols.get("events", set()) \
+            and {"event_seq", "status"} <= cols.get("verdicts", set()):
+        n = count(
+            "SELECT COUNT(*) FROM events e WHERE e.type IN"
+            " ('finding','claim') AND e.status='verified' AND NOT"
+            " EXISTS(SELECT 1 FROM verdicts v"
+            "  WHERE v.event_seq=e.seq AND v.status='confirmed')")
+        if n:
+            add(f"verified-sin-verdict:events:{n}")
+        n = count(
+            "SELECT COUNT(*) FROM events e WHERE e.type IN"
+            " ('finding','claim') AND e.status='rejected' AND NOT"
+            " EXISTS(SELECT 1 FROM verdicts v"
+            "  WHERE v.event_seq=e.seq AND v.status='rejected')"
+            " AND e.rejected_by IS NULL") \
+            if "rejected_by" in cols["events"] else 0
+        if n:
+            add(f"rejected-sin-verdict:events:{n}")
+    # run: una sola fila y es id=1 (CHECK ausente no lo garantiza).
+    if "id" in cols.get("run", set()):
+        n = count("SELECT COUNT(*) FROM run WHERE id!=1")
+        if n:
+            add(f"run-id:run:{n} filas id!=1")
+        n = count("SELECT COUNT(*) FROM run")
+        if n > 1:
+            add(f"run-id:run:{n} filas")
+    for t, pk in (("events", "seq"), ("deliveries", "id"),
+                  ("usage", "id"), ("verdicts", "id")):
+        if pk in cols.get(t, set()):
+            n = count(f"SELECT COUNT(*) FROM {t} WHERE {pk}<=0")
+            if n:
+                add(f"rango:{t}.{pk}:{n} filas <=0")
+    for msg in _sequence_problems(db):
+        add(msg)
+    return problems
+
+
 def _integrity(db):
     """Integridad sin migrar, honesta en legado: huecos reales
     siempre listados y ok = integra o migrable (uv0/1/2 genuino
@@ -9634,8 +10091,16 @@ def _integrity(db):
         has_run = db.execute(
             "SELECT 1 FROM run WHERE id=1").fetchone() is not None
     norun = _norun_with_data(db)
+    try:
+        data_problems = _data_problems(db)
+    except sqlite3.Error as e:
+        data_problems = [f"error: {e}"]
     ok = (rows == ["ok"] and not fk and migrable and has_run
-          and not norun and not _schema_poisoned(problems))
+          and not norun and not _schema_poisoned(problems)
+          and not problems["missing_fks"]
+          and not problems["missing_autoincrement"]
+          and not problems["missing_checks"]
+          and not data_problems)
     return {"ok": ok, "integrity_check": rows,
             "foreign_key_violations": fk,
             "missing_tables": missing_tables,
@@ -9645,6 +10110,11 @@ def _integrity(db):
             "bad_objects": problems["bad_objects"],
             "extra_columns": problems["extra_columns"],
             "missing_indexes": problems["missing_indexes"],
+            "missing_fks": problems["missing_fks"],
+            "missing_autoincrement":
+                problems["missing_autoincrement"],
+            "missing_checks": problems["missing_checks"],
+            "data_problems": data_problems,
             "user_version": version,
             "schema_version": SCHEMA_VERSION, "counts": counts}
 
@@ -9681,7 +10151,7 @@ def _fsync_dir(path):
 
 
 def _cleanup_tmp(tmp):
-    for suffix in ("", "-wal", "-shm"):
+    for suffix in ("", "-wal", "-shm", "-journal"):
         with contextlib.suppress(OSError):
             os.unlink(tmp + suffix)
     with contextlib.suppress(OSError):
@@ -9694,8 +10164,23 @@ def cmd_backup(db, a):
         raise SystemExit("backup destino vacio")
     if os.path.isdir(dest):
         raise SystemExit(f"backup destino es un directorio: {dest}")
+    if dest.endswith(("-wal", "-shm", "-journal")) \
+            or dest.endswith(".board-marker.json"):
+        # 669: pisar el -wal/-shm/-journal de OTRA pizarra con
+        # --force destruia sus escrituras vivas; un destino con
+        # forma de sidecar/marcador nunca es un backup.
+        raise SystemExit(
+            f"backup destino parece sidecar/marcador de una"
+            f" pizarra: {dest}; elige un archivo de backup")
     if not os.path.islink(dest):
         _require_regular_file(dest, "backup destino")
+    parent = os.path.dirname(os.path.abspath(dest))
+    if not os.path.isdir(parent):
+        # 439: crear el arbol en silencio esconde un typo de ruta.
+        raise SystemExit(
+            f"backup: el directorio destino no existe o no es directorio: {parent};"
+            " crealo antes o elige otra ruta (no se crea en"
+            " silencio)")
     db_path = getattr(db, "db_path", None)
     if db_path and db_path != ":memory:":
         # La propia db, su -wal/-shm/-journal o su marcador como destino
@@ -9713,14 +10198,13 @@ def cmd_backup(db, a):
     result = _integrity(db)
     if not result["ok"]:
         raise SystemExit(f"no se respalda una pizarra corrupta: {result}")
-    parent = os.path.dirname(os.path.abspath(dest))
     tmp = dest + ".tmp-" + secrets.token_hex(4)
     try:
-        os.makedirs(parent, exist_ok=True)
         db.execute("VACUUM INTO ?", (tmp,))
+        # Nunca mas legible que 0600 aunque la pizarra lo sea.
         mode = 0o600
         if db_path and os.path.exists(db_path):
-            mode = os.stat(db_path).st_mode & 0o777
+            mode = (os.stat(db_path).st_mode & 0o600) or 0o600
         os.chmod(tmp, mode)
         with open(tmp, "rb") as f:
             os.fsync(f.fileno())
@@ -9876,8 +10360,16 @@ def cmd_restore(db, a):
         raise SystemExit(f"backup no existe: {src}")
     _require_regular_file(src, "backup origen")
     install = os.path.realpath(target)
+    parent = os.path.dirname(os.path.abspath(install))
+    if not os.path.isdir(parent):
+        # 439: idem backup, sin crear el arbol en silencio.
+        raise SystemExit(
+            f"restore: el directorio destino no existe o no es directorio: {parent};"
+            " crealo antes o elige otra ruta (no se crea en"
+            " silencio)")
     for protected in (target, install, install + "-wal",
-                      install + "-shm", _marker_path(target)):
+                      install + "-shm", install + "-journal",
+                      target + "-journal", _marker_path(target)):
         if _same_path(src, protected):
             raise SystemExit(
                 "restore: origen y destino son el mismo archivo"
@@ -9928,8 +10420,15 @@ def cmd_restore(db, a):
                     raise SystemExit(
                         "backup sin fila run pero con datos: no se"
                         " restaura huerfanando el run borrado")
-                parent = os.path.dirname(os.path.abspath(install))
-                os.makedirs(parent, exist_ok=True)
+                data_problems = _data_problems(sdb)
+                if data_problems:
+                    # 665-668: huerfanos/duplicados/datos corruptos
+                    # se rechazan ANTES de migrar el tmp (la
+                    # migracion ya no deduplica ni lava nada).
+                    raise SystemExit(
+                        "backup con datos corruptos:"
+                        f" {data_problems}; no se restaura,"
+                        " pizarra actual intacta")
                 tdb = sqlite3.connect(tmp)
                 try:
                     sdb.backup(tdb)
@@ -10004,16 +10503,16 @@ def cmd_restore(db, a):
             db.close()
         # --- Instalar. ---
         if kind == "corrupt":
-            mode = info["fingerprint"] and \
-                (os.stat(install).st_mode & 0o777)
-            os.chmod(tmp, mode or 0o600)
+            # 669: no heredar el modo del corrupto (0660/0644
+            # dejaba la restaurada legible por otros).
+            os.chmod(tmp, 0o600)
             with open(tmp, "rb") as f:
                 os.fsync(f.fileno())
             if _stat_fingerprint(install) != info["fingerprint"]:
                 raise SystemExit(
                     "restore abortado: el destino cambio durante"
                     " la validacion; no se pisa, reintenta")
-            for suffix in ("-wal", "-shm"):
+            for suffix in ("-wal", "-shm", "-journal"):
                 with contextlib.suppress(OSError):
                     os.unlink(install + suffix)
             os.replace(tmp, install)
@@ -10054,6 +10553,13 @@ def cmd_restore(db, a):
             finally:
                 src_db.close()
                 dst_db.close()
+            # 669: un destino vacio 0644 conservaba su modo tras
+            # el backup API; la restaurada nace siempre 0600.
+            with contextlib.suppress(OSError):
+                os.chmod(install, 0o600)
+            for suffix in ("-wal", "-shm", "-journal"):
+                with contextlib.suppress(OSError):
+                    os.chmod(install + suffix, 0o600)
     finally:
         if info["probe"] is not None:
             with contextlib.suppress(Exception):
@@ -10469,8 +10975,8 @@ def cmd_batch(db, a):
 
 def cmd_serve(db, a):
     """Serve sin secuestrar: fichero regular nunca se borra, socket
-    vivo no se roba, socket muerto se limpia solo si sigue siendo
-    el mismo inodo probado, y al cerrar solo se borra el socket
+    existente nunca se desvincula (670: bind sin listen es
+    indistinguible de muerto), y al cerrar solo se borra el socket
     propio (nunca el de otro serve que ocupo la ruta). Socket nace
     0600 (umask antes de bind). Handlers acotados con timeout de
     lectura; cola de escritura con deadline: si no entra en
@@ -10507,19 +11013,16 @@ def cmd_serve(db, a):
             probe.connect(a.socket)
         except OSError:
             probe.close()
-            # Solo borrar si sigue siendo el inodo probado muerto.
-            try:
-                now_st = os.lstat(a.socket)
-            except OSError:
-                now_st = None
-            if now_st is not None and (now_st.st_dev, now_st.st_ino) \
-                    == (st.st_dev, st.st_ino) \
-                    and stat_mod.S_ISSOCK(now_st.st_mode):
-                os.unlink(a.socket)
-            elif now_st is not None:
-                raise SystemExit(
-                    f"serve: {a.socket} cambio durante la"
-                    " comprobacion; no se borra")
+            # 670: connect rechazado NO prueba muerte: un dueno
+            # que hizo bind y aun no listen (o saturado/pausado)
+            # se ve igual. Desvincularlo le roba la ruta; el
+            # socket existente nunca se borra desde serve.
+            raise SystemExit(
+                f"serve: {a.socket} ya existe y no responde"
+                " (dueno muerto o aun sin listen/saturado: no se"
+                " puede distinguir); no se secuestra: si confirmas"
+                " que es de un serve muerto borralo tu o elige"
+                " otra ruta")
         else:
             probe.close()
             raise SystemExit(
@@ -10776,7 +11279,7 @@ def main():
             sys.stderr.write(f"error sqlite: {e}\n")
             raise SystemExit(1)
         except (OSError, UnicodeError, ValueError, OverflowError,
-                RecursionError) as e:
+                RecursionError, TypeError) as e:
             sys.stderr.write(f"error: {e}\n")
             raise SystemExit(1)
         return

@@ -17,6 +17,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 import unittest
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
@@ -523,6 +524,358 @@ class NestedServeBatchTest(H):
                            board.SERVE_QUEUE_TIMEOUT)
         self.assertGreater(board.SERVE_MAX_HANDLERS, 0)
         self.assertGreater(board.SERVE_READ_TIMEOUT, 0)
+
+
+class Fix3E10Test(H):
+    """665-671 y 439 (r3 v13)."""
+
+    def _rebuild_table(self, path, table, ddl, cols):
+        con = sqlite3.connect(path)
+        con.execute("PRAGMA foreign_keys=OFF")
+        con.execute(f"CREATE TABLE nueva_{table}({ddl})")
+        con.execute(f"INSERT INTO nueva_{table}({cols})"
+                    f" SELECT {cols} FROM {table}")
+        con.execute(f"DROP TABLE {table}")
+        con.execute(f"ALTER TABLE nueva_{table} RENAME TO {table}")
+        con.commit(); con.close()
+
+    def _cols(self, path, table):
+        con = sqlite3.connect(path)
+        cols = [r[1] for r in con.execute(
+            f"PRAGMA table_xinfo({table})")]
+        con.close()
+        return ",".join(cols)
+
+    def test_665_fk_omitida_huerfana_y_deferrable(self):
+        self.init()
+        self.ok("publish", "ana", "note", "hola",
+                "--severity", "important")
+        bak = self.backup()
+        # deliveries sin REFERENCES + huerfana 99999/fantasma.
+        path = os.path.join(self.dir, "sinfk.db")
+        shutil.copyfile(bak, path)
+        cols = self._cols(path, "deliveries")
+        self._rebuild_table(
+            path, "deliveries",
+            "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " event_seq INTEGER NOT NULL, recipient TEXT NOT NULL,"
+            " created_at TEXT NOT NULL, ack_at TEXT,"
+            " ack_impact TEXT DEFAULT ''", cols)
+        self.sql("INSERT INTO deliveries(event_seq,recipient,"
+                 "created_at) VALUES(99999,'fantasma','2026-01-01')",
+                 db=path)
+        text, code = self.runb("integrity", db=path)
+        self.assertNotEqual(code, 0)
+        result = json.loads(text)
+        self.assertFalse(result["ok"])
+        self.assertTrue(result["missing_fks"], result)
+        self.assertTrue(any("huerfano:deliveries" in x
+                            for x in result["data_problems"]), result)
+        self.bad("restore", path, "--yes")
+        # Sin huerfana: integrity no-ok pero migrable; abrir
+        # reconstruye con FK y queda integra.
+        self.sql("DELETE FROM deliveries WHERE event_seq=99999",
+                 db=path)
+        text, code = self.runb("integrity", db=path)
+        self.assertNotEqual(code, 0)
+        self.assertTrue(json.loads(text)["missing_fks"])
+        self.ok("snapshot", "--json", db=path)
+        self.assertTrue(self.ok("integrity", db=path)["ok"])
+        fks = self.sql("PRAGMA foreign_key_list(deliveries)", db=path)
+        self.assertEqual(len(fks), 2)
+        # FK DEFERRABLE INITIALLY DEFERRED: envenenada.
+        path2 = os.path.join(self.dir, "defer.db")
+        shutil.copyfile(bak, path2)
+        self._rebuild_table(
+            path2, "deliveries",
+            "id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            " event_seq INTEGER NOT NULL REFERENCES events(seq)"
+            " DEFERRABLE INITIALLY DEFERRED,"
+            " recipient TEXT NOT NULL REFERENCES agents(name),"
+            " created_at TEXT NOT NULL, ack_at TEXT,"
+            " ack_impact TEXT DEFAULT ''", cols)
+        text, code = self.runb("integrity", db=path2)
+        self.assertNotEqual(code, 0)
+        self.assertIn("fk-deferrable:deliveries",
+                      json.loads(text)["bad_objects"])
+        self.bad("restore", path2, "--yes")
+
+    def test_665_check_run_ausente(self):
+        self.init()
+        bak = self.backup()
+        path = os.path.join(self.dir, "sincheck.db")
+        shutil.copyfile(bak, path)
+        cols = self._cols(path, "run")
+        con = sqlite3.connect(path)
+        ddl = con.execute("SELECT sql FROM sqlite_master"
+                          " WHERE name='run'").fetchone()[0]
+        con.close()
+        self._rebuild_table(
+            path, "run",
+            ddl[ddl.index("(") + 1:ddl.rindex(")")]
+            .replace("CHECK(id=1)", ""), cols)
+        text, code = self.runb("integrity", db=path)
+        self.assertNotEqual(code, 0)
+        self.assertTrue(json.loads(text)["missing_checks"])
+        # Restore la reconstruye con CHECK y queda integra.
+        out = self.ok("restore", path, "--yes")
+        self.assertTrue(out["integrity"]["ok"])
+
+    def test_666_autoincrement_omitido_no_reutiliza(self):
+        self.init()
+        self.ok("publish", "ana", "note", "uno")
+        self.ok("publish", "ana", "note", "dos")
+        bak = self.backup()
+        path = os.path.join(self.dir, "sinai.db")
+        shutil.copyfile(bak, path)
+        cols = self._cols(path, "events")
+        con = sqlite3.connect(path)
+        ddl = con.execute("SELECT sql FROM sqlite_master"
+                          " WHERE name='events'").fetchone()[0]
+        con.close()
+        self._rebuild_table(
+            path, "events",
+            ddl[ddl.index("(") + 1:ddl.rindex(")")]
+            .replace("AUTOINCREMENT", ""), cols)
+        self.sql("DELETE FROM events WHERE seq=(SELECT MAX(seq)"
+                 " FROM events)", db=path)
+        text, code = self.runb("integrity", db=path)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(json.loads(text)["missing_autoincrement"],
+                         ["events"])
+        # Reconstruir no recupera el maximo borrado: restore y
+        # apertura RW rechazan en vez de reutilizar seq=2.
+        self.bad("restore", path, "--yes")
+        self.bad("snapshot", "--json", db=path)
+        # AUTOINCREMENT presente pero sequence rebajada: idem.
+        p2 = os.path.join(self.dir, "seq.db")
+        shutil.copyfile(bak, p2)
+        self.sql("UPDATE sqlite_sequence SET seq=0"
+                 " WHERE name='events'", db=p2)
+        text, code = self.runb("integrity", db=p2)
+        self.assertNotEqual(code, 0)
+        self.assertTrue(any(x.startswith("sequence:events")
+                            for x in
+                            json.loads(text)["data_problems"]))
+        self.bad("restore", p2, "--yes")
+        self.bad("publish", "ana", "note", "reutiliza", db=p2)
+
+    def test_667_unico_ausente_duplicados_e_indice_degradado(self):
+        self.init()
+        self.ok("publish", "ana", "note", "hola",
+                "--severity", "important")
+        bak = self.backup()
+        path = os.path.join(self.dir, "dup.db")
+        shutil.copyfile(bak, path)
+        self.sql("DROP INDEX idx_deliveries_unique", db=path)
+        self.sql("INSERT INTO deliveries(event_seq,recipient,"
+                 "created_at,ack_at,ack_impact)"
+                 " SELECT event_seq,recipient,created_at,ack_at,"
+                 "ack_impact FROM deliveries LIMIT 1", db=path)
+        text, code = self.runb("integrity", db=path)
+        self.assertNotEqual(code, 0)
+        result = json.loads(text)
+        self.assertIn("idx_deliveries_unique",
+                      result["missing_indexes"])
+        self.assertTrue(any("duplicado:deliveries" in x
+                            for x in result["data_problems"]), result)
+        antes = self.sql("SELECT COUNT(*) FROM deliveries", db=path)
+        self.bad("restore", path, "--yes")
+        # Sin dedup silencioso ni en restore ni al abrir.
+        self.assertEqual(
+            self.sql("SELECT COUNT(*) FROM deliveries", db=path),
+            antes)
+        self.bad("snapshot", "--json", db=path)
+        self.assertEqual(
+            self.sql("SELECT COUNT(*) FROM deliveries", db=path),
+            antes)
+        # Indice no unico parcial WHERE 0 / DESC+extra / NOCASE.
+        for name, ddl in (
+                ("where0", "DROP INDEX idx_events_task;"
+                           "CREATE INDEX idx_events_task"
+                           " ON events(task_id) WHERE 0"),
+                ("desc", "DROP INDEX idx_events_task;"
+                         "CREATE INDEX idx_events_task"
+                         " ON events(task_id DESC, seq)"),
+                ("nocase", "DROP INDEX idx_events_task;"
+                           "CREATE INDEX idx_events_task"
+                           " ON events(task_id COLLATE NOCASE)")):
+            p2 = os.path.join(self.dir, name + ".db")
+            shutil.copyfile(bak, p2)
+            self.sql(ddl.split(";")[0], db=p2)
+            self.sql(ddl.split(";")[1], db=p2)
+            text, code = self.runb("integrity", db=p2)
+            self.assertNotEqual(code, 0, name)
+            self.assertIn("index:idx_events_task",
+                          json.loads(text)["bad_objects"], name)
+
+    def test_668_datos_corruptos_y_watch_blob(self):
+        self.init()
+        self.ok("task", "t1", "--title", "tarea")
+        self.ok("publish", "ana", "finding", "fallo real",
+                "--meta", '{"location":"a.py:1","severity":"alta",'
+                          '"scenario":"escenario real del fallo",'
+                          '"evidence":"evidencia real del fallo",'
+                          '"fix":"arreglo real del fallo",'
+                          '"check":"comprobacion real del fallo"}')
+        bak = self.backup()
+        casos = [
+            ("status", "UPDATE events SET status='bogus'"),
+            ("verified", "UPDATE events SET status='verified'"
+                         " WHERE type='finding'"),
+            ("meta", "UPDATE events SET meta='no-json'"),
+            ("topics", "UPDATE events SET topics='no-json'"),
+            ("coste", "UPDATE tasks SET cost_usd=-5"),
+            ("blob", "UPDATE events SET summary=x'00ff'"),
+        ]
+        for name, query in casos:
+            path = os.path.join(self.dir, name + ".db")
+            shutil.copyfile(bak, path)
+            self.sql(query, db=path)
+            text, code = self.runb("integrity", db=path)
+            self.assertNotEqual(code, 0, name)
+            self.assertTrue(json.loads(text)["data_problems"], name)
+            self.bad("restore", path, "--yes")
+        # Watch con summary BLOB: sin traceback, emite la fila.
+        path = os.path.join(self.dir, "blob.db")
+        r = subprocess.run(
+            [sys.executable, BOARD_PY, "--db", path, "watch",
+             "--seconds", "1"],
+            capture_output=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn(b"Traceback", r.stderr)
+        self.assertIn(b'"seq"', r.stdout)
+
+    def test_669_restore_journal_modo_y_backup_wal_ajeno(self):
+        self.init()
+        self.ok("publish", "ana", "note", "hola")
+        bak = self.backup()
+        with open(self.db, "wb") as f:
+            f.write(b"corrupto" * 100)
+        os.chmod(self.db, 0o660)
+        for suf in ("-wal", "-shm", "-journal"):
+            with open(self.db + suf, "wb") as f:
+                f.write(b"rancio")
+        self.ok("restore", bak, "--yes")
+        self.assertFalse(os.path.exists(self.db + "-journal"))
+        self.assertEqual(os.stat(self.db).st_mode & 0o777, 0o600)
+        # Vacio 0644: tambien nace 0600.
+        open(self.db, "wb").close()
+        os.chmod(self.db, 0o644)
+        self.ok("restore", bak, "--yes")
+        self.assertEqual(os.stat(self.db).st_mode & 0o777, 0o600)
+        # Origen -journal del destino protegido.
+        with open(self.db + "-journal", "wb") as f:
+            f.write(b"x")
+        self.bad("restore", self.db + "-journal", "--yes")
+        os.unlink(self.db + "-journal")
+        # Backup --force sobre el -wal de otra pizarra: rechazado
+        # y el -wal intacto.
+        otra = os.path.join(self.dir, "otra.db")
+        self.init(db=otra)
+        wal = otra + "-wal"
+        if not os.path.exists(wal):
+            with open(wal, "wb") as f:
+                f.write(b"wal-ajeno")
+        with open(wal, "rb") as f:
+            antes = f.read()
+        self.bad("backup", wal, "--force")
+        with open(wal, "rb") as f:
+            self.assertEqual(f.read(), antes)
+
+    def test_439_backup_restore_no_crean_directorios(self):
+        self.init()
+        bak = self.backup()
+        dest = os.path.join(self.dir, "no", "existe", "bak.db")
+        text = self.bad("backup", dest)
+        self.assertIn("no existe", text)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "no")))
+        target = os.path.join(self.dir, "tampoco", "board.db")
+        text = self.bad("restore", bak, "--yes", db=target)
+        self.assertIn("no existe", text)
+        self.assertFalse(os.path.exists(
+            os.path.join(self.dir, "tampoco")))
+
+    def test_670_serve_no_secuestra_bind_sin_listen(self):
+        self.init()
+        sock = os.path.join(self.dir, "s.sock")
+        dueno = socket.socket(socket.AF_UNIX)
+        dueno.bind(sock)  # bind sin listen todavia
+        try:
+            r = subprocess.run(
+                [sys.executable, BOARD_PY, "--db", self.db,
+                 "serve", "--socket", sock],
+                capture_output=True, timeout=30)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("no se secuestra",
+                          r.stdout.decode() + r.stderr.decode())
+            # La ruta sigue siendo del dueno: puede escuchar.
+            self.assertTrue(os.path.exists(sock))
+            dueno.listen(1)
+            with socket.socket(socket.AF_UNIX) as cli:
+                cli.settimeout(5)
+                cli.connect(sock)
+                conn, _ = dueno.accept()
+                conn.close()
+        finally:
+            dueno.close()
+
+    def test_671_watch_reemplazo_inodo_y_deadline_backlog(self):
+        self.init()
+        self.ok("publish", "ana", "note", "antes")
+        bak = self.backup()
+        proc = subprocess.Popen(
+            [sys.executable, BOARD_PY, "--db", self.db, "watch",
+             "--seconds", "60"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True)
+        lineas = []
+
+        def leer():
+            for ln in proc.stdout:
+                lineas.append(ln)
+
+        hilo = threading.Thread(target=leer, daemon=True)
+        hilo.start()
+        try:
+            limite = time.time() + 10
+            while time.time() < limite and not any(
+                    "antes" in ln for ln in lineas):
+                time.sleep(0.05)
+            self.assertTrue(any("antes" in ln for ln in lineas),
+                            lineas)
+            # Restore sobre corrupto: inodo nuevo.
+            with open(self.db, "wb") as f:
+                f.write(b"corrupto" * 100)
+            self.ok("restore", bak, "--yes")
+            self.ok("publish", "ana", "note", "despues")
+            limite = time.time() + 30
+            while time.time() < limite and not any(
+                    "despues" in ln for ln in lineas):
+                time.sleep(0.05)
+            self.assertTrue(any("board-replaced" in ln
+                                for ln in lineas), lineas)
+            self.assertTrue(any("despues" in ln for ln in lineas),
+                            lineas)
+        finally:
+            proc.terminate()
+            proc.wait(timeout=10)
+        # Backlog grande con deadline corto: no drena todo.
+        con = sqlite3.connect(self.db)
+        run_id = con.execute(
+            "SELECT run_id FROM run WHERE id=1").fetchone()[0]
+        con.executemany(
+            "INSERT INTO events(ts,author,type,severity,confidence,"
+            "summary,run_id) VALUES('2026-01-01','ana','note',"
+            "'info','suspected',?,?)",
+            [(f"bulk {i}", run_id) for i in range(3000)])
+        con.commit(); con.close()
+        r = subprocess.run(
+            [sys.executable, BOARD_PY, "--db", self.db, "watch",
+             "--seconds", "0.01"],
+            capture_output=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertLess(len(r.stdout.decode().splitlines()), 3000)
 
 
 if __name__ == "__main__":

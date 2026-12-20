@@ -48,7 +48,20 @@ ninguno>' --agent <coordinador>`; la pizarra lo guarda como evento
 `final-report` (solo lider/coordinador, vigente y no rechazado;
 uno ajeno/rechazado/temprano no cuenta) y lo expone en `B report`
 (`final_report`). Coste cero no es coste conocido: tokens/usd >0 o
-motivo desconocido, nunca ambos. Tras `close` no se muta la pizarra
+motivo desconocido, nunca ambos. Coste automatico: el agente no
+conoce sus tokens y no los inventa; cierra con
+`task-status done --cost-unknown-reason 'runtime no entrega usage'`
+si hace falta y el coordinador ingiere el usage real con
+`enjambre.py ingest-usage --db <db> --by <lider> uso.jsonl`
+(filas {agent,task,provider,model,input,output,session},
+idempotente por session) o `B cost <tarea> --by <lider>` /
+`--lease-token <lease>` (vale tras done). `B report` da
+`cost_coverage` (% tareas done/agentes con usage). Token por
+agente: launch lo acuña, va solo en el brief 0600
+(`ENJAMBRE_AGENT_TOKEN`); board lo exige si el agente tiene hash
+(legado sin hash sigue igual) y el lider rota con
+`B agent <nombre> --role <rol> --rotate-token --by <lider>`.
+Tras `close` no se muta la pizarra
 (publish/task/agent/cost/claim/ack... rechazados): run nuevo solo con
 `init --force-new` explicito (init nunca pisa un run activo/cerrado;
 re-cierre solo `close --force --reason`, con historial y sin duplicar

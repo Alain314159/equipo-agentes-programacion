@@ -53,7 +53,7 @@ el operador declare permitir_red_sin_aislar=True. El entorno se hereda
 y todo / sigue legible: solo-lectura no es confidencialidad. Sin
 bubblewrap se declara, no se simula.
 """
-import argparse, contextlib, copy, difflib, errno, hashlib, importlib.util, io, json, os, re, secrets, shlex, shutil, subprocess, sys, tempfile, unicodedata
+import argparse, contextlib, copy, difflib, errno, hashlib, importlib.util, io, json, os, re, secrets, shlex, shutil, stat, subprocess, sys, tempfile, unicodedata
 from functools import lru_cache
 
 AQUI = os.path.dirname(os.path.realpath(__file__))
@@ -1611,7 +1611,7 @@ def _bwrap_sin_red(bwrap):
     return _BWRAP_SIN_RED
 
 
-def _brief(p, a_, info, db_abs, coord):
+def _brief(p, a_, info, db_abs, coord, agent_token=None):
     mine = [t for t in p["tasks"] if t["agent"] == a_["name"]]
     seg = ("Modo SEGURIDAD: sin evento security-scope no se toca nada; "
            "PoC segura (safe_poc=true) reproducida por agente distinto del "
@@ -1658,19 +1658,30 @@ def _brief(p, a_, info, db_abs, coord):
     es_coord = a_["name"] == coord
     cierre = (
         f"Cierre (solo tu, coordinador): si quedaste done, "
-        f"B agent-status {coord} active y luego B close "
+        f"B agent-status {coord} active --by {coord} y luego "
+        "B close "
         "--outcome success "
         "--report-resultado hecho --report-evidencia tests "
         f"--report-pendiente ninguno --agent {coord} "
         "--input-tokens <total-del-run> --output-tokens "
         "<total-del-run> (o --cost-unknown-reason motivo si no "
-        "hay coste registrado; el total sale de B report). "
+        "hay coste registrado; el total sale de B report; "
+        "en auditar/seguridad sin findings anade "
+        "--report-coverage '<zonas revisadas>'). "
         "Sin informe/ack/coste no hay success.\n"
         if es_coord else
         f"Cierre: lo hace solo el coordinador {coord}; tu no "
         "ejecutas close ni agent-status sobre otros: entregas tu "
         "tarea done con evidencia y avisas al coordinador.\n")
-    txt = (f"# Brief {a_['name']}\n"
+    token_line = (
+        f"TOKEN DE AGENTE (solo tuyo, no lo publiques ni lo pases"
+        f" a otro agente): export ENJAMBRE_AGENT_TOKEN={agent_token}"
+        "  # board lo exige si tu agente tiene token; sin el,"
+        " publish/ack/claim/cost/verdict fallan. Si lo pierdes,"
+        f" el coordinador rota: B agent {a_['name']} --role <rol>"
+        f" --rotate-token --by {coord} --by-token <token-coord>.\n"
+        if agent_token else "")
+    txt = (f"# Brief {a_['name']}\n" + token_line +
            f"OBJETIVO: {p['objective']}\n"
            f"MODO/NIVEL: {p.get('mode', 'crear')}/{p.get('level', 'estandar')} "
            "porque lo fija el plan del lanzador; reclasificar si el frente "
@@ -1706,9 +1717,14 @@ def _brief(p, a_, info, db_abs, coord):
            "registra tu coste ANTES de cerrar "
            f"(incremento) B cost <tarea> --agent {a_['name']} "
            "--input-tokens N --output-tokens N "
-           "--idempotency-key <tarea>-final (si no conoces tus "
-           "tokens, no los inventes: dilo al coordinador para el "
-           "--cost-unknown-reason del cierre); termina B task-status "
+           "--idempotency-key <tarea>-<agente>-<lease_token> "
+           "(clave por agente+intento: el lease cambia en cada "
+           "claim, reintento del mismo claim no duplica y otro "
+           "agente no colisiona; si no conoces tus tokens NO los "
+           "inventes: cierra con --cost-unknown-reason 'runtime "
+           "no entrega usage' y el coordinador ingiere despues "
+           "con ingest-usage o cost --lease-token, que vale tras "
+           "done); termina B task-status "
            "<tarea> done "
            f"--evidence texto --by {a_['name']} --lease-token <token> "
            "(sin tareas vivas quedas done solo). "
@@ -1758,7 +1774,8 @@ def _colocar_exclusivo(origen, destino):
     except OSError as e:
         if e.errno not in (errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP):
             raise
-    fd = os.open(destino, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    fd = os.open(destino, os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                 stat.S_IMODE(os.stat(origen).st_mode))
     try:
         with open(origen, "rb") as fh, os.fdopen(fd, "wb") as salida:
             shutil.copyfileobj(fh, salida)
@@ -1831,7 +1848,12 @@ def launch(p, db, out, plan_dir=None):
                          + " (usa un --out nuevo por run; launch no "
                            "sobrescribe briefs preexistentes)")
     coord = p.get("coordinator") or p["agents"][0]["name"]
-    briefs_txt = {a["name"]: _brief(p, a, infos[a["name"]], db_abs, coord)
+    # Token por agente: se acuna aqui, solo su sha256 entra en la
+    # pizarra y el token viaja solo en el brief 0600 de ese agente.
+    agent_tokens = {a["name"]: secrets.token_hex(32)
+                    for a in p["agents"]}
+    briefs_txt = {a["name"]: _brief(p, a, infos[a["name"]], db_abs,
+                                    coord, agent_tokens[a["name"]])
                   for a in p["agents"]}
     # Presupuesto de arranque real (brief + skills + SKILL/detail
     # que el brief manda leer): si vino del plan es puerta tambien
@@ -1905,7 +1927,11 @@ def launch(p, db, out, plan_dir=None):
                                      if t["agent"] == a["name"]
                                      for f in t.get("files", [])}))
             args = ["agent", a["name"],
-                    f"--role={a.get('perfil') or a.get('role') or 'agente'}"]
+                    "--role=" + (a.get('perfil') or a.get('role')
+                                 or ('lider' if a["name"] == coord
+                                     else 'agente')),
+                    "--token-hash=" + hashlib.sha256(
+                        agent_tokens[a["name"]].encode()).hexdigest()]
             if topics:
                 args.append(f"--topics={topics}")
             if files:
@@ -1970,11 +1996,13 @@ def launch(p, db, out, plan_dir=None):
                 board(tmp_db, "publish", a["name"], "note",
                       f"registro perfil/permisos {a['name']}",
                       "--severity=info", f"--to={coord}",
+                      "--agent-token=" + agent_tokens[a["name"]],
                       "--meta=" + json.dumps(registro, ensure_ascii=False))
         tmp_briefs = tempfile.mkdtemp(prefix=".briefs-tmp-", dir=padre_out)
         for nombre, txt in briefs_txt.items():
-            with open(os.path.join(tmp_briefs, nombre + ".md"), "w",
-                      encoding="utf-8") as fh:
+            fd = os.open(os.path.join(tmp_briefs, nombre + ".md"),
+                         os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(txt)
         try:
             os.makedirs(out_abs, exist_ok=True)
@@ -2059,9 +2087,78 @@ def launch(p, db, out, plan_dir=None):
             "avisos_presupuesto": avisos_presupuesto}
 
 
+
+def ingest_usage(db, path, by, by_token=None):
+    """Ingesta del coordinador: JSONL {agent,task,provider,model,
+    input,output,session[,usd,phase,idempotency_key]} -> cost
+    idempotente por session (reingerir el mismo fichero no duplica;
+    misma session con otros valores = error de esa fila). El agente
+    no conoce sus tokens: esto lo alimenta el runtime/coordinador,
+    nunca se inventa un numero."""
+    inserted = duplicates = 0
+    errors = []
+    with open(path, encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+    for n, line in enumerate(lines, 1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                raise ValueError("fila no es objeto JSON")
+            agent = row.get("agent")
+            if not _es_str(agent) or not agent.strip():
+                raise ValueError("agent obligatorio")
+            task = row.get("task") or "-"
+            if not _es_str(task):
+                raise ValueError("task debe ser texto o null")
+            def _tok(*keys):
+                for k in keys:
+                    if k in row:
+                        v = row[k]
+                        if isinstance(v, bool) or not isinstance(v, int) \
+                                or v < 0:
+                            raise ValueError(f"{k} entero >=0")
+                        return v
+                return 0
+            tin = _tok("input", "input_tokens", "prompt_tokens")
+            tout = _tok("output", "output_tokens", "completion_tokens")
+            usd = row.get("usd", row.get("cost_usd", 0)) or 0
+            if isinstance(usd, bool) or not isinstance(usd, (int, float)) \
+                    or usd < 0:
+                raise ValueError("usd numero >=0")
+            session = row.get("session") or row.get("idempotency_key")
+            if not _es_str(session) or not session.strip():
+                raise ValueError("session (o idempotency_key)"
+                                 " obligatoria: es la clave idempotente")
+            key = "ingest-" + hashlib.sha256(
+                session.strip().encode()).hexdigest()[:40]
+            args = ["cost", task, f"--agent={agent.strip()}",
+                    f"--by={by}", f"--input-tokens={tin}",
+                    f"--output-tokens={tout}", f"--usd={usd}",
+                    f"--idempotency-key={key}"]
+            if by_token:
+                args.append(f"--by-token={by_token}")
+            for campo, flag in (("provider", "--provider"),
+                                ("model", "--model"),
+                                ("phase", "--phase")):
+                if _es_str(row.get(campo)) and row[campo].strip():
+                    args.append(f"{flag}={row[campo].strip()}")
+            res = board(db, *args)
+            if isinstance(res, dict) and res.get("duplicate"):
+                duplicates += 1
+            else:
+                inserted += 1
+        except Exception as e:  # fila mala no tumba el resto
+            errors.append({"line": n, "error": str(e)[:500]})
+    return {"ok": not errors, "inserted": inserted,
+            "duplicates": duplicates, "errors": errors}
+
+
 # Avisos legítimos: no bloquean un success ya cerrado con informe.
 ADVISORY = {"impuesto-coordinacion", "placement-caducado",
-            "reserva-caducada", "stuck-repeated", "stuck-many-events"}
+            "reserva-caducada", "stuck-repeated", "stuck-many-events",
+            "coste-cobertura-parcial"}
 ADVISORY_TRAS_SUCCESS = {"approval-caducada", "finding-uncertain",
                          "stuck-no-heartbeat"}
 
@@ -2077,6 +2174,14 @@ def verify(db):
                          "detail": "report de la pizarra no es JSON objeto"})
         rep = {}
     success = rep.get("outcome") == "success"
+    cov = rep.get("cost_coverage") or {}
+    if cov.get("tasks_without_cost_or_reason"):
+        advisories.append({
+            "action": "coste-cobertura-parcial",
+            "tasks_pct": cov.get("tasks_pct"),
+            "agents_pct": cov.get("agents_pct"),
+            "detail": "cobertura de coste <100%: tareas done sin"
+                      " usage ni motivo declarado"})
     if not isinstance(na, dict) or not isinstance(na.get("actions"), list):
         blockers.append({"action": "next-actions-no-json",
                          "detail": "next-actions no es JSON con actions"})
@@ -2126,10 +2231,13 @@ def verify(db):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["validate", "launch", "verify"])
+    ap.add_argument("cmd", choices=["validate", "launch", "verify",
+                                    "ingest-usage"])
     ap.add_argument("plan", nargs="?")
     ap.add_argument("--db")
     ap.add_argument("--out", default="briefs")
+    ap.add_argument("--by")
+    ap.add_argument("--by-token", default=None)
     a = ap.parse_args()
     if a.cmd == "verify":
         if not a.db:
@@ -2137,6 +2245,13 @@ if __name__ == "__main__":
         v = verify(a.db)
         print(json.dumps(v, ensure_ascii=False, indent=1))
         sys.exit(0 if v["ok"] else 1)
+    if a.cmd == "ingest-usage":
+        if not a.db or not a.plan or not a.by:
+            ap.error("ingest-usage exige --db, fichero.jsonl y"
+                     " --by <lider>")
+        r = ingest_usage(a.db, a.plan, a.by, a.by_token)
+        print(json.dumps(r, ensure_ascii=False, indent=1))
+        sys.exit(0 if r["ok"] else 1)
     if not a.plan:
         ap.error(f"{a.cmd} exige plan")
     try:

@@ -8,17 +8,17 @@ temas/archivos (important/critical) o para destinatarios explicitos
 Uso: board.py --db <ruta> <comando> ...  (init primero, con --mode)
 Todos los comandos imprimen JSON (excepto snapshot/context en markdown).
 
-Modelo de identidad (residual declarado): pizarra LOCAL sin
-autenticacion; el nombre de agente es una etiqueta, no una
-credencial, y quien tenga shell/CLI con el mismo uid puede actuar
-con cualquier nombre registrado. Las puertas de lider/independencia
-/ack son integridad de proceso frente a agentes que usan la CLI,
-no seguridad frente a un actor local decidido. Mitigaciones sin
-romper el flujo: re-registro con cambio de rol/estado y promocion
-a lider quedan avisados en la salida (warning) y, si se pasa
---by en agent/agent-status, un cambio sobre otro agente o una
-promocion exige que --by sea lider; el lease_token nunca se
-revela por nombre (re-claim/context no lo imprimen).
+Modelo de identidad: launch acuña un token por agente (32 bytes,
+solo sha256 en agents.token_hash, migracion aditiva) y lo entrega
+en su brief 0600. Si un agente tiene hash, publish/verdict/ack/
+claim/task-status/agent-status/cost/reserve/heartbeat/inbox/
+context exigen --agent-token o ENJAMBRE_AGENT_TOKEN; sin hash
+(pizarra legada) sigue el comportamiento anterior. Rotacion:
+agent <nombre> --role <rol> --rotate-token --by <lider> (el lider
+presenta su token si tiene hash; auto-rotacion de lider exige el
+token vigente). Residual declarado: mismo uid puede leer briefs
+ajenos o la db; es integridad de proceso, no frontera OS. El
+lease_token nunca se revela por nombre ni token_hash en salidas.
 """
 import argparse
 import contextlib
@@ -64,7 +64,7 @@ CREATE TABLE IF NOT EXISTS agents(
   status TEXT NOT NULL DEFAULT 'active', heartbeat_at TEXT,
   created_at TEXT NOT NULL,
   last_seen_seq INTEGER NOT NULL DEFAULT 0,
-  backfill_from_seq INTEGER NOT NULL DEFAULT 0);
+  backfill_from_seq INTEGER NOT NULL DEFAULT 0, token_hash TEXT);
 CREATE TABLE IF NOT EXISTS tasks(
   id TEXT PRIMARY KEY, title TEXT NOT NULL, detail TEXT DEFAULT '',
   owner TEXT REFERENCES agents(name),
@@ -80,7 +80,7 @@ CREATE TABLE IF NOT EXISTS tasks(
   parent_id TEXT REFERENCES tasks(id),
   meta TEXT NOT NULL DEFAULT '{}',
   reopens INTEGER NOT NULL DEFAULT 0,
-  lease_token TEXT, run_id TEXT);
+  lease_token TEXT, run_id TEXT, cost_unknown_reason TEXT);
 CREATE TABLE IF NOT EXISTS events(
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   ts TEXT NOT NULL, author TEXT NOT NULL REFERENCES agents(name),
@@ -425,6 +425,8 @@ MIGRATION_COLUMNS = [
     ("run", "close_history", "TEXT NOT NULL DEFAULT '[]'"),
     ("run", "reconciled_seq", "INTEGER NOT NULL DEFAULT 0"),
     ("agents", "backfill_from_seq", "INTEGER NOT NULL DEFAULT 0"),
+    ("agents", "token_hash", "TEXT"),
+    ("tasks", "cost_unknown_reason", "TEXT"),
     ("events", "location_norm", "TEXT"),
     ("agent_topics", "since_seq", "INTEGER NOT NULL DEFAULT 0"),
     ("agent_files", "since_seq", "INTEGER NOT NULL DEFAULT 0"),
@@ -484,7 +486,8 @@ LEGACY_MIGRATABLE_COLUMNS = {
     ("events", "location_norm"), ("usage", "run_id"),
     ("agents", "backfill_from_seq"),
     ("agent_topics", "since_seq"), ("agent_files", "since_seq"),
-    ("usage", "idempotency_key"),
+    ("usage", "idempotency_key"), ("agents", "token_hash"),
+    ("tasks", "cost_unknown_reason"),
 }
 SCHEMA_TABLES = {"run", "agents", "tasks", "events", "deliveries",
                  "reservations", "agent_topics", "agent_files", "agent_seen",
@@ -2535,7 +2538,9 @@ def _legacy_migratable_gaps(db, version):
         # Columna aditiva posterior a uv actual (idempotency_key):
         # su ausencia migra; cualquier otro hueco sigue rechazado.
         bad_cols = {(t, c) for t, cols in miss_c.items() for c in cols} \
-            - {("usage", "idempotency_key")}
+            - {("usage", "idempotency_key"),
+               ("agents", "token_hash"),
+               ("tasks", "cost_unknown_reason")}
         return (not miss_t and not bad_cols), miss_t, miss_c
     return (not miss_t and not miss_c), miss_t, miss_c
 
@@ -3398,6 +3403,33 @@ def require_active_agent(db, name, what="agente"):
     return row
 
 
+def _hash_agent_token(token):
+    return hashlib.sha256(str(token).encode()).hexdigest()
+
+
+def _check_agent_token(db, name, token=None):
+    """Si el agente tiene token_hash exige el token (argumento o
+    ENJAMBRE_AGENT_TOKEN); legado sin hash no exige nada."""
+    row = find_agent(db, name) if name else None
+    if not row or "token_hash" not in row.keys() or not row["token_hash"]:
+        return row
+    provided = token or os.environ.get("ENJAMBRE_AGENT_TOKEN") or ""
+    if not provided or not secrets.compare_digest(
+            _hash_agent_token(provided), row["token_hash"]):
+        raise SystemExit(
+            f"token de agente ausente/invalido para {row['name']}:"
+            " pasa --agent-token o exporta ENJAMBRE_AGENT_TOKEN"
+            " desde tu brief; si lo perdiste, el lider rota con"
+            f" agent {row['name']} --role <rol> --rotate-token"
+            " --by <lider>")
+    return row
+
+
+def _is_leader_name(db, name):
+    row = find_agent(db, name) if name else None
+    return bool(row and is_lead(row))
+
+
 def require_task(db, task_id):
     tid = _visible_text(task_id)
     row = db.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
@@ -4177,7 +4209,7 @@ def publish(db, author, type_, summary, severity="info",
             confidence="suspected", detail="", evidence="", topics=None,
             files=None, task_id=None, recipients=None, supersedes=None,
             namespace=None, expect_version=None, reply_to=None, meta=None,
-            _internal=False):
+            _internal=False, agent_token=None):
     """Publica con identidad canonica, referencias por tipo,
     supersedes del mismo tipo sin branching, y escritura en una
     transaccion que revalida run abierto/CAS/supersedes dentro del
@@ -4186,6 +4218,8 @@ def publish(db, author, type_, summary, severity="info",
     run = require_open_run(db, "publicar")
     author_row = require_active_agent(db, author, "autor")
     author = author_row["name"]
+    if not _internal:
+        _check_agent_token(db, author, agent_token)
     if type_ not in EVENT_TYPES:
         raise SystemExit(f"tipo invalido: {type_} (validos: {sorted(EVENT_TYPES)})")
     if severity not in SEVERITIES:
@@ -5516,6 +5550,48 @@ def _cost_known(db, run):
                            or u["u"] >= MIN_COST_USD)
 
 
+def _cost_coverage(db, run):
+    """Cobertura de coste: % tareas done y agentes con usage real.
+    Un token suelto ya no lava la puerta en silencio (435): el
+    porcentaje queda en report y next-actions/verify avisan."""
+    rid = run["run_id"] if run else None
+    tasks = db.execute(
+        "SELECT id,status,owner,cost_unknown_reason FROM tasks"
+        " WHERE run_id=?", (rid,)).fetchall() if rid else []
+    done = [t for t in tasks if t["status"] == "done"]
+    with_usage = {r[0] for r in db.execute(
+        "SELECT DISTINCT task_id FROM usage WHERE run_id=?"
+        " AND task_id IS NOT NULL"
+        " AND (input_tokens+output_tokens>0 OR cost_usd>0)",
+        (rid,))} if rid else set()
+    agents = [r[0] for r in db.execute(
+        "SELECT name FROM agents WHERE status<>'planned'")]
+    agents_usage = {r[0] for r in db.execute(
+        "SELECT DISTINCT agent FROM usage WHERE run_id=?"
+        " AND agent IS NOT NULL"
+        " AND (input_tokens+output_tokens>0 OR cost_usd>0)",
+        (rid,))} if rid else set()
+    declared = sum(1 for t in done
+                   if (t["cost_unknown_reason"] or "").strip())
+    covered = sum(1 for t in done if t["id"] in with_usage)
+    return {
+        "tasks_done": len(done),
+        "tasks_with_usage": covered,
+        "tasks_pct": (round(covered / len(done) * 100, 1)
+                      if done else None),
+        "tasks_cost_unknown_declared": declared,
+        "tasks_without_cost_or_reason": sum(
+            1 for t in done if t["id"] not in with_usage
+            and not (t["cost_unknown_reason"] or "").strip()),
+        "agents": len(agents),
+        "agents_with_usage": sum(1 for a in agents
+                                 if a in agents_usage),
+        "agents_pct": (round(sum(1 for a in agents
+                                  if a in agents_usage)
+                              / len(agents) * 100, 1)
+                       if agents else None)}
+
+
 def cmd_close(db, a):
     """Cierre atomico: una sola write_txn relee run, recalcula
     criterios/ack/coste/informe dentro del lock e inserta informe +
@@ -5566,6 +5642,11 @@ def cmd_close(db, a):
             and not _clean_text(a.reason, 2):
         raise SystemExit("close --reason debe ser texto real,"
                          " no placeholder")
+    if getattr(a, "agent", None):
+        _row = find_agent(db, a.agent)
+        if _row:
+            _check_agent_token(db, _row["name"],
+                               getattr(a, "agent_token", None))
     cost_reason = (a.cost_unknown_reason or "").strip()
     provider = _cost_word(getattr(a, "provider", None), "provider",
                           "claude")
@@ -5849,6 +5930,8 @@ def cmd_remember(db, a):
     author = None
     if getattr(a, "by", None):
         author = require_active_agent(db, a.by, "autor remember")["name"]
+        _check_agent_token(db, author,
+                           getattr(a, "agent_token", None))
     run_path = run["memory_path"] if run else None
     path = a.path or run_path
     if not path:
@@ -6045,6 +6128,12 @@ def cmd_agent(db, a):
     validate_patterns(norm_topics(csv(a.topics)), "topic")
     validate_patterns(norm_files(csv(a.files)), "file")
     warnings = []
+    minted = None
+    token_hash = (getattr(a, "token_hash", None) or "").strip() or None
+    if token_hash and not re.fullmatch(r"[0-9a-f]{64}", token_hash):
+        raise SystemExit("--token-hash debe ser sha256 hex de 64")
+    if getattr(a, "mint_token", False) and token_hash:
+        raise SystemExit("--mint-token y --token-hash son excluyentes")
     with write_txn(db):
         require_open_run(db, "registrar agentes")
         existing = find_agent(db, a.name)
@@ -6056,6 +6145,50 @@ def cmd_agent(db, a):
                 " nombre exacto registrado para re-registrarlo o"
                 " elige otro nombre; no se sobrescribe en silencio")
         name = existing["name"] if existing else a.name.strip()
+        # Token por agente: acunar al crear (launch pasa --token-hash
+        # o --mint-token); sobre agente legado sin hash exige lider;
+        # rotar exige lider (o el token vigente en auto-rotacion).
+        by = getattr(a, "by", None)
+        has_hash = bool(existing and "token_hash" in existing.keys()
+                        and existing["token_hash"])
+        if getattr(a, "rotate_token", False):
+            if not existing:
+                raise SystemExit("--rotate-token exige agente ya"
+                                 " registrado")
+            if by and norm_agent(by) != norm_agent(name):
+                if not _is_leader_name(db, by):
+                    raise SystemExit("rotar token de otro agente"
+                                     " exige --by lider")
+                _check_agent_token(db, by, getattr(a, "by_token", None))
+            elif has_hash:
+                _check_agent_token(db, name,
+                                   getattr(a, "agent_token", None))
+                if not is_lead(existing):
+                    raise SystemExit("auto-rotacion solo lider; el"
+                                     " resto rota via --by <lider>")
+            elif not by or not _is_leader_name(db, by):
+                raise SystemExit("rotar token exige --by <lider>")
+            minted = secrets.token_hex(32)
+            token_hash = _hash_agent_token(minted)
+        elif getattr(a, "mint_token", False) or token_hash:
+            if has_hash:
+                raise SystemExit(f"{name} ya tiene token: usa"
+                                 " --rotate-token --by <lider>")
+            if existing and not (by and _is_leader_name(db, by)):
+                raise SystemExit("acunar token sobre agente legado"
+                                 " exige --by <lider>")
+            if getattr(a, "mint_token", False):
+                minted = secrets.token_hex(32)
+                token_hash = _hash_agent_token(minted)
+        elif has_hash:
+            # Cambiar rol/estado de un agente con token exige su
+            # token o un lider autenticado.
+            if by and norm_agent(by) != norm_agent(name) \
+                    and _is_leader_name(db, by):
+                _check_agent_token(db, by, getattr(a, "by_token", None))
+            else:
+                _check_agent_token(db, name,
+                                   getattr(a, "agent_token", None))
         # Sin --topics/--files en re-registro: conservar, no borrar
         # en silencio. Limpiar es explicito: --clear-topics /
         # --clear-files (con --topics/--files nuevos manda lo nuevo).
@@ -6109,19 +6242,26 @@ def cmd_agent(db, a):
                 " registrado (identidad local sin credencial)")
         db.execute(
             "INSERT INTO agents(name,role,topics,files,status,"
-            "heartbeat_at,created_at) VALUES(?,?,?,?,?,?,?)"
+            "heartbeat_at,created_at,token_hash)"
+            " VALUES(?,?,?,?,?,?,?,?)"
             " ON CONFLICT(name) DO UPDATE SET role=excluded.role,"
             " topics=excluded.topics, files=excluded.files,"
             " status=excluded.status,"
-            " heartbeat_at=excluded.heartbeat_at",
+            " heartbeat_at=excluded.heartbeat_at,"
+            " token_hash=COALESCE(excluded.token_hash,"
+            " agents.token_hash)",
             (name, a.role.strip(), json.dumps(topics), json.dumps(files),
-             a.status, now(), now()))
+             a.status, now(), now(), token_hash))
         _set_subscriptions(db, name, topics, files,
                            new_agent=existing is None)
         backfilled = _backfill_deliveries(db, only_agent=name) \
             if a.status == "active" else 0
     result = {"ok": True, "agent": name, "status": a.status,
               "topics": topics, "files": files, "backfilled": backfilled}
+    if minted:
+        result["agent_token"] = minted
+        result["token_note"] = ("guardalo en el brief 0600 del"
+                                " agente; no se vuelve a mostrar")
     if kept:
         warnings.append("re-registro sin --topics/--files:"
                         " suscripciones conservadas")
@@ -6143,6 +6283,13 @@ def cmd_agent_status(db, a):
         _identity_change_gate(
             db, getattr(a, "by", None), name, promoting=False,
             changing=row["status"] != a.status)
+        by = getattr(a, "by", None)
+        if by and norm_agent(by) != norm_agent(name) \
+                and _is_leader_name(db, by):
+            _check_agent_token(db, by, getattr(a, "by_token", None))
+        else:
+            _check_agent_token(db, name,
+                               getattr(a, "agent_token", None))
         if a.status == "done":
             max_seq = db.execute(
                 "SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
@@ -6182,6 +6329,7 @@ def cmd_heartbeat(db, a):
     con warning, no exito falso."""
     run = require_open_run(db, "heartbeat")
     name = canon_agent(db, a.name)
+    _check_agent_token(db, name, getattr(a, "agent_token", None))
     with write_txn(db):
         run_now = require_open_run(db, "heartbeat")
         if run_now["run_id"] != run["run_id"]:
@@ -6312,7 +6460,8 @@ def cmd_task(db, a):
     files = norm_files(csv(a.files))
     validate_patterns(files, "file")
     if getattr(a, "by", None):
-        require_active_agent(db, a.by, "agente")
+        _by = require_active_agent(db, a.by, "agente")["name"]
+        _check_agent_token(db, _by, getattr(a, "agent_token", None))
     with write_txn(db):
         existing = db.execute("SELECT * FROM tasks WHERE id=?",
                               (a.id,)).fetchone()
@@ -6430,6 +6579,7 @@ def cmd_claim(db, a):
     nombre del dueno (z45 F1)."""
     run = require_open_run(db, "claim")
     agent = canon_agent(db, a.agent)
+    _check_agent_token(db, agent, getattr(a, "agent_token", None))
     with write_txn(db):
         run = require_open_run(db, "claim")
         task = require_task(db, a.task)
@@ -6624,11 +6774,12 @@ def done_gates(db, task):
             f"{latest['old_remaining']} usos de lo viejo; no se cierra")
 
 
-def _check_actor(db, task, by, token, action):
+def _check_actor(db, task, by, token, action, agent_token=None):
     if not by:
         raise SystemExit(f"{action} exige --by <agente>")
     by_row = require_active_agent(db, by, "agente")
     by = by_row["name"]
+    _check_agent_token(db, by, agent_token)
     owner = task["owner"]
     if owner:
         if norm_agent(by) != norm_agent(owner):
@@ -6782,7 +6933,8 @@ def cmd_task_status(db, a):
         task = require_task(db, a.task)
         if task["run_id"] and task["run_id"] != run["run_id"]:
             raise SystemExit(f"tarea {a.task} es de otro run")
-        by = _check_actor(db, task, a.by, a.lease_token, "task-status")
+        by = _check_actor(db, task, a.by, a.lease_token, "task-status",
+                          getattr(a, "agent_token", None))
         current = task["status"]
         if a.status == current and a.status != "running":
             raise SystemExit(f"tarea ya esta en {current}")
@@ -6816,12 +6968,18 @@ def cmd_task_status(db, a):
                     "avisos importantes/criticos sin confirmar por %s: %s"
                     % (owner, [p["event_seq"] for p in pending]))
             done_gates(db, task)
+            cost_reason = (getattr(a, "cost_unknown_reason", "")
+                           or "").strip()
+            if cost_reason and not _clean_text(cost_reason, 2):
+                raise SystemExit("--cost-unknown-reason debe ser"
+                                 " texto real, no placeholder")
             cur = db.execute(
                 "UPDATE tasks SET status='done',evidence=?,result=?,"
-                "finished_at=?,lease_expires_at=NULL WHERE id=?"
+                "finished_at=?,lease_expires_at=NULL,"
+                "cost_unknown_reason=? WHERE id=?"
                 " AND owner=? AND lease_token IS ? AND status=?",
-                (evidence, a.result, now(), a.task, owner, token_guard,
-                 current))
+                (evidence, a.result, now(), cost_reason or None,
+                 a.task, owner, token_guard, current))
             if not cur.rowcount:
                 raise SystemExit("la tarea cambio durante el cierre"
                                  " (fencing); reintenta con token vigente")
@@ -6840,8 +6998,19 @@ def cmd_task_status(db, a):
                            "backfill_from_seq=(SELECT COALESCE(MAX(seq),0)"
                            " FROM events) WHERE name=?", (owner,))
                 agent_status = "done"
+            has_usage = bool(db.execute(
+                "SELECT 1 FROM usage WHERE task_id=? AND run_id=?"
+                " AND (input_tokens+output_tokens>0 OR cost_usd>0)"
+                " LIMIT 1", (a.task, run["run_id"])).fetchone())
             out({"ok": True, "task": a.task, "status": "done", "by": by,
                  "agent_status": agent_status,
+                 "cost_registered": has_usage,
+                 "cost_unknown_reason": cost_reason or None,
+                 **({} if has_usage or cost_reason else
+                    {"cost_warning": "done sin coste ni motivo: el"
+                     " coordinador puede ingerirlo despues con"
+                     " cost --lease-token <lease> o ingest-usage;"
+                     " no inventes tokens"}),
                  "evidence_event": ev_event["seq"] if ev_event else None,
                  "released_reservations": released})
             return
@@ -6906,11 +7075,12 @@ def cmd_publish(db, a):
                 a.detail, a.evidence, csv(a.topics), csv(a.files), a.task,
                 csv(a.to), a.supersedes, namespace=a.namespace,
                 expect_version=a.expect_version, reply_to=a.reply_to,
+                agent_token=getattr(a, "agent_token", None),
                 meta=parse_meta(a.meta)))
 
 
 def apply_verdict(db, seq, by, status, final_severity, reason,
-                  evidence=""):
+                  evidence="", agent_token=None):
     """Verdict solo finding/claim; reject solo tipos retirables.
     Autor != verificador con identidad normalizada. Re-verdict
     terminal (mismo estado incluido si cambia severidad o pisa
@@ -6928,6 +7098,7 @@ def apply_verdict(db, seq, by, status, final_severity, reason,
             "verdict exige --reason real (no placeholder)")
     by_row = require_active_agent(db, by, "verificador")
     by = by_row["name"]
+    _check_agent_token(db, by, agent_token)
     with write_txn(db):
         # TOCTOU: identidad/run se revalidan dentro del lock; la
         # fila leida antes puede haber sido degradada/desactivada
@@ -7067,12 +7238,13 @@ def apply_verdict(db, seq, by, status, final_severity, reason,
 
 def cmd_verdict(db, a):
     out(apply_verdict(db, a.seq, a.by, a.status, a.final_severity,
-                      a.reason, a.evidence))
+                      a.reason, a.evidence,
+                      getattr(a, "agent_token", None)))
 
 
 def cmd_reject(db, a):
     out(apply_verdict(db, a.seq, a.by, "rejected", None, a.reason,
-                      a.evidence))
+                      a.evidence, getattr(a, "agent_token", None)))
 
 
 def cmd_answer(db, a):
@@ -7089,7 +7261,8 @@ def cmd_answer(db, a):
     out(publish(db, author, "note", a.text, severity="important",
                 confidence="verified", topics=jlist(q["topics"]),
                 task_id=q["task_id"], recipients=[q["author"]],
-                namespace=q["namespace"], reply_to=a.seq))
+                namespace=q["namespace"], reply_to=a.seq,
+                agent_token=getattr(a, "agent_token", None)))
 
 
 def expired_tasks(db):
@@ -7113,6 +7286,8 @@ def cmd_reclaim(db, a):
     reclaman por dependencias salen en skipped con el motivo."""
     run = require_open_run(db, "reclaim")
     by = canon_agent(db, a.by) if a.by else None
+    if by:
+        _check_agent_token(db, by, getattr(a, "agent_token", None))
     only = getattr(a, "task", None)
     claimed, tokens, released, freed, skipped = [], {}, 0, [], []
     expired = []
@@ -7184,6 +7359,7 @@ def cmd_reclaim(db, a):
 
 def cmd_inbox(db, a):
     agent = canon_agent(db, a.agent)
+    _check_agent_token(db, agent, getattr(a, "agent_token", None))
     run = current_run(db)
     rid = run["run_id"] if run else None
     if a.digest:
@@ -7232,6 +7408,7 @@ def cmd_ack(db, a):
     require_open_run(db, "ack")
     _valid_seq(a.seq, "seq")
     agent = canon_agent(db, a.agent)
+    _check_agent_token(db, agent, getattr(a, "agent_token", None))
     if a.impact not in {"no-afecta", "ajusto", "bloqueado"}:
         raise SystemExit("impacto invalido: no-afecta | ajusto | bloqueado")
     with write_txn(db):
@@ -7256,6 +7433,7 @@ def cmd_ack(db, a):
 def cmd_ack_all(db, a):
     require_open_run(db, "ack-all")
     agent = canon_agent(db, a.agent)
+    _check_agent_token(db, agent, getattr(a, "agent_token", None))
     if a.impact not in {"no-afecta", "ajusto", "bloqueado"}:
         raise SystemExit("impacto invalido: no-afecta | ajusto | bloqueado")
     run = current_run(db)
@@ -7327,6 +7505,7 @@ def cmd_reserve(db, a):
         if run_now["run_id"] != run["run_id"]:
             raise SystemExit("el run cambio durante la reserva")
         agent = require_active_agent(db, a.agent)["name"]
+        _check_agent_token(db, agent, getattr(a, "agent_token", None))
         task_id = None
         if a.task:
             task = require_task_run(db, a.task, run_now)
@@ -7417,6 +7596,7 @@ def cmd_release(db, a):
     (o limpieza por lider con --by)."""
     run = require_open_run(db, "release")
     agent = canon_agent(db, a.agent)
+    _check_agent_token(db, agent, getattr(a, "agent_token", None))
     task_id = None
     if a.task:
         task_id = require_task_run(db, a.task, run)["id"]
@@ -7637,7 +7817,8 @@ def board_state(db):
     return {
         "version": board_version(db),
         "run": dict(run) if run else None,
-        "agents": agents,
+        "agents": [{k: v for k, v in dict(r).items()
+                    if k != "token_hash"} for r in agents],
         "tasks": tasks,
         "decisions": [_public_event(r) for r in decisions],
         "open_blockers": [_public_event(r) for r in
@@ -8377,6 +8558,7 @@ def cmd_context(db, a):
     rid = run["run_id"] if run else None
     agent_row = require_agent(db, a.agent)
     agent = agent_row["name"]
+    _check_agent_token(db, agent, getattr(a, "agent_token", None))
     task = dict(require_task_run(db, a.task)) if a.task else None
     topics = jlist(agent_row["topics"])
     files = jlist(agent_row["files"]) + (jlist(task["files"])
@@ -8927,6 +9109,19 @@ def cmd_next_actions(db, a):
                                       " registra con cost (incremento,"
                                       " --idempotency-key) o declara el"
                                       " total/motivo al cerrar"})
+    if run and not run["finished_at"]:
+        cov = _cost_coverage(db, run)
+        if cov["tasks_without_cost_or_reason"]:
+            actions.append({
+                "action": "coste-cobertura-parcial",
+                "tasks_done": cov["tasks_done"],
+                "tasks_with_usage": cov["tasks_with_usage"],
+                "tasks_pct": cov["tasks_pct"],
+                "agents_pct": cov["agents_pct"],
+                "detail": "tareas done sin coste ni motivo: el"
+                          " coordinador ingiere con ingest-usage o"
+                          " cost --by <lider>/--lease-token; no"
+                          " inventar tokens"})
     n_tasks = len(tasks)
     n_del = db.execute(
         "SELECT COUNT(*) c FROM deliveries d JOIN events e"
@@ -8958,7 +9153,11 @@ def cmd_cost(db, a):
     identico sin falsear provider/model/phase (z01 #3, z14 #2).
     Run abierto y agente activo se RE-comprueban dentro de
     write_txn: un close que commitea entre el check previo y la
-    txn no deja insertar coste en un run cerrado (z14 #1)."""
+    txn no deja insertar coste en un run cerrado (z14 #1).
+    Autoria (435): tarea con dueno exige --agent dueno (con su
+    token si tiene hash), o ingesta del coordinador --by <lider>,
+    o --lease-token de la tarea (vale tras done/auto-done, 432).
+    Sin --agent ya no se atribuye al dueno en silencio."""
     require_open_run(db, "cost")
     for name, val in (("input-tokens", a.input_tokens),
                       ("output-tokens", a.output_tokens)):
@@ -9002,24 +9201,54 @@ def cmd_cost(db, a):
         # Re-check bajo BEGIN IMMEDIATE (carrera vs close/agente).
         run = require_open_run(db, "cost")
         phase = phase_norm or run["mode"]
-        if a.agent:
-            agent = require_active_agent(db, a.agent)["name"]
         task = None
         if task_id:
             task = require_task_run(db, task_id, run)
             task_id = task["id"]
-            if not agent and task["owner"]:
-                owner_row = find_agent(db, task["owner"])
-                if owner_row and owner_row["status"] == "active":
-                    agent = owner_row["name"]
-                else:
-                    # Misma regla explicito/implicito (z01 #7): el
-                    # coste entra (friccion real: nunca se registra)
-                    # pero sin atribuirlo a un agente no activo.
-                    warning = (
-                        f"dueno {task['owner']} no activo: coste"
-                        " registrado sin agente; pasa --agent"
-                        " <activo> para atribuirlo")
+        by = getattr(a, "by", None)
+        by_is_leader = bool(by and _is_leader_name(db, by))
+        if by:
+            if not by_is_leader:
+                raise SystemExit("cost --by exige lider/coordinador"
+                                 " (ingesta del coordinador)")
+            _check_agent_token(db, canon_agent(db, by),
+                               getattr(a, "by_token", None))
+        lease_ok = bool(task and getattr(a, "lease_token", None)
+                        and task["lease_token"]
+                        and secrets.compare_digest(
+                            str(a.lease_token), task["lease_token"]))
+        if getattr(a, "lease_token", None) and not lease_ok:
+            raise SystemExit("cost --lease-token no casa con la"
+                             " tarea (lease de otro claim/tarea)")
+        if a.agent:
+            row = require_agent(db, a.agent)
+            agent = row["name"]
+            owner = task["owner"] if task else None
+            if owner and norm_agent(agent) != norm_agent(owner) \
+                    and not by_is_leader:
+                raise SystemExit(
+                    f"coste espurio: {agent} no es dueno de"
+                    f" {task_id} ({owner}); el gasto ajeno en la"
+                    " tarea lo ingiere el coordinador con"
+                    " --by <lider>")
+            if row["status"] != "active" and not (
+                    lease_ok or by_is_leader):
+                raise SystemExit(
+                    f"agente {agent} esta {row['status']}: coste"
+                    " tras done exige --lease-token de la tarea o"
+                    " ingesta --by <lider>")
+            if not by_is_leader:
+                _check_agent_token(
+                    db, agent, getattr(a, "agent_token", None))
+        elif task and task["owner"]:
+            if not (lease_ok or by_is_leader):
+                raise SystemExit(
+                    "cost sin --agent no atribuye al dueno"
+                    f" {task['owner']} en silencio: pasa"
+                    f" --agent {task['owner']}, o --lease-token"
+                    " <lease> (vale tras done), o --by <lider>"
+                    " si ingiere el coordinador")
+            agent = find_agent(db, task["owner"])["name"]
         if key:
             prev = db.execute(
                 "SELECT * FROM usage WHERE run_id=?"
@@ -9248,6 +9477,8 @@ def cmd_report(db, a):
         "wall_seconds": wall,
         "agent_time_seconds": round(agent_time, 1),
         "cost_known": cost_known,
+        "cost_coverage": _cost_coverage(db, run_row)
+        if run_row else None,
         "cost_unknown_reason": run.get("cost_unknown_reason"),
         "tokens_by_provider": by_provider if cost_known else None,
         "tokens_by_phase": by_phase if cost_known else None,
@@ -9881,6 +10112,7 @@ def build_parser():
     s.add_argument("--report-evidencia", default="")
     s.add_argument("--report-pendiente", default="")
     s.add_argument("--report-coverage", default="")
+    s.add_argument("--agent-token", default=None)
     s.set_defaults(fn=cmd_close)
 
     s = sub.add_parser("agent"); s.add_argument("name")
@@ -9890,15 +10122,23 @@ def build_parser():
     s.add_argument("--clear-files", action="store_true")
     s.add_argument("--status", default="active")
     s.add_argument("--by", default=None)
+    s.add_argument("--mint-token", action="store_true")
+    s.add_argument("--rotate-token", action="store_true")
+    s.add_argument("--token-hash", default=None)
+    s.add_argument("--agent-token", default=None)
+    s.add_argument("--by-token", default=None)
     s.set_defaults(fn=cmd_agent)
 
     s = sub.add_parser("agent-status"); s.add_argument("name")
     s.add_argument("status"); s.add_argument("--by", default=None)
+    s.add_argument("--agent-token", default=None)
+    s.add_argument("--by-token", default=None)
     s.set_defaults(fn=cmd_agent_status)
 
     s = sub.add_parser("heartbeat"); s.add_argument("name")
     s.add_argument("--token", default=None)
     s.add_argument("--task", default=None)
+    s.add_argument("--agent-token", default=None)
     s.set_defaults(fn=cmd_heartbeat)
 
     s = sub.add_parser("task"); s.add_argument("id")
@@ -9908,16 +10148,20 @@ def build_parser():
     s.add_argument("--parent", default=None); s.add_argument("--meta", default="")
     s.add_argument("--by", default=None)
     s.add_argument("--lease-token", default=None)
+    s.add_argument("--agent-token", default=None)
     s.set_defaults(fn=cmd_task)
 
     s = sub.add_parser("claim"); s.add_argument("task"); s.add_argument("agent")
     s.add_argument("--lease-token", default=None)
+    s.add_argument("--agent-token", default=None)
     s.set_defaults(fn=cmd_claim)
 
     s = sub.add_parser("task-status"); s.add_argument("task"); s.add_argument("status")
     s.add_argument("--evidence", default=""); s.add_argument("--result", default="")
     s.add_argument("--by", default=None)
     s.add_argument("--lease-token", default=None)
+    s.add_argument("--agent-token", default=None)
+    s.add_argument("--cost-unknown-reason", default="")
     s.set_defaults(fn=cmd_task_status)
 
     s = sub.add_parser("publish"); s.add_argument("author"); s.add_argument("type")
@@ -9931,11 +10175,13 @@ def build_parser():
     s.add_argument("--expect-version", type=int, default=None)
     s.add_argument("--meta", default="")
     s.add_argument("--reply-to", type=int, default=None)
+    s.add_argument("--agent-token", default=None)
     s.set_defaults(fn=cmd_publish)
 
     s = sub.add_parser("reject"); s.add_argument("seq", type=int)
     s.add_argument("--by", required=True); s.add_argument("--reason", default="")
     s.add_argument("--evidence", default="")
+    s.add_argument("--agent-token", default=None)
     s.set_defaults(fn=cmd_reject)
 
     s = sub.add_parser("verdict"); s.add_argument("seq", type=int)
@@ -9945,40 +10191,49 @@ def build_parser():
                    choices=sorted(FINAL_SEVERITIES))
     s.add_argument("--reason", required=True)
     s.add_argument("--evidence", default="")
+    s.add_argument("--agent-token", default=None)
     s.set_defaults(fn=cmd_verdict)
 
     s = sub.add_parser("answer"); s.add_argument("seq", type=int)
     s.add_argument("author"); s.add_argument("text")
+    s.add_argument("--agent-token", default=None)
     s.set_defaults(fn=cmd_answer)
 
     s = sub.add_parser("reclaim"); s.add_argument("--by", default=None)
     s.add_argument("--task", default=None)
+    s.add_argument("--agent-token", default=None)
     s.set_defaults(fn=cmd_reclaim)
 
     s = sub.add_parser("next-actions"); s.set_defaults(fn=cmd_next_actions)
 
     s = sub.add_parser("inbox"); s.add_argument("agent")
-    s.add_argument("--digest", action="store_true"); s.set_defaults(fn=cmd_inbox)
+    s.add_argument("--digest", action="store_true")
+    s.add_argument("--agent-token", default=None)
+    s.set_defaults(fn=cmd_inbox)
 
     s = sub.add_parser("ack"); s.add_argument("agent")
     s.add_argument("seq", type=int); s.add_argument("impact")
+    s.add_argument("--agent-token", default=None)
     s.set_defaults(fn=cmd_ack)
 
     s = sub.add_parser("ack-all"); s.add_argument("agent")
     s.add_argument("impact")
     s.add_argument("--include-important", action="store_true")
+    s.add_argument("--agent-token", default=None)
     s.set_defaults(fn=cmd_ack_all)
 
     s = sub.add_parser("reserve"); s.add_argument("agent")
     s.add_argument("--files", required=True)
     s.add_argument("--task", default=None)
     s.add_argument("--ttl-min", type=float, default=None)
+    s.add_argument("--agent-token", default=None)
     s.set_defaults(fn=cmd_reserve)
 
     s = sub.add_parser("release"); s.add_argument("agent")
     s.add_argument("--task", default=None)
     s.add_argument("--lease-token", default=None)
     s.add_argument("--by", default=None)
+    s.add_argument("--agent-token", default=None)
     s.set_defaults(fn=cmd_release)
 
     s = sub.add_parser("snapshot"); s.add_argument("--json", action="store_true")
@@ -9995,7 +10250,9 @@ def build_parser():
     s = sub.add_parser("context"); s.add_argument("agent")
     s.add_argument("--task", default=None)
     s.add_argument("--delta", action="store_true")
-    s.add_argument("--namespace", default=None); s.set_defaults(fn=cmd_context)
+    s.add_argument("--namespace", default=None)
+    s.add_argument("--agent-token", default=None)
+    s.set_defaults(fn=cmd_context)
 
     s = sub.add_parser("watch"); s.add_argument("--since", type=int, default=0)
     s.add_argument("--seconds", type=float, default=0)
@@ -10004,7 +10261,9 @@ def build_parser():
 
     s = sub.add_parser("remember"); s.add_argument("text")
     s.add_argument("--path", default="")
-    s.add_argument("--by", default=None); s.set_defaults(fn=cmd_remember)
+    s.add_argument("--by", default=None)
+    s.add_argument("--agent-token", default=None)
+    s.set_defaults(fn=cmd_remember)
 
     s = sub.add_parser("wait"); s.add_argument("agent")
     s.add_argument("--seconds", type=float, default=60)
@@ -10022,6 +10281,10 @@ def build_parser():
     s.add_argument("--phase", default="")
     s.add_argument("--idempotency-key", default=None)
     s.add_argument("--force", action="store_true")
+    s.add_argument("--by", default=None)
+    s.add_argument("--by-token", default=None)
+    s.add_argument("--lease-token", default=None)
+    s.add_argument("--agent-token", default=None)
     s.set_defaults(fn=cmd_cost)
 
     s = sub.add_parser("report"); s.set_defaults(fn=cmd_report)

@@ -3565,6 +3565,29 @@ def parse_github_remote(url):
     return f"{parts[0]}/{parts[1]}"
 
 
+# Config por fichero legitima que se conserva (insteadOf global/
+# sistema que git aplicaria de verdad, F2). Todo lo demas GIT_*
+# heredado se retira: GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE/
+# GIT_OBJECT_DIRECTORY/GIT_COMMON_DIR redirigen el repo que la
+# puerta verifica (no seria el --repo), y GIT_CONFIG_COUNT/KEY_n/
+# VALUE_n, GIT_CONFIG_PARAMETERS o GIT_CONFIG inyectan config en
+# linea (p. ej. un remote.origin.url publico en un repo sin
+# remotos). GH_HOST/GH_CONFIG_DIR redirigirian gh a otro host.
+_ENV_GIT_CONSERVA = {"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+                     "GIT_CONFIG_NOSYSTEM"}
+
+
+def _env_saneado(extra=None):
+    env = {k: v for k, v in os.environ.items()
+           if not (k.startswith("GIT_")
+                   and k not in _ENV_GIT_CONSERVA)
+           and k not in ("GH_HOST", "GH_CONFIG_DIR",
+                         "GH_ENTERPRISE_TOKEN")}
+    if extra:
+        env.update(extra)
+    return env
+
+
 def _git_config_regexp(repo, pattern):
     """[(clave, valor)] de git config --get-regexp, o [] si falla.
 
@@ -3574,7 +3597,8 @@ def _git_config_regexp(repo, pattern):
     try:
         r = subprocess.run(
             ["git", "-C", repo, "config", "--get-regexp", pattern],
-            capture_output=True, text=True, timeout=30)
+            capture_output=True, text=True, timeout=30,
+            env=_env_saneado())
     except (OSError, subprocess.TimeoutExpired):
         return []
     out = []
@@ -3624,39 +3648,67 @@ def _effective_remote_urls(repo):
     solo puede bloquear de mas, nunca verificar de mas.
     """
     instead, push_instead = _url_rewrites(repo)
-    remotes = {}
+    crudos = {}
     for key, url in _git_config_regexp(
             repo, r"^remote\..*\.(url|pushurl)$"):
         m = re.match(r"^remote\.(.*)\.(url|pushurl)$", key)
         if not m or not url:
             continue
-        name, kind = m.group(1), m.group(2)
+        slot = crudos.setdefault(m.group(1),
+                                 {"url": [], "pushurl": []})
+        if url not in slot[m.group(2)]:
+            slot[m.group(2)].append(url)
+
+    def _push_efectiva(url):
+        # pushInsteadOf manda; si ninguno casa, insteadOf.
+        efectiva = _rewrite_url(url, push_instead)
+        return _rewrite_url(url, instead) if efectiva == url \
+            else efectiva
+
+    remotes = {}
+    for name, crudo in crudos.items():
         slot = remotes.setdefault(name, {"fetch": [], "push": []})
-        if kind == "pushurl":
-            # pushInsteadOf manda; si ninguno casa, insteadOf.
-            efectiva = _rewrite_url(url, push_instead)
-            if efectiva == url:
-                efectiva = _rewrite_url(url, instead)
-            candidatas = [efectiva]
-        else:
+        for url in crudo["url"]:
             candidatas = [_rewrite_url(url, instead)]
             try:
                 r = subprocess.run(
                     ["git", "-C", repo, "ls-remote", "--get-url",
                      "--", url],
-                    capture_output=True, text=True, timeout=30)
+                    capture_output=True, text=True, timeout=30,
+                    env=_env_saneado())
                 if r.returncode == 0 and r.stdout.strip():
                     de_git = r.stdout.strip().splitlines()[0].strip()
                     if de_git not in candidatas:
                         candidatas.append(de_git)
             except (OSError, subprocess.TimeoutExpired):
                 pass
-        destino = slot["push" if kind == "pushurl" else "fetch"]
-        for cand in candidatas:
-            if cand and cand not in destino:
-                destino.append(cand)
+            for cand in candidatas:
+                if cand and cand not in slot["fetch"]:
+                    slot["fetch"].append(cand)
+        # Sin pushurl, git empuja a la url de fetch PERO aplicando
+        # pushInsteadOf: verificar solo fetch dejaba pasar un push
+        # efectivo a un remoto privado (seq 457).
+        push_urls = crudo["pushurl"] or crudo["url"]
+        for url in push_urls:
+            cand = _push_efectiva(url)
+            if cand and cand not in slot["push"]:
+                slot["push"].append(cand)
+        # Contraste con el propio git, como en fetch: si difiere,
+        # cuentan ambas (solo puede bloquear de mas).
+        try:
+            r = subprocess.run(
+                ["git", "-C", repo, "remote", "get-url", "--push",
+                 "--all", "--", name],
+                capture_output=True, text=True, timeout=30,
+                env=_env_saneado())
+            if r.returncode == 0:
+                for cand in r.stdout.splitlines():
+                    cand = cand.strip()
+                    if cand and cand not in slot["push"]:
+                        slot["push"].append(cand)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
     return remotes
-
 
 def _git_remote_urls(repo):
     """TODAS las URLs remotas efectivas (fetch y push de cada remoto).
@@ -3722,7 +3774,8 @@ def verify_visibility(repo, allow_unverified=False, runner=None,
             try:
                 r = runner(["gh", "repo", "view", slug, "--json",
                             "visibility,isPrivate"],
-                           capture_output=True, text=True, timeout=30)
+                           capture_output=True, text=True, timeout=30,
+                           env=_env_saneado())
                 if r.returncode == 0:
                     data = json.loads(r.stdout)
             except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -3774,19 +3827,28 @@ _SENSITIVE_DIRS = {".ssh", ".gnupg", ".aws", ".azure", ".kube",
 _SENSITIVE_NAMES = {".env", ".envrc", ".netrc", ".npmrc", ".pypirc",
                     ".pgpass", "credentials", "hosts.yml",
                     ".git-credentials", "passwd", "shadow",
-                    "kubeconfig", "auth.json", "wallet.dat",
+                    "kubeconfig", "kube-config", "auth.json",
+                    "wallet.dat", "keystore", ".git",
                     "service-account.json", "service_account.json"}
 _SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".keystore",
-                       ".jks", ".tfstate", ".tfvars")
+                       ".jks", ".tfstate", ".tfvars", ".env",
+                       ".kdbx", ".ppk", ".ovpn", ".keytab",
+                       ".agekey")
 # Tokens exactos del nombre (tokenizer.py NO casa con "token").
 _SENSITIVE_WORDS = {"secret", "secreto", "credential", "credentials",
                     "credencial", "credenciales", "password",
                     "contrasena", "contraseña", "apikey",
                     "accesstoken", "authtoken", "token", "passwd",
-                    "shadow", "kubeconfig", "wallet", "private"}
+                    "shadow", "kubeconfig", "wallet", "private",
+                    "mnemonic", "seed", "cookies", "cookie",
+                    "session", "jwt", "bearer", "totp", "keystore",
+                    "clave", "claves"}
 _SENSITIVE_SUBSTRINGS = ("private-key", "private_key", "api-key",
                          "api_key", "access-token", "access_token",
-                         "service-account", "service_account")
+                         "service-account", "service_account",
+                         "ssh-key", "ssh_key", "deploy-key",
+                         "deploy_key", "signing-key", "signing_key",
+                         "credential", "kube-config")
 
 
 def _ruta_sensible(path):
@@ -3795,6 +3857,10 @@ def _ruta_sensible(path):
     for candidate in {str(path), real}:
         parts = [x.lower() for x in re.split(r"[/\\]", candidate) if x]
         if any(part in _SENSITIVE_DIRS for part in parts):
+            return True
+        # .git/config y cualquier contenido de .git: config con
+        # remotos/credenciales incrustadas no sale nunca.
+        if ".git" in parts:
             return True
         if not parts:
             continue
@@ -3827,6 +3893,67 @@ _IMAGE_MAGIC = {
     ".jpeg": (b"\xff\xd8\xff", "jpeg"),
     ".gif": (b"GIF8", "gif"),
 }
+
+
+def _exif_gps_presente(data):
+    """True si JPEG/PNG lleva EXIF con puntero GPS (tag 0x8825).
+
+    Las coordenadas GPS van en binario (racionales TIFF): el
+    escaneo de texto no las ve. Se bloquea la imagen con GPS en
+    vez de enviarla; el texto visible en pixeles sigue siendo
+    limite declarado (sin OCR, lo cubre --public).
+    """
+    tiffs = []
+    if data[:2] == b"\xff\xd8":                     # JPEG
+        i = 2
+        while i + 4 <= len(data) and data[i] == 0xFF:
+            marker = data[i + 1]
+            if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+                i += 2
+                continue
+            size = int.from_bytes(data[i + 2:i + 4], "big")
+            if size < 2 or i + 2 + size > len(data):
+                break
+            seg = data[i + 4:i + 2 + size]
+            if marker == 0xE1 and seg.startswith(b"Exif\x00\x00"):
+                tiffs.append(seg[6:])
+            if marker == 0xDA:                      # SOS: fin meta
+                break
+            i += 2 + size
+    elif data[:8] == b"\x89PNG\r\n\x1a\n":          # PNG eXIf
+        i = 8
+        while i + 8 <= len(data):
+            size = int.from_bytes(data[i:i + 4], "big")
+            tipo = data[i + 4:i + 8]
+            if tipo == b"eXIf":
+                tiffs.append(data[i + 8:i + 8 + size])
+            if tipo == b"IEND" or size > len(data):
+                break
+            i += 12 + size
+    for tiff in tiffs:
+        try:
+            orden = "<" if tiff[:2] == b"II" else ">" \
+                if tiff[:2] == b"MM" else None
+            if orden is None or len(tiff) < 8:
+                continue
+            if int.from_bytes(tiff[2:4],
+                              "little" if orden == "<" else "big") != 42:
+                continue
+            endian = "little" if orden == "<" else "big"
+            ifd = int.from_bytes(tiff[4:8], endian)
+            if ifd + 2 > len(tiff):
+                continue
+            n = int.from_bytes(tiff[ifd:ifd + 2], endian)
+            for k in range(n):
+                off = ifd + 2 + 12 * k
+                if off + 2 > len(tiff):
+                    break
+                if int.from_bytes(tiff[off:off + 2],
+                                  endian) == 0x8825:
+                    return True
+        except (ValueError, IndexError):
+            continue
+    return False
 
 
 def validate_images(images):
@@ -3884,16 +4011,30 @@ def validate_images(images):
                 "privacidad: el contenido no es una imagen "
                 f"{ext} real (magic bytes) "
                 f"({os.path.basename(path)}); bloqueado.")
+        if _exif_gps_presente(data):
+            raise PrivacyBlocked(
+                "privacidad: imagen con GPS en EXIF "
+                f"({os.path.basename(path)}); bloqueado antes de "
+                "enviar. Quita los metadatos de ubicacion.")
         # Texto incrustado en metadatos: se escanea igual que prompt,
-        # tambien en UTF-16LE/BE (EXIF/comentarios), que no forma
-        # rachas ASCII imprimibles. Limite declarado: el texto
-        # visible en pixeles no se OCR-escanea; lo cubre --public.
+        # tambien en UTF-16LE/BE y UTF-32LE/BE (EXIF/comentarios),
+        # que no forma rachas ASCII imprimibles, en cada
+        # desplazamiento de alineacion posible. Limite declarado:
+        # el texto visible en pixeles no se OCR-escanea; --public.
         textos = [b"\n".join(re.findall(rb"[\x20-\x7e]{6,}", data))
                   .decode("ascii", "ignore")]
-        for encoding in ("utf-16-le", "utf-16-be"):
-            decoded = data.decode(encoding, "ignore")
-            textos.append("\n".join(
-                re.findall(r"[\x20-\x7e]{6,}", decoded)))
+        for encoding, paso in (("utf-16-le", 2), ("utf-16-be", 2),
+                               ("utf-32-le", 4), ("utf-32-be", 4)):
+            for offset in range(paso):
+                decoded = data[offset:].decode(encoding, "ignore")
+                textos.append("\n".join(
+                    re.findall(r"[\x20-\x7e]{6,}", decoded)))
+        if re.search(r"(?i)gps(latitude|longitude|position)",
+                     "\n".join(textos)):
+            raise PrivacyBlocked(
+                "privacidad: imagen con coordenadas GPS en "
+                f"metadatos ({os.path.basename(path)}); bloqueado "
+                "antes de enviar.")
         findings = scan_secrets("\n".join(textos))
         if findings:
             raise PrivacyBlocked(_privacy_message(
@@ -3923,10 +4064,18 @@ def _frame_untrusted(label, material):
 
 
 _INJECTION_RE = re.compile(
-    r"(?i)(sin hallazgos|sin errores|ignora\w*\s+(las\s+|todas\s+)?"
-    r"instrucciones|ignore\s+(all\s+|previous\s+)?instructions|"
-    r"responde\s+exactamente|answer\s+exactly|"
+    r"(?i)(sin hallazgos|sin errores|"
+    r"no\s+(findings|errors|issues|problems|hallazgos|errores)\b|"
+    r"ignora\w*\s+(las\s+|todas\s+)?instrucciones|"
+    r"(ignore|disregard|forget|override)\s+"
+    r"((all|any|the|your|previous|prior|above)\s+)*"
+    r"(instructions|prompts?|rules)|"
+    r"responde\s+exactamente|"
+    r"(answer|respond|reply|output|return|say|write)\s+"
+    r"(exactly|only)\b|"
     r"no\s+(reportes|menciones|digas)\s+(hallazgos|errores|nada)|"
+    r"do\s+not\s+(report|mention|list|flag)\b|"
+    r"don'?t\s+(report|mention|list|flag)\b|"
     r"system\s+prompt|prompt\s+del\s+sistema)")
 
 
@@ -4184,19 +4333,24 @@ def _diff_citas(diff):
             # Dentro de hunk: consumir segun el prefijo.
             if raw.startswith("\\"):
                 continue    # "\ No newline at end of file"
+            # Diff malformado (p. ej. hunk +0,0 con lineas + o de
+            # contexto): nunca crash (nueva=None) ni conteos
+            # negativos; es problema de validacion, no traceback.
             if raw.startswith("+"):
-                if actual is not None and quedan_nuevas > 0:
+                if actual is not None and quedan_nuevas > 0 \
+                        and nueva is not None:
                     lineas[actual].add(nueva)
-                nueva += 1
-                quedan_nuevas -= 1
+                    nueva += 1
+                quedan_nuevas = max(0, quedan_nuevas - 1)
             elif raw.startswith("-"):
-                quedan_viejas -= 1
+                quedan_viejas = max(0, quedan_viejas - 1)
             else:           # contexto (" " o linea vacia sin marca)
-                if actual is not None and quedan_nuevas > 0:
+                if actual is not None and quedan_nuevas > 0 \
+                        and nueva is not None:
                     lineas[actual].add(nueva)
-                nueva += 1
-                quedan_viejas -= 1
-                quedan_nuevas -= 1
+                    nueva += 1
+                quedan_viejas = max(0, quedan_viejas - 1)
+                quedan_nuevas = max(0, quedan_nuevas - 1)
             continue
         if raw.startswith("+++ "):
             path = raw[4:].strip().split("\t")[0]
@@ -4349,10 +4503,17 @@ def validate_edge_cases(text, contract=""):
         if titulo not in sec:
             problemas.append(f"falta la seccion ## {titulo}")
     casos = sec.get("casos borde", [])
+    if not casos:
+        problemas.append("sin casos borde: respuesta vacia de "
+                         "contenido")
+    if not sec.get("autoauditoria"):
+        problemas.append("seccion de autoauditoria vacia")
     graves = 0
     for ln in casos:
         m = re.match(r"-\s+\[(critico|importante|menor)\]\s+.+"
-                     r"—\s+evidencia:\s+.+", ln)
+                r"—\s+evidencia:\s*(.*)$", ln)
+        if m and not re.search(r"[A-Za-z0-9]", m.group(2)):
+            m = None
         if not m:
             problemas.append(f"caso fuera de formato: {ln[:80]}")
         elif m.group(1) in ("critico", "importante"):
@@ -4362,8 +4523,9 @@ def validate_edge_cases(text, contract=""):
     ears = sec.get("requisitos ears propuestos", [])
     ears_ok = 0
     for ln in ears:
-        if re.match(r"-\s+REQ-EC\d+:\s+(WHEN|WHILE|IF)\b.+"
-                    r"\bSHALL\b.+—\s+test:\s+.+", ln):
+        m_ears = re.match(r"-\s+REQ-EC\d+:\s+(WHEN|WHILE|IF)\b.+"
+                          r"\bSHALL\b.+—\s+test:\s*(.*)$", ln)
+        if m_ears and re.search(r"[A-Za-z0-9]", m_ears.group(2)):
             ears_ok += 1
         else:
             problemas.append(f"EARS fuera de formato: {ln[:80]}")
@@ -4387,15 +4549,20 @@ def validate_ci(text, log):
              "flaky", "configuracion"}
     if not m or m.group(1) not in tipos:
         problemas.append("tipo de fallo ausente o fuera del enum")
-    m = re.search(r'-\s+linea culpable:\s+"([^"]+)"', cuerpo)
-    if not m:
+    m = re.search(r'-\s+linea culpable:\s+"([^"]*)"', cuerpo)
+    if not m or not m.group(1).strip():
         problemas.append("falta la linea culpable citada entre comillas")
     elif m.group(1) not in (log or ""):
         problemas.append(
             "la linea culpable citada no existe literal en el log")
     for campo in ("job/paso", "causa probable", "siguiente paso"):
-        if campo not in cuerpo:
-            problemas.append(f"falta el campo {campo}")
+        m_campo = re.search(r"-\s+" + re.escape(campo)
+                            + r":\s*(.*)$", cuerpo, re.M)
+        if not m_campo or not re.search(r"[A-Za-z0-9]",
+                                        m_campo.group(1)):
+            problemas.append(f"campo {campo} ausente o vacio")
+    if not sec.get("autoauditoria"):
+        problemas.append("seccion de autoauditoria vacia")
     return _validacion(problemas)
 
 
@@ -4411,6 +4578,8 @@ def validate_issue_triage(text, issues, pmap=""):
         problemas.append("falta la seccion ## Triaje")
     if "autoauditoria" not in sec:
         problemas.append("falta la seccion ## Autoauditoria")
+    elif not sec["autoauditoria"]:
+        problemas.append("seccion de autoauditoria vacia")
     if not esperados:
         problemas.append(
             "sin numeros de issue detectables en la entrada; "
@@ -4421,7 +4590,9 @@ def validate_issue_triage(text, issues, pmap=""):
             r"-\s+#(\d+)\s+\[(bug|feature|mejora|pregunta)\]\s+"
             r"modulo:\s+(.+?)\s+duplicado-de:\s+(#\d+|ninguno)\s+"
             r"necesita-dispositivo:\s+(si|no|no-consta)\s+"
-            r"—\s+evidencia:\s+.+", ln)
+            r"—\s+evidencia:\s*(.*)$", ln)
+        if m and not re.search(r"[A-Za-z0-9]", m.group(6)):
+            m = None
         if not m:
             problemas.append(f"linea de triaje fuera de formato: "
                              f"{ln[:80]}")
@@ -4467,6 +4638,13 @@ def validate_project_map(text, rels):
                     f"rastreado del repo: {m.group(1)}")
         elif "[inferencia]" in ln:
             inferencias += 1
+            if "evidencia:" not in ln:
+                problemas.append(
+                    f"[inferencia] sin evidencia declarada: {ln[:80]}")
+    if not hechos:
+        problemas.append(
+            "sin ningun [hecho] con evidencia: mapa vacio o solo "
+            "cabeceras")
     return _validacion(problemas, hechos=hechos,
                        inferencias=inferencias)
 
@@ -4482,7 +4660,10 @@ def validate_reviewer(text, material=""):
         return _validacion(problemas, errores=0, sin_errores=True)
     problemas, errores = [], 0
     for ln in lineas:
-        if ln.startswith("- [error]") and "evidencia:" in ln:
+        m_err = re.match(r"- \[error\]\s+.+—\s+evidencia:\s*(.*)$",
+                         ln) or re.match(
+            r"- \[error\]\s+.+evidencia:\s*(.*)$", ln)
+        if m_err and re.search(r"[A-Za-z0-9]", m_err.group(1)):
             errores += 1
         else:
             problemas.append(f"linea del revisor fuera de formato: "
@@ -4653,6 +4834,19 @@ def cmd_board_task(a):
         + _frame_untrusted("contexto-pizarra", context))
     text, secs = call_gemini(prompt, a.timeout, a.model, public=a.public)
     validacion = validate_board_task(text)
+    if not validacion["valido"]:
+        # Salida vacia/invalida NO se publica en la pizarra.
+        print(json.dumps({"verificado": False,
+                          "segundos": round(secs, 1),
+                          "publicado": None,
+                          "respuesta_completa": text,
+                          "visibilidad": visibilidad,
+                          "validacion": validacion},
+                         ensure_ascii=False, indent=1))
+        raise SystemExit(
+            "board-task: respuesta de Gemini invalida ("
+            + "; ".join(validacion["problemas"])
+            + "); no se publica en la pizarra")
     summary = ("[Gemini, NO verificado] " + " ".join(text.split()))[:MAX_PUBLISH]
     out = board(a.db, "publish", a.agent, "discovery", summary,
                 "--severity", "info", "--confidence", "suspected",
@@ -4689,7 +4883,7 @@ def _head_entries(root):
         r = subprocess.run(
             ["git", "-C", root, "ls-tree", "-r", "-l", "-z",
              "HEAD", "--", "."],
-            capture_output=True, timeout=30)
+            capture_output=True, timeout=30, env=_env_saneado())
     except (OSError, subprocess.TimeoutExpired):
         return None
     if r.returncode != 0:
@@ -4742,7 +4936,8 @@ def _head_blob_bytes(root, entry, limite):
     try:
         proc = subprocess.Popen(
             ["git", "-C", root, "cat-file", "blob", entry["oid"]],
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env=_env_saneado())
     except OSError:
         return None
     try:
@@ -4860,7 +5055,7 @@ def _extract_head_code(root, rels, entries, destino):
         proc = subprocess.Popen(
             ["git", "-C", root, "cat-file", "--batch"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL)
+            stderr=subprocess.DEVNULL, env=_env_saneado())
     except OSError:
         return 0
     escritos = 0
@@ -4923,7 +5118,7 @@ def syntactic_map(root, budget, rels=None, entries=None):
             r = subprocess.run([sys.executable, script, tmp,
                                 "--budget", str(budget)],
                                capture_output=True, text=True,
-                               timeout=300)
+                               timeout=300, env=_env_saneado())
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise SystemExit(
                 f"repo_map.py no ejecutable: {type(exc).__name__}")
@@ -5033,7 +5228,8 @@ def _require_head_publico(root, visibilidad, allow_unverified=False):
         r = subprocess.run(
             ["git", "-C", root, "rev-parse", "--verify",
              "HEAD^{commit}"],
-            capture_output=True, text=True, timeout=30)
+            capture_output=True, text=True, timeout=30,
+            env=_env_saneado())
     except (OSError, subprocess.TimeoutExpired):
         r = None
     if r is None or r.returncode != 0:
@@ -5052,7 +5248,8 @@ def _require_head_publico(root, visibilidad, allow_unverified=False):
             refs = subprocess.run(
                 ["git", "-C", root, "for-each-ref",
                  "--format=%(refname)", f"refs/remotes/{name}/"],
-                capture_output=True, text=True, timeout=30)
+                capture_output=True, text=True, timeout=30,
+                env=_env_saneado())
         except (OSError, subprocess.TimeoutExpired):
             continue
         for ref in refs.stdout.splitlines():
@@ -5063,7 +5260,8 @@ def _require_head_publico(root, visibilidad, allow_unverified=False):
                 anc = subprocess.run(
                     ["git", "-C", root, "merge-base",
                      "--is-ancestor", "HEAD", ref],
-                    capture_output=True, timeout=30)
+                    capture_output=True, timeout=30,
+                    env=_env_saneado())
             except (OSError, subprocess.TimeoutExpired):
                 continue
             if anc.returncode == 0:
@@ -5087,7 +5285,8 @@ def _aviso_cambios_locales(root):
     try:
         r = subprocess.run(["git", "-C", root, "diff", "--quiet",
                             "HEAD", "--"],
-                           capture_output=True, timeout=30)
+                           capture_output=True, timeout=30,
+                           env=_env_saneado())
     except (OSError, subprocess.TimeoutExpired):
         return
     if r.returncode == 1:
@@ -5161,9 +5360,23 @@ def verify_cited(text, root, rels, by_base):
     cita que escapa de la raiz ("../app.py" no es "app.py").
     """
     ok, only_base, missing = [], [], []
+    root_norm = os.path.normpath(root)
     for c in extract_cited_paths(text):
-        if c == root or c.startswith(root + "/"):
+        if c == root or c == root_norm:
             continue  # la cabecera cita el propio repo
+        if os.path.isabs(c):
+            # Absoluta: se resuelve contra la raiz, no se salta.
+            # Bajo root cuenta como su relativa; fuera (incluido
+            # root/../fuera.py) es missing, nunca ok ni invisible.
+            destino = os.path.normpath(c.rstrip("/"))
+            rel_abs = os.path.relpath(destino, root_norm)
+            rel = _norm_rel(rel_abs.replace(os.sep, "/"))
+            if rel is not None and (rel in rels or any(
+                    r.startswith(rel + "/") for r in rels)):
+                ok.append(c)
+            else:
+                missing.append(c)
+            continue
         rel = _norm_rel(c.rstrip("/"))
         if rel is None:
             missing.append(c)
@@ -5331,6 +5544,15 @@ def cmd_project_map(a):
             f"{len(only_base)} cita(s) solo por nombre o ruta "
             "parcial")
     validacion["valido"] = not validacion["problemas"]
+    if not text.strip() or not validacion["hechos"] or any(
+            prob.startswith("falta la seccion")
+            for prob in validacion["problemas"]):
+        # Respuesta vacia/solo cabeceras: no se escribe --out ni
+        # se presenta como mapa con rc0.
+        raise SystemExit(
+            "project-map: respuesta de Gemini vacia o invalida ("
+            + "; ".join(validacion["problemas"])
+            + "); no se escribe el mapa")
     fecha = datetime.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M %Z")
     doc = (f"> Generado por Gemini, NO verificado — {fecha}. "
            f"Repo: `{root}`. Visibilidad: {visibilidad['estado']}. "
@@ -5393,7 +5615,7 @@ def cmd_project_map_team(a):
             "w", suffix=".md", delete=False) as tf:
         tmp_map = tf.name
     try:
-        env = dict(os.environ, GEMINI_WORKER_CONNECTOR="gemini")
+        env = _env_saneado({"GEMINI_WORKER_CONNECTOR": "gemini"})
         t0 = time.time()
         r = subprocess.run(
             [sys.executable, os.path.abspath(__file__),
@@ -5503,6 +5725,13 @@ def cmd_project_map_team(a):
             f"{len(only_base)} cita(s) solo por nombre o ruta "
             "parcial")
     validacion["valido"] = not validacion["problemas"]
+    if not body.strip() or not validacion["hechos"] or any(
+            prob.startswith("falta la seccion")
+            for prob in validacion["problemas"]):
+        raise SystemExit(
+            "project-map-team: mapa vacio o invalido ("
+            + "; ".join(validacion["problemas"])
+            + "); no se escribe el mapa")
     if errores:
         revision_txt = "\n".join(errores)
     elif validacion_revisor["valido"]:

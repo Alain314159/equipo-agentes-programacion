@@ -321,6 +321,28 @@ class CiDocsTest(unittest.TestCase):
         self.assertEqual(
             sum(1 for l in lineas if l.startswith("- uses: actions/checkout@")),
             lineas.count("persist-credentials: false"))
+        # 636: permisos minimos fijados (write pondria rojo aqui,
+        # antes pasaba: mutacion M12 de v16), timeout en TODOS los
+        # jobs, matriz y shards fijados, fail-fast off, job lint.
+        self.assertIn("permissions:\n  contents: read", wf)
+        self.assertNotIn("contents: write", wf)
+        self.assertNotIn("write-all", wf)
+        jobs = [l for l in lineas if l in ("test:", "lint:")]
+        self.assertEqual(len(jobs), 2, jobs)
+        self.assertEqual(lineas.count("timeout-minutes: 15"), 2)
+        self.assertIn("fail-fast: false", wf)
+        self.assertIn(
+            'python-version: ["3.10", "3.11", "3.12", "3.13"]', wf)
+        self.assertIn("shard: [0, 1]", wf)
+        self.assertIn("--shard ${{ matrix.shard }}/2", wf)
+        self.assertIn("--docs-python 3.12", wf)
+        # Lint y tests salen de ci_local.py (634: lo mismo en local
+        # que en CI, ruff fijado en un solo sitio).
+        self.assertIn("python ci_local.py --tests-only", wf)
+        self.assertIn("python ci_local.py --lint-only", wf)
+        ci = self._leer("ci_local.py")
+        self.assertIn('RUFF_VERSION = "0.17.8"', ci)
+        self.assertIn('"check", "scripts", "tests"', ci)
         # push solo a main (el PR cubre las ramas) y cancelacion
         # solo en pull_request: main nunca se cancela a si mismo.
         self.assertIn("branches: [main]", wf)
@@ -328,13 +350,13 @@ class CiDocsTest(unittest.TestCase):
             "cancel-in-progress: ${{ github.event_name == "
             "'pull_request' }}", wf)
         self.assertIn("head.repo.full_name", wf)
-        # Smoke no duplicado: el discover ya incluye el test de docs.
+        # Smoke no duplicado: docs va en su shard, una sola pata.
         self.assertNotIn("test_auditoria_docs.py' -v", wf)
-        self.assertIn("unittest discover -s tests -v", wf)
         # Acciones fijadas por SHA completo con version exacta.
         for linea in wf.splitlines():
             if "uses: actions/" in linea:
                 self.assertRegex(linea, r"@[0-9a-f]{40} # v\d+\.\d+\.\d+")
+
 
     def test_dependabot_agrupado_y_gitignore_work(self):
         dep = self._leer(".github", "dependabot.yml")

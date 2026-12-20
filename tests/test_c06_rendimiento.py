@@ -1,5 +1,5 @@
 """Regresion c06: rendimiento board (z20/z22/z46)."""
-import io, json, os, sqlite3, sys, unittest
+import json, os, sqlite3, sys, unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 sys.path.insert(0, os.path.dirname(__file__))
 import harness  # noqa: E402

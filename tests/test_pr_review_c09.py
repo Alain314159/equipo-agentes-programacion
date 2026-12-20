@@ -198,6 +198,7 @@ class CiC09Test(unittest.TestCase):
 class RepoTemporal(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.repo = self.tmp.name
         self.git("init", "-q")
         self.git("config", "user.email", "t@t.t")

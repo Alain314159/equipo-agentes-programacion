@@ -34,7 +34,7 @@ class TokenTest(Base):
         self.ok("task", "t1", "--title", "uno")
         self.bad("claim", "t1", "ana")                      # sin token
         self.bad("claim", "t1", "ana", "--agent-token", "malo")
-        c = self.ok("claim", "t1", "ana", "--agent-token", self.ana)
+        self.ok("claim", "t1", "ana", "--agent-token", self.ana)
         self.bad("publish", "ana", "note", "hola real")
         self.ok("publish", "ana", "note", "hola real",
                 "--agent-token", self.ana)

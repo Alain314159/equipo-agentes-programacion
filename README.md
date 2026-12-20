@@ -106,7 +106,7 @@ entera: `python3 -m unittest discover -s tests -p 'test_auditoria_docs.py'`
 ```bash
 git clone <url-de-este-repo> enjambre
 cd enjambre
-python3 -m unittest discover -s tests   # comprobar que todo pasa
+python3 ci_local.py   # lint + suite igual que CI (ruff fijado en venv local si falta)
 ```
 
 El bloque siguiente es ejecutable tal cual desde la raíz del repo y

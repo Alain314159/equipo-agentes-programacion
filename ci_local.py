@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""CI en local, igual que .github/workflows/test.yml (634/679).
+
+Uso:
+  python3 ci_local.py                 # lint + suite entera
+  python3 ci_local.py --lint-only     # solo ruff (version fijada)
+  python3 ci_local.py --tests-only    # solo suite, con timings
+  python3 ci_local.py --shard 0/2     # mitad de la suite (CI)
+  python3 ci_local.py --list-shard 0/2
+
+Antes la suite local verde no incluia lint y main se puso rojo en
+CI con 7 errores F401/F541/F841 (634): este script corre compileall
++ ruff + unittest, lo mismo que el workflow, y el workflow lo llama
+a el (una sola definicion de los pasos). Ruff se usa del PATH si es
+la version fijada; si no, se instala en un venv local cacheado
+(~/.cache/enjambre-ci-venv), nunca en el Python del sistema.
+
+679: la suite se reparte por archivo entre shards con pesos CPU
+medidos (v08) y se imprimen timings por archivo; el smoke de docs
+(test_auditoria_docs, bloques README) corre en una sola pata de la
+matriz (--docs-python), no en las cuatro.
+"""
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+RUFF_VERSION = "0.17.8"
+# Pesos CPU aproximados por archivo (perfil v08, segundos) para
+# repartir shards equilibrados; el resto pesa 1.
+PESOS = {
+    "test_auditoria_board.py": 137,
+    "test_auditoria_mcp.py": 38,
+    "test_board_mcp.py": 31,
+    "test_auditoria_docs.py": 13,
+    "test_board.py": 12,
+    "test_fix_c08_gemini.py": 10,
+    "test_escaner_bloque_comun.py": 7,
+    "test_fix2_d06_gemini_pr.py": 6,
+    "test_board_restore_serve.py": 5,
+}
+DOCS_FILE = "test_auditoria_docs.py"
+
+
+def test_files():
+    tests = os.path.join(ROOT, "tests")
+    return sorted(f for f in os.listdir(tests)
+                  if f.startswith("test_") and f.endswith(".py"))
+
+
+def shard_files(index, total):
+    """Reparto greedy por peso: archivos pesados primero, cada uno
+    al shard con menos peso acumulado. Determinista."""
+    shards = [[] for _ in range(total)]
+    loads = [0] * total
+    for name in sorted(test_files(),
+                       key=lambda f: (-PESOS.get(f, 3), f)):
+        i = min(range(total), key=lambda k: loads[k])
+        shards[i].append(name)
+        loads[i] += PESOS.get(name, 3)
+    return sorted(shards[index])
+
+
+def _ruff_ok(path):
+    try:
+        out = subprocess.run([path, "--version"], capture_output=True,
+                             text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return out.returncode == 0 and RUFF_VERSION in out.stdout
+
+
+def find_ruff(no_install=False):
+    found = shutil.which("ruff")
+    if found and _ruff_ok(found):
+        return found
+    venv = os.path.join(os.path.expanduser("~"), ".cache",
+                        "enjambre-ci-venv")
+    ruff = os.path.join(venv, "bin", "ruff")
+    if os.path.exists(ruff) and _ruff_ok(ruff):
+        return ruff
+    if no_install:
+        return None
+    print(f"instalando ruff=={RUFF_VERSION} en venv local {venv}")
+    subprocess.run([sys.executable, "-m", "venv", venv],
+                   check=True, timeout=300)
+    pip = os.path.join(venv, "bin", "pip")
+    subprocess.run([pip, "-q", "install", f"ruff=={RUFF_VERSION}"],
+                   check=True, timeout=600)
+    return ruff if _ruff_ok(ruff) else None
+
+
+def run_step(argv, timeout=1800):
+    print("+", " ".join(argv), flush=True)
+    return subprocess.run(argv, cwd=ROOT, timeout=timeout).returncode
+
+
+def lint(no_install=False):
+    ruff = find_ruff(no_install=no_install)
+    if not ruff:
+        print(f"ruff=={RUFF_VERSION} no disponible y --no-install; "
+              "lint NO ejecutado (CI si lo corre)", file=sys.stderr)
+        return 1
+    return run_step([ruff, "check", "scripts", "tests", "ci_local.py"])
+
+
+def tests(shard=None, python_version=None, docs_python=None):
+    rc = run_step([sys.executable, "-m", "compileall", "-q",
+                   "scripts", "tests"])
+    if rc:
+        return rc
+    files = shard_files(*shard) if shard else test_files()
+    if docs_python and python_version and \
+            python_version != docs_python and DOCS_FILE in files:
+        print(f"smoke docs solo en Python {docs_python}; "
+              f"esta pata ({python_version}) lo salta por diseno")
+        files = [f for f in files if f != DOCS_FILE]
+    timings = []
+    failures = []
+    for name in files:
+        module = "tests." + name[:-3]
+        cpu0 = time.process_time()
+        wall0 = time.time()
+        rc = run_step([sys.executable, "-m", "unittest", module],
+                      timeout=1800)
+        timings.append((name, time.process_time() - cpu0,
+                        time.time() - wall0, rc))
+        if rc:
+            failures.append(name)
+    print("\n== timings por archivo (CPU del padre no incluye hijos; "
+          "wall si) ==")
+    for name, _cpu, wall, rc in sorted(timings, key=lambda t: -t[2]):
+        print(f"{wall:8.1f}s wall  {'OK ' if rc == 0 else 'FAIL'}  {name}")
+    print(f"total wall {sum(t[2] for t in timings):.1f}s, "
+          f"{len(files)} archivos, fallos: {failures or 'ninguno'}")
+    return 1 if failures else 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--lint-only", action="store_true")
+    ap.add_argument("--tests-only", action="store_true")
+    ap.add_argument("--no-install", action="store_true",
+                    help="no instalar ruff si falta (falla el lint)")
+    ap.add_argument("--shard", default=None, help="i/n, p. ej. 0/2")
+    ap.add_argument("--list-shard", default=None, help="i/n")
+    ap.add_argument("--python-version", default=None)
+    ap.add_argument("--docs-python", default=None)
+    a = ap.parse_args(argv)
+
+    def parse_shard(text):
+        i, n = text.split("/")
+        i, n = int(i), int(n)
+        if not 0 <= i < n:
+            ap.error(f"shard invalido: {text}")
+        return i, n
+
+    if a.list_shard:
+        print("\n".join(shard_files(*parse_shard(a.list_shard))))
+        return 0
+    shard = parse_shard(a.shard) if a.shard else None
+    rc = 0
+    if not a.tests_only:
+        rc = lint(no_install=a.no_install) or rc
+    if not a.lint_only:
+        rc = tests(shard=shard, python_version=a.python_version,
+                   docs_python=a.docs_python) or rc
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

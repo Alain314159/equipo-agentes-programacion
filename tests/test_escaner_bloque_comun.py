@@ -36,7 +36,7 @@ BLOQUEADOS = [
     f'sessiontoken = "{S}"',
     f'apisecret = "{S}"',
     f'jwt = "{S}"',
-    f'seed_phrase = "legal winner thank year wave sausage"',
+    'seed_phrase = "legal winner thank year wave sausage"',
     f'csrf = "{S}"',
     f'psk = "{S}"',
     f'invite_code = "{S}"',
@@ -83,7 +83,7 @@ BLOQUEADOS = [
     # Metadato con valor tipo secreto
     f'password_label = "{S}{S}"',
     f'auth_provider = "{S}"',
-    f'token_name = "Xq7Zk9mP2wR8"',
+    'token_name = "Xq7Zk9mP2wR8"',
     # XML/HTML
     f'<add key="password"\n value="{S}"/>',
     f'<input type="password" value="{S}">',

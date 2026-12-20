@@ -28,8 +28,12 @@ jobs:
     timeout-minutes: 15
     strategy:
       fail-fast: false
+      # 679: suite repartida en 2 shards por archivo (pesos CPU en
+      # ci_local.py) con timings por archivo en el log; el smoke de
+      # docs corre solo en la pata 3.12, no en las ocho.
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
+        shard: [0, 1]
     steps:
       # Acciones fijadas por SHA de commit, verificados el 2026-12-20
       # contra el repo oficial con gh api
@@ -47,13 +51,16 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Compilar scripts y tests
-        run: python -m compileall -q scripts tests
-      # Sin paso smoke aparte: el discover de abajo ya incluye
-      # test_auditoria_docs.py (bloques README ejecutables); correrlo
-      # antes lo duplicaba en cada pata de la matriz sin senal nueva.
+      # Mismo comando que en local (634): ci_local.py hace
+      # compileall + unittest por archivo con timings. Sin paso
+      # smoke aparte: test_auditoria_docs va en su shard y solo en
+      # Python 3.12 (bloques README ejecutables una vez, no ocho).
       - name: Tests (solo biblioteca estandar)
-        run: python -m unittest discover -s tests -v
+        run: >-
+          python ci_local.py --tests-only
+          --shard ${{ matrix.shard }}/2
+          --python-version ${{ matrix.python-version }}
+          --docs-python 3.12
 
   # Lint aparte de la matriz: una sola version basta y no multiplica
   # la instalacion de ruff por cada Python. Configuracion en ruff.toml
@@ -70,7 +77,7 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Instalar ruff (version fijada)
-        run: python -m pip install ruff==0.17.8
+      # ci_local.py instala ruff==0.17.8 en venv local si falta y
+      # corre el mismo lint que en local (634: una sola definicion).
       - name: Lint scripts y tests
-        run: ruff check scripts tests
+        run: python ci_local.py --lint-only

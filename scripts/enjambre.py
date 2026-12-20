@@ -132,10 +132,50 @@ def _lista_str(v):
     return isinstance(v, list) and all(isinstance(x, str) for x in v)
 
 
+# Controles bidi (embeddings/overrides/aislados y marcas): no parten
+# la linea, la reordenan visualmente en el brief (clase Trojan Source).
+_BIDI = frozenset("\u200e\u200f\u202a\u202b\u202c\u202d\u202e"
+                  "\u2066\u2067\u2068\u2069")
+
+
 def _rompe_linea(s):
-    """Controles Cc (incl. NEL U+0085 y C1) y separadores Zl/Zp
-    (U+2028/U+2029): parten la linea del brief igual que un \n."""
-    return any(unicodedata.category(c) in ("Cc", "Zl", "Zp") for c in s)
+    """Controles Cc (incl. LF/CR/VT/FF/TAB, NEL U+0085 y C1),
+    separadores Zl/Zp (U+2028/U+2029) y controles bidi: parten o
+    reordenan la linea del brief igual que un \n. Todo texto libre
+    del plan que se inyecta en brief/registro se rechaza con esto
+    (objective/title/motivo en R3; el resto en R4 seq 446)."""
+    return any(unicodedata.category(c) in ("Cc", "Zl", "Zp")
+               or c in _BIDI for c in s)
+
+
+def _meta_insegura(meta):
+    """Claves que el lanzador persiste en la meta de la tarea: el plan
+    no las suplanta. Y separadores que sobreviven crudos a json.dumps
+    (Zl/Zp, NEL, bidi) en claves/valores: parten o reordenan la linea
+    al renderizar el registro (un \n en meta va escapado en JSON y
+    no rompe nada). Iterativo con guarda de ciclos/nodos: validate
+    no crashea ni se cuelga con tipos raros por API dict."""
+    reservadas = {"agent", "owner", "kind", "kind_original", "reviews",
+                  "perfil", "permisos", "permisos_origen",
+                  "avisos_permisos"}
+    if reservadas & set(meta):
+        return f"claves reservadas del lanzador {sorted(reservadas & set(meta))}"
+    pila, vistos, n = [meta], set(), 0
+    while pila:
+        x = pila.pop(); n += 1
+        if n > 10000:
+            return "demasiado grande"
+        if isinstance(x, str):
+            if any(unicodedata.category(c) in ("Zl", "Zp")
+                   or c == "\x85" or c in _BIDI for c in x):
+                return "separador unicode/bidi en texto"
+        elif isinstance(x, (dict, list, tuple)):
+            if id(x) in vistos:
+                continue
+            vistos.add(id(x))
+            pila += list(x.keys()) + list(x.values()) \
+                if isinstance(x, dict) else list(x)
+    return None
 
 
 def _base_plan(plan_dir):
@@ -185,7 +225,11 @@ def errores_raices_declaradas(p, plan_dir=None):
             errs.append("skills_dir debe ser texto no vacio o lista de "
                         "textos no vacios")
     for origen, declarada, resuelta in _raices_declaradas(p, plan_dir):
-        if not os.path.isdir(resuelta):
+        if _rompe_linea(declarada):
+            errs.append(f"{origen} de una linea (sin controles ni "
+                        f"separadores unicode: la ruta entra en el "
+                        f"brief): {declarada!r}")
+        elif not os.path.isdir(resuelta):
             errs.append(
                 f"{origen} declarado inexistente o no es directorio: "
                 f"{declarada!r} (resuelto a {resuelta} contra el "
@@ -304,7 +348,8 @@ def norm_permisos(raw, quien, errs):
     if "write" in raw:
         write = raw["write"]
         if not _lista_str(write) or any(
-                not w.strip() or "," in w or "\n" in w for w in write):
+                not w.strip() or "," in w or _rompe_linea(w)
+                for w in write):
             errs.append(f"{quien}: permisos.write debe ser lista de rutas")
             write = []
         write = [norm_zona(w) for w in write]
@@ -440,16 +485,20 @@ def perfil_info(p, a_, cache=None, plan_dir=None):
         info["errs"].append(f"{quien}: skills debe ser lista de textos")
         extra = []
     perfil = a_.get("perfil")
-    if perfil is not None and (not _es_str(perfil) or not perfil.strip()):
-        info["errs"].append(f"{quien}: perfil vacio o no texto: {perfil!r}")
+    if perfil is not None and (not _es_str(perfil) or not perfil.strip()
+                               or _rompe_linea(perfil)):
+        info["errs"].append(f"{quien}: perfil texto no vacio de una "
+                            f"linea, sin controles ni separadores "
+                            f"unicode: {perfil!r}")
         perfil = None
     base = PERFILES_DEFECTO
     if isinstance(p, dict) and p.get("perfiles_dir") is not None:
-        if _es_str(p["perfiles_dir"]) and p["perfiles_dir"].strip():
+        if _es_str(p["perfiles_dir"]) and p["perfiles_dir"].strip() \
+                and not _rompe_linea(p["perfiles_dir"]):
             # relativo contra el directorio del plan/repo, nunca el CWD
             base = _abs_declarada(p["perfiles_dir"], plan_dir)
         else:
-            info["errs"].append("perfiles_dir debe ser texto no vacio")
+            info["errs"].append("perfiles_dir texto no vacio de una linea")
     base = os.path.abspath(base)
     refs = []
     if perfil:
@@ -570,11 +619,15 @@ def validate(p, plan_dir=None):
     level = p.get("level", "estandar")
     if level not in NIVELES:
         errs.append(f"level invalido: {level!r}")
-    if "acceptance" in p and not _es_str(p["acceptance"]):
-        errs.append("acceptance debe ser texto")
+    if "acceptance" in p and not (_es_str(p["acceptance"])
+                                  and not _rompe_linea(p["acceptance"])):
+        errs.append("acceptance texto de una linea (sin controles ni "
+                    "separadores unicode U+2028/U+2029/U+0085: entra "
+                    "en la linea CONTEXTO del brief)")
     if "perfiles_dir" in p and not (_es_str(p["perfiles_dir"])
-                                    and p["perfiles_dir"].strip()):
-        errs.append("perfiles_dir debe ser texto no vacio")
+                                    and p["perfiles_dir"].strip()
+                                    and not _rompe_linea(p["perfiles_dir"])):
+        errs.append("perfiles_dir texto no vacio de una linea")
     errs += errores_raices_declaradas(p, plan_dir)
     agents = p.get("agents")
     if not isinstance(agents, list) or not agents:
@@ -597,8 +650,11 @@ def validate(p, plan_dir=None):
             errs.append(f"agente {nombre!r}: nombre inseguro o vacio")
             continue
         nombres.append(nombre)
-        if "role" in a_ and not (_es_str(a_["role"]) and a_["role"].strip()):
-            errs.append(f"agente {nombre}: role debe ser texto no vacio")
+        if "role" in a_ and not (_es_str(a_["role"]) and a_["role"].strip()
+                                 and not _rompe_linea(a_["role"])):
+            errs.append(f"agente {nombre}: role texto no vacio de una "
+                        "linea, sin controles ni separadores unicode "
+                        "(entra en el registro de la pizarra)")
         if a_.get("perfil") and a_.get("role") and a_["role"] != a_["perfil"]:
             errs.append(f"agente {nombre}: role {a_['role']!r} sobrescribe "
                         f"perfil {a_['perfil']!r}; el perfil manda")
@@ -676,6 +732,13 @@ def validate(p, plan_dir=None):
         for f in ("dentro", "fuera", "contrato", "evidencia", "parada"):
             if not _es_str(t.get(f)) or not t[f].strip():
                 errs.append(f"{tid}: falta {f} (texto no vacio)")
+            elif _rompe_linea(t[f]):
+                errs.append(f"{tid}: {f} de una linea (sin controles ni "
+                            "separadores unicode U+2028/U+2029/U+0085: "
+                            "inyecta el brief)")
+        if _es_str(t.get("kind")) and _rompe_linea(t["kind"]):
+            errs.append(f"{tid}: kind de una linea (kind_original entra "
+                        "en el registro de la tarea)")
         if "depends" in t and not _lista_str(t["depends"]):
             errs.append(f"{tid}: depends debe ser lista de ids")
         for d in depends_de(t):
@@ -688,7 +751,7 @@ def validate(p, plan_dir=None):
             errs.append(f"{tid}: files debe ser lista de rutas"); files = []
         zonas = []
         for f in files:
-            if not f.strip() or "," in f or "\n" in f:
+            if not f.strip() or "," in f or _rompe_linea(f):
                 errs.append(f"{tid}: file invalido {f!r}"); continue
             z = norm_zona(f)
             if not z or z == ".." or z.startswith("../"):
@@ -704,6 +767,9 @@ def validate(p, plan_dir=None):
                     json.dumps(t["meta"])
                 except (TypeError, ValueError):
                     errs.append(f"{tid}: meta no serializable a JSON")
+                insegura = _meta_insegura(t["meta"])
+                if insegura:
+                    errs.append(f"{tid}: meta insegura ({insegura})")
         # solo-lectura por código: write fuera de permisos.write se rechaza
         info = infos.get(t.get("agent"))
         if kind == "write" and info and info["permisos"]:
@@ -863,8 +929,10 @@ def launch(p, db, out, plan_dir=None):
     errs = validate(p, plan_dir)
     if errs:
         raise SystemExit("\n".join(errs))
-    if not _es_str(db) or not db.strip() or not _es_str(out) or not out.strip():
-        raise SystemExit("launch exige --db y --out")
+    if not _es_str(db) or not db.strip() or not _es_str(out) \
+            or not out.strip() or _rompe_linea(db) or _rompe_linea(out):
+        raise SystemExit("launch exige --db y --out de una linea (las "
+                         "rutas entran en el brief)")
     db_abs = os.path.abspath(os.path.expanduser(db))
     out_abs = os.path.abspath(os.path.expanduser(out))
     if os.path.exists(db_abs) and os.path.getsize(db_abs) > 0:

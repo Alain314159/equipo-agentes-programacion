@@ -28,8 +28,8 @@ tests de contrato + suite dirigida sobre el **arbol fusionado exacto**,
 registrando el **SHA del arbol fusionado** que paso (no el de cada rama)
 en la pizarra como `test-result` con evidencia; si el SHA cambia, la
 puerta se repite. Sin ese registro no se integra la siguiente zona.
-`check_branches.py` antes de integrar; integracion serial aunque CI
-corra en paralelo. Agentes planificados/terminados no reciben entregas;
+Integracion serial aunque CI corra en paralelo. Agentes
+planificados/terminados no reciben entregas;
 lider no se suscribe a todo. Namespaces por problema; tema comun solo
 para solapes reales (leccion triple: 191 -> 13 entregas).
 

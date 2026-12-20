@@ -390,8 +390,10 @@ class McpCampanaTest(Harness):
         for tipo in ("placement", "redemption", "protocol"):
             self.assertIn(tipo, mcp.EVENT_TYPES)
         init_tool = [t for t in mcp.TOOLS if t["name"] == "board_init"][0]
+        # 643: mode sin enum exacto (variantes normalizadas del
+        # CLI); los valores canonicos van en la descripcion.
         self.assertIn("campana", init_tool["inputSchema"]["properties"]
-                      ["mode"]["enum"])
+                      ["mode"]["description"])
         snap_tool = [t for t in mcp.TOOLS
                      if t["name"] == "board_snapshot"][0]
         self.assertIn("campaign", snap_tool["inputSchema"]["properties"])

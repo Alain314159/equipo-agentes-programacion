@@ -168,6 +168,15 @@ class AuditoriaMcpTest(unittest.TestCase):
         ]
         for const, tool, prop in pares:
             self.assertIn(const, enums, f"board.py ya no define {const}")
+            if const in ("MODES", "LEVELS"):
+                # 643: el CLI normaliza caso/acentos/espacios, asi
+                # que el schema no anuncia enum exacto; declara los
+                # valores canonicos en la descripcion.
+                schema = tools[tool][prop]
+                self.assertNotIn("enum", schema)
+                for valor in enums[const]:
+                    self.assertIn(valor, schema["description"])
+                continue
             self.assertEqual(set(tools[tool][prop]["enum"]), enums[const],
                              f"{tool}.{prop} != {const} de board.py")
         for tipo in ("phase0", "contract", "integration"):

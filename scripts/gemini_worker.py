@@ -108,7 +108,7 @@ class PrivacyBlocked(Exception):
     """Bloqueo de privacidad: nada salio a ningun modelo."""
 
 
-# --- Escaner comun (ronda 5, seq 507-522) ---------------------------
+# --- Escaner comun (ronda 6, seq 579-592) ---------------------------
 # gemini_worker y pr_review llevan ESTE MISMO bloque duplicado a
 # proposito: son scripts que se copian sueltos y un import entre
 # hermanos romperia la ejecucion suelta. La asimetria entre ambos
@@ -129,7 +129,10 @@ _SECRET_PATTERNS = [
         r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b"
         r"|\bwhsec_[A-Za-z0-9]{16,}\b")),
     ("clave-api", re.compile(
-        r"\bsk-(?:proj-|ant-|live-)?[A-Za-z0-9_-]{20,}\b"
+        # sk-ssh-.../sk-ecdsa-... es tipo de clave SSH publica
+        # (con -cert-v01@openssh.com llega a 20+), no clave API.
+        r"\bsk-(?!(?:ssh|ecdsa)-)(?:proj-|ant-|live-)?"
+        r"[A-Za-z0-9_-]{20,}\b"
         r"|\bgsk_[A-Za-z0-9]{20,}\b|\bxai-[A-Za-z0-9]{20,}\b")),
     ("clave-sendgrid", re.compile(
         r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b")),
@@ -164,8 +167,13 @@ _SECRET_PATTERNS = [
         r"[A-Za-z0-9_-]{6}\.(?=[A-Za-z0-9_-]*\d)"
         r"[A-Za-z0-9_-]{27,}\b|\bmfa\.[A-Za-z0-9_-]{60,}\b")),
     # Telefono en enlace de WhatsApp: wa.me/<numero> es PII sola.
+    # wa.me/(53)51234567: parentesis alrededor del prefijo; el
+    # total sigue siendo 8-15 digitos (1-3 entre parentesis y
+    # 7-12 despues). wa.me/message/<id> no casa.
     ("telefono-sensible", re.compile(
-        r"(?i)\bwa\.me/(\+?\d(?:[ -]?\d){7,14})(?![ -]?\d)"
+        r"(?i)\bwa\.me/(\(\+?\d{1,3}\)(?:[ -]?\d){7,12})"
+        r"(?![ -]?\d)"
+        r"|\bwa\.me/(\+?\d(?:[ -]?\d){7,14})(?![ -]?\d)"
         r"|whatsapp\.com/send\?phone="
         r"(\+?\d(?:[ -]?\d){7,14})(?![ -]?\d)")),
     ("webhook", re.compile(
@@ -215,25 +223,49 @@ _SECRET_PATTERNS = [
         r"(?i)\bauthorization\s*:\s*digest\b[^\n]*?"
         r"\b(?:response|cnonce)\s*=\s*\"?"
         r"([A-Za-z0-9._~+/=-]{8,})")),
+    # Token en el PATH: /session/<valor>, /token/<valor>,
+    # /reset/<valor> y demas segmentos de credencial. El valor
+    # debe parecer secreto (digito y 8+, o mixto largo), igual
+    # que en webhook: /session/login y /reset/confirm pasan.
+    ("token-url", re.compile(
+        r"(?i)\bhttps?://[^\s\"'<>]*?/(?:session|token|reset|"
+        r"password[-_]?reset|reset[-_]?password|access[-_]?token|"
+        r"refresh[-_]?token|api[-_]?token|auth|secret|credential|"
+        r"invite|magic[-_]?link|verify)/"
+        r"((?=[A-Za-z0-9._~%+/=-]*\d)[A-Za-z0-9._~%+/=-]{8,}"
+        r"|(?=[A-Za-z0-9._~%+/=-]*[a-z])"
+        r"(?=[A-Za-z0-9._~%+/=-]*[A-Z])"
+        r"[A-Za-z0-9._~%+/=-]{20,})")),
+    # Credencial en URL, tambien con usuario vacio: la forma
+    # canonica de Redis es redis://:<password>@host.
     ("credencial-url", re.compile(
-        r"\b[a-z][a-z0-9+.-]*://[^\s/:@]+:([^\s/@]{3,})@")),
+        r"\b[a-z][a-z0-9+.-]*://[^\s/:@]*:([^\s/@]{3,})@")),
     # Fecha de nacimiento etiquetada o en prosa (numerica o con el
     # mes en palabra: "nacio el 12 de marzo de 1990").
+    # Mes abreviado EN/ES (12 Mar 1990, Mar 12, 1990, 12 mar
+    # 1990, 12-mar-90) y etiqueta fecha_nac con ano de 2
+    # digitos (12.03.90); sin etiqueta de nacimiento no casa.
     ("fecha-nacimiento", re.compile(
         r"(?i)\b(?:nacido|nacida|fecha[_ -]de[_ -]nacimiento|"
-        r"fecha[_ -]nacimiento|nacimiento|cumpleanos|cumpleaños|"
+        r"fecha[_ -]nacimiento|fecha[_ -]?nac(?:imiento)?|"
+        r"f[_ -]?nac|nacimiento|cumpleanos|cumpleaños|"
         r"naci[oó]|date[_ -]of[_ -]birth|birth[_ -]?date|"
         r"birthday|born|dob)\b[^\n]{0,24}?"
         r"(\d{4}[-.]\d{1,2}[-.]\d{1,2}|\d{1,2}/"
         r"\d{1,2}/\d{2,4}|\d{1,2}[-.]\d{1,2}[-.]\d{2,4}"
         r"|(?<!\d)\d{8}(?!\d)"
-        r"|\d{1,2}\s+(?:de\s+)?(?:enero|febrero|marzo|abril|mayo|"
-        r"junio|julio|agosto|septiembre|setiembre|octubre|"
-        r"noviembre|diciembre)\s+(?:de\s+)?\d{4}"
+        r"|\d{1,2}[\s-]+(?:de\s+)?(?:enero|febrero|marzo|abril|"
+        r"mayo|junio|julio|agosto|septiembre|setiembre|octubre|"
+        r"noviembre|diciembre|ene|feb|mar|abr|may|jun|jul|ago|"
+        r"sep|sept|oct|nov|dic)\.?[\s-]+(?:de\s+)?\d{2,4}"
         r"|(?:january|february|march|april|may|june|july|august|"
-        r"september|october|november|december)\s+\d{1,2},?\s+\d{4}"
-        r"|\d{1,2}\s+(?:january|february|march|april|may|june|july|"
-        r"august|september|october|november|december)\s+\d{4})")),
+        r"september|october|november|december|jan|feb|mar|apr|"
+        r"jun|jul|aug|sep|sept|oct|nov|dec)\.?"
+        r"[\s-]+\d{1,2},?[\s-]+\d{2,4}"
+        r"|\d{1,2}[\s-]+(?:january|february|march|april|may|june|"
+        r"july|august|september|october|november|december|jan|"
+        r"feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\.?"
+        r"[\s-]+\d{2,4})")),
     # Direccion postal etiquetada con calle/numero.
     ("direccion-sensible", re.compile(
         r"(?i)\b(?:direccion|dirección|domicilio|address)\b\s*[:=]?\s+"
@@ -265,11 +297,18 @@ _PRIVATE_END_RE = re.compile(
 # Parentesis de apertura opcional: password = ('sec' + 'ret').
 _ASSIGN_RE = re.compile(
     r"(?<![\w.])(?P<q>[\"\'`]?)(?P<name>[A-Za-z0-9_][\w .-]{0,79}?)"
-    r"(?P=q)\s*(?P<sep>:=|=>|\+=|[:=])\s*\(?\s*"
+    r"(?P=q)\s*(?P<sep><<-|<-|:=|=>|\+=|\|\|=|\?\?=|[:=])"
+    r"\s*\(?\s*(?:&[\w-]+\s+|!!?[\w-]+\s+)?"
     r"(?:\"(?P<dq>[^\"\n]{0,500})\""
     r"|\'(?P<sq>[^\'\n]{0,500})\'"
+    # Sin comillas: no es valor una clave hija (password: en la
+    # linea siguiente bajo stringData:/data:/metadata:), ni el
+    # marcador de lista -, ni un anchor &pw pelado; si lo fuera,
+    # la clave padre consumiria la hija y el valor fugaria.
     r"|`(?P<bq>[^`\n]{0,500})`"
-    r"|(?P<uq>(?![{\[])[^\s,;)\]}<>]{1,500}))")
+    r"|(?P<uq>(?![{\[])(?![A-Za-z_][\w.-]*:(?:\s|$))"
+    r"(?!-(?:\s|$))(?![&*][\w-]+(?:\s|$))"
+    r"[^\s,;)\]}<>]{1,500}))")
 # Declaracion con tipo: val password: String = "secreto" (el valor
 # tras el tipo tambien es asignacion del nombre sensible).
 _TYPED_ASSIGN_RE = re.compile(
@@ -283,8 +322,15 @@ _TYPED_ASSIGN_RE = re.compile(
 # _sensitive_name por segmentos, igual que en asignaciones.
 _XML_SECRET_RE = re.compile(
     r"<(?:[A-Za-z][\w.-]*:)?([A-Za-z0-9][\w.-]*)"
-    r"(?:\s[^>]*)?>(?:<!\[CDATA\[)?([^<]{3,}?)"
-    r"(?:\]\]>)?</(?:[A-Za-z][\w.-]*:)?\1>", re.I)
+    r"(?:\s[^>]*)?>\s*(?:<!\[CDATA\[\s*)?([^<]{3,}?)"
+    r"(?:\s*\]\]>)?\s*</(?:[A-Za-z][\w.-]*:)?\1>", re.I)
+# <password value="..."/>: el elemento de nombre sensible lleva
+# el valor en el atributo value (con o sin comillas).
+_XML_ATTR_VALUE_RE = re.compile(
+    r"<(?:[A-Za-z][\w.-]*:)?(?P<name>[A-Za-z0-9][\w.-]*)"
+    r"\b[^>]*?\bvalue\s*=\s*"
+    r"(?:\"(?P<dq>[^\"\n]{0,500})\"|'(?P<sq>[^'\n]{0,500})'"
+    r"|(?P<uq>[^\s/>]{1,500}))", re.I)
 # Asignacion por corchete: config["password"] = "...",
 # os.environ['API_TOKEN'] = '...', headers["Authorization"] = ...
 _BRACKET_ASSIGN_RE = re.compile(
@@ -301,7 +347,9 @@ _BRACKET_ASSIGN_RE = re.compile(
 _CALL_ASSIGN_RE = re.compile(
     r"(?<![\w.])(?:[A-Za-z_][\w.]*\s*\.\s*)?"
     r"(?:setdefault|putenv|setenv|getenv|fetch|setItem|setitem|"
-    r"set|put|add|insert|store|append|define|get)\s*\(\s*"
+    r"set|put|add|insert|store|append|define|get|register|save|"
+    r"write|create|update|upsert|persist|configure|assign)"
+    r"\s*\(\s*"
     r"(?P<q>[\"'])(?P<name>[A-Za-z_][\w .-]{0,79}?)(?P=q)"
     r"\s*,\s*\(?\s*"
     r"(?:\"(?P<dq>[^\"\n]{0,500})\""
@@ -377,6 +425,10 @@ _CODE_PREFIXES = {
     "auth", "login", "confirmation", "reset", "backup", "otp",
     "pin", "totp", "factor", "secret", "private", "2fa", "sms",
     "email", "phone", "whatsapp", "telegram", "authenticator",
+    # Canal o accion de verificacion: verify/unlock/signal/duo/
+    # push/voice/call_code son el codigo, no un metadato como
+    # country/zip/status/error/language/currency/promo_code.
+    "verify", "unlock", "signal", "duo", "push", "voice", "call",
 }
 _CODIGO_SUFFIXES = {
     "acceso", "verificacion", "verificación", "seguridad",
@@ -388,14 +440,14 @@ _CODIGO_SUFFIXES = {
 # nombre private/privada sigue bloqueando, y un public_key con
 # un valor que no es clave SSH publica tambien.
 _SSH_PUBLIC_RE = re.compile(
-    r"^(?:ssh-rsa|ssh-dss|ssh-ed25519|"
-    r"ecdsa-sha2-nistp(?:256|384|521)|"
-    r"sk-[a-z0-9-]+@openssh\.com)"
+    r"^(?:(?:ssh-rsa|ssh-dss|ssh-ed25519|"
+    r"ecdsa-sha2-nistp(?:256|384|521)|sk-[a-z0-9-]+)"
+    r"(?:-cert-v01@openssh\.com)?|sk-[a-z0-9-]+@openssh\.com)"
     r"\s+[A-Za-z0-9+/=]{8,}(?:\s+\S.*)?$", re.S)
 _SSH_TIPO_RE = re.compile(
-    r"^(?:ssh-rsa|ssh-dss|ssh-ed25519|"
-    r"ecdsa-sha2-nistp(?:256|384|521)|"
-    r"sk-[a-z0-9-]+@openssh\.com)$")
+    r"^(?:(?:ssh-rsa|ssh-dss|ssh-ed25519|"
+    r"ecdsa-sha2-nistp(?:256|384|521)|sk-[a-z0-9-]+)"
+    r"(?:-cert-v01@openssh\.com)?|sk-[a-z0-9-]+@openssh\.com)$")
 # Blob base64 de clave publica: el prefijo codifica el algoritmo
 # (AAAAC3NzaC1=ssh-ed25519, AAAAB3NzaC1=ssh-rsa, AAAAE2VjZHNh=
 # ecdsa); es material publico salvo nombre private/privada.
@@ -415,6 +467,13 @@ _METADATA_SUFFIXES = {
     "host", "port", "location", "min", "max", "limit", "attempts",
     "retries", "age", "days", "hours", "minutes", "seconds", "ms",
     "size", "bytes", "chars", "characters",
+    # Config legitima: cookie_samesite, api_key_prefix,
+    # token_audience, secret_manager, credential_helper,
+    # auth_mode, session_backend y afines. Debiles (abajo):
+    # con valor tipo secreto siguen bloqueando.
+    "samesite", "prefix", "suffix", "audience", "manager",
+    "helper", "mode", "backend", "strategy", "flow", "scope",
+    "realm", "tenant", "expires",
 }
 # Metadato debil: exime salvo valor compacto tipo secreto (sin
 # espacios ni :// ni ruta): token_url="https://oauth2..." y
@@ -425,6 +484,9 @@ _METADATA_DEBIL = {
     "store", "domain", "issuer", "scheme", "algorithm", "algo",
     "type", "format", "pattern", "question", "path", "file",
     "dir", "directory", "location", "host",
+    "samesite", "prefix", "suffix", "audience", "manager",
+    "helper", "mode", "backend", "strategy", "flow", "scope",
+    "realm", "tenant", "expires",
 }
 _PLACEHOLDER_EXACT = {
     "", "example", "placeholder", "changeme", "change-me", "todo",
@@ -721,6 +783,11 @@ def _metadata_exempt(segs, value):
             return False
         return not (len(v) >= 8 and any(c.isdigit() for c in v)
                     and any(c.isalpha() for c in v))
+    # token_expires_in=3600 / secret_expires_at=<fecha>: el
+    # metadato es el par expires_in/expires_at, no el ultimo
+    # segmento pelado (in/at no eximen solos).
+    if segs[-2:] in (["expires", "in"], ["expires", "at"]):
+        return not _valor_tipo_secreto(v)
     if last not in _METADATA_SUFFIXES:
         return False
     if last in _METADATA_DEBIL and _valor_tipo_secreto(v):
@@ -804,6 +871,25 @@ def _unquoted_es_referencia(value):
     return False
 
 
+def _token_compacto(v):
+    """Valor compacto tipo token: abc.def.ghi, abc_def_ghi,
+    ab12-cd34-ef56 o mixto con digito AbC123xYz (8+). Una
+    referencia snake/camel de palabras (variable_name,
+    miPassword) no lo es; en contexto compacto de config
+    (password=<valor> sin espacios, CLI, ENV, shell, YAML)
+    el valor es literal, no una variable."""
+    if len(v) < 8:
+        return False
+    if re.fullmatch(r"[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)+", v):
+        segs = re.split(r"[._-]", v)
+        return any(c.isdigit() for c in v) or all(
+            len(s) <= 4 for s in segs)
+    return bool(re.fullmatch(r"[A-Za-z0-9]+", v)
+                and any(c.islower() for c in v)
+                and any(c.isupper() for c in v)
+                and any(c.isdigit() for c in v))
+
+
 def _assign_is_secret(name, sep, value, quoted):
     sensitive, generic = _sensitive_name(name)
     if not sensitive:
@@ -834,6 +920,9 @@ def _assign_is_secret(name, sep, value, quoted):
             return False
         return bool(re.fullmatch(r"\d{3,}", v)) or len(v) >= 4
     if generic:
+        if sep in ("=compact", "cli", "env", "shell", "yaml",
+                   "xml") and _token_compacto(v):
+            return True
         # *_key identificador (cache_key="user-123", my_key,
         # primary_key): solo bloquea valor largo tipo secreto;
         # api_key/ssh_key/secret_key no son genericos.
@@ -873,11 +962,21 @@ def _assign_is_secret(name, sep, value, quoted):
             ("os.", "process.", "env.", "getenv", "${", "{{", "$", "@"))
             or low in _TYPE_WORDS):
         return False
-    if not env_name and _unquoted_es_referencia(v):
+    # Contexto literal (YAML en linea propia, ENV/ARG espacio,
+    # default shell, flag CLI, atributo XML): el valor sin
+    # comillas ES el literal aunque parezca identificador.
+    # En asignacion compacta de config (password=<valor> sin
+    # espacios) un token compacto tambien es literal; con
+    # espacios (password = miPassword) sigue siendo referencia.
+    literal = sep in ("yaml", "env", "shell", "cli", "xml")
+    if not env_name and _unquoted_es_referencia(v) and not literal \
+            and not (sep == "=compact" and _token_compacto(v)):
         return False
-    if sep == ":":
-        # YAML/config: literal. Tipo anotado (password: String) no.
-        if re.fullmatch(r"[A-Z][A-Za-z]*\??", v):
+    if sep == ":" or literal:
+        # YAML/config: literal. Tipo anotado (password: String,
+        # token: number) no es el valor.
+        if low in _TYPE_WORDS or re.fullmatch(
+                r"[A-Z][A-Za-z]*\??", v):
             return False
         return len(v) >= 4
     # Codigo ( = / := / => ): identificador pelado = referencia;
@@ -902,7 +1001,8 @@ def _assign_is_secret(name, sep, value, quoted):
         # sensible compuesto es el valor, no una variable.
         or (v.isalpha() and v.islower() and len(v) >= 8)
         or (len(v) >= 8 and bool(
-            re.fullmatch(r"[a-z]+(?:-[a-z]+)+", v))))
+            re.fullmatch(r"[a-z]+(?:-[a-z]+)+", v)))
+        or (sep == "=compact" and _token_compacto(v)))
 
 
 def _iban_ok(candidate):
@@ -1170,7 +1270,7 @@ _FSTRING_ASSIGN_RE = re.compile(
     r"(?<![\w.])(?P<name>[A-Za-z_][\w .-]{0,79}?)\s*"
     r"(?:[:=]|:=|=>)\s*[fF](?P<q>[\"'])(?P<body>[^\"'\n]{0,500})"
     r"(?P=q)" + _CONCAT_TAIL)
-# --- Expresion con nombre sensible (ronda 5, seq 507-509/515) -----
+# --- Expresion con nombre sensible (ronda 6, seq 579-588) -----
 # Principio: nombre sensible en CUALQUIER contexto de asignacion/
 # uso (asignacion, kwarg interior, coleccion, fallback tras
 # getenv/env, llamada set/put/add/fetch, CLI, concat/format/join
@@ -1181,14 +1281,15 @@ _FSTRING_ASSIGN_RE = re.compile(
 # y clave SSH publica eximen igual que en asignacion simple.
 _HEAD_ASSIGN_RE = re.compile(
     r"(?<![\w.-])(?P<q>[\"\'`]?)(?P<name>[A-Za-z0-9_][\w.-]{0,79}?)"
-    r"(?P=q)\s*(?P<sep>:=|=>|\+=|[:=])\s*")
+    r"(?P=q)\s*(?P<sep><<-|<-|:=|=>|\+=|\|\|=|\?\?=|[:=])\s*")
 _HEAD_BRACKET_RE = re.compile(
     r"\[\s*(?P<q>[\"'])(?P<name>[A-Za-z_][\w .-]{0,79}?)"
-    r"(?P=q)\s*\]\s*(?P<sep>:=|=>|\+=|=)\s*")
+    r"(?P=q)\s*\]\s*(?P<sep>:=|=>|\+=|\|\|=|\?\?=|=)\s*")
 _HEAD_CALL_RE = re.compile(
     r"(?<![\w.])(?:[A-Za-z_][\w.]*\s*\.\s*)?"
     r"(?:setdefault|putenv|setenv|getenv|fetch|setItem|setitem|set|put|"
-    r"add|insert|store|append|define|get)\s*\(\s*"
+    r"add|insert|store|append|define|get|register|save|write|create|"
+    r"update|upsert|persist|configure|assign)\s*\(\s*"
     r"(?P<q>[\"'])(?P<name>[A-Za-z_][\w .-]{0,79}?)(?P=q)"
     r"\s*,\s*")
 _HEAD_CALL_KW_RE = re.compile(
@@ -1199,31 +1300,75 @@ _HEAD_CALL_KW_RE = re.compile(
     r"(?P<expr0>[^,()]{0,200}?)\s*,\s*(?:key|name)\s*=\s*"
     r"(?P<q2>[\"'])(?P<name2>[A-Za-z_][\w .-]{0,79}?)(?P=q2)")
 # Fallback tras acceso a entorno/config con nombre sensible
-# literal o atributo: os.getenv("API_TOKEN") or "...",
-# process.env.API_TOKEN || "...", ENV["API_TOKEN"] ?? "...",
-# Deno.env.get/import.meta.env, ENV.fetch("API_TOKEN") { "..." }.
+# literal o atributo, en cualquier lenguaje: os.getenv(...) or,
+# process.env.X ||, ENV["X"] ??, PHP getenv(...) ?:/ ??,
+# C# Environment.GetEnvironmentVariable(...) ??, Kotlin
+# System.getenv(...) ?:, Swift environment["X"] ??,
+# PowerShell $env:X ??, Rust env::var("X").unwrap_or(...),
+# ternario con chequeo de nulo (Java) y continuacion de linea
+# con barra invertida tras el operador. El literal de reserva
+# escrito en el codigo es el secreto; sin default no hay span.
+_CONT = r"(?:[ \t]*\\[ \t]*\r?\n[ \t]*)?"
+_GETTER = (r"(?:[A-Za-z_][\w.:]*?(?:getenv|GetEnvironmentVariable|"
+           r"getEnvironmentVariable|env::var(?:_os)?|get|fetch)"
+           r"|getenv|fetch|env::var(?:_os)?)")
 _HEAD_FALLBACK_RE = re.compile(
-    r"(?i)(?:[A-Za-z_][\w.]*\.(?:getenv|get|fetch)|getenv|fetch)"
-    r"\s*\(\s*(?P<q>[\"'])(?P<name>[A-Za-z_][\w .-]{0,79}?)"
-    r"(?P=q)\s*\)\s*(?:\|\||\?\?|\bor\b|\{)\s*"
+    r"(?i)" + _GETTER
+    + r"\s*\(\s*(?P<q>[\"'])(?P<name>[A-Za-z_][\w .-]{0,79}?)"
+    r"(?P=q)\s*\)" + _CONT
+    + r"(?:\s*(?:\|\||\?\?|\?:|\bor\b|\{)"
+    r"|\s*\.\s*unwrap_or(?:_else)?\s*\(\s*(?:\|[^|]*\|\s*)?)"
+    + _CONT + r"\s*"
     r"|\b(?:process\.env|import\.meta\.env)\."
-    r"(?P<name2>[A-Za-z_][\w]*)\s*(?:\|\||\?\?)\s*"
-    r"|\b(?:ENV|os\.environ|environ|process\.env)\s*\[\s*"
+    r"(?P<name2>[A-Za-z_][\w]*)\s*(?:\|\||\?\?|\?:)\s*"
+    r"|\b[\w.]*environment\s*\[\s*"
     r"(?P<q3>[\"'])(?P<name3>[A-Za-z_][\w .-]{0,79}?)"
-    r"(?P=q3)\s*\]\s*(?:\|\||\?\?|\bor\b)\s*")
+    r"(?P=q3)\s*\]\s*(?:\|\||\?\?|\?:|\bor\b)\s*"
+    r"|\b(?:ENV|os\.environ|environ|process\.env)\s*\[\s*"
+    r"(?P<q4>[\"'])(?P<name4>[A-Za-z_][\w .-]{0,79}?)"
+    r"(?P=q4)\s*\]\s*(?:\|\||\?\?|\?:|\bor\b)\s*"
+    r"|\$env:(?P<name5>[A-Za-z_][\w]*)\s*(?:\?\?|\?:)\s*"
+    # Ternario con chequeo de nulo: getenv("X") != null ?
+    # getenv("X") : "reserva" (y == null ? "reserva" : ...).
+    # La expresion abarca ambas ramas; el getter se enmascara
+    # y el literal de reserva es el span.
+    r"|" + _GETTER
+    + r"\s*\(\s*(?P<q6>[\"'])(?P<name6>[A-Za-z_][\w .-]{0,79}?)"
+    r"(?P=q6)\s*\)\s*(?:!==?|!=|===?|==)\s*"
+    r"(?:null|nil|None|undefined)\s*\?\s*")
+# Metodo sensible como cabeza (builder/setter): .password("..."),
+# user.setPassword("..."), set_password(...), cfg.setApiToken,
+# .apiToken(...), withPassword(...). Se filtra en _method_spans:
+# prefijo set/with + nombre sensible, o metodo sensible tras
+# punto. Un getter sin literal no produce span.
+_HEAD_METHOD_RE = re.compile(
+    r"(?:(?P<dot>\.)\s*|(?<![\w.]))(?P<name>[A-Za-z_][\w]*)"
+    r"\s*\(\s*")
+# Bloque HCL/Terraform con nombre sensible en la cabecera:
+# variable "password" { default = "..." }, output "api_token"
+# { value = "..." }.
+_HEAD_HCL_RE = re.compile(
+    r"\b(?:variable|output|module)?\s*\"(?P<name>[\w.-]+)\""
+    r"\s*\{[^}]{0,500}?\b(?:default|value)\s*=\s*")
 # CLI: --password <valor> / --api-token=<valor>. El -p pelado es
 # ambiguo (puerto/pagina) y queda como limite declarado; solo
 # en herramientas donde -p ES la contrasena (sshpass/mysql).
 _HEAD_CLI_RE = re.compile(
-    r"(?<![\w-])--(?P<name>[A-Za-z][\w-]{1,79})"
+    r"(?<![\w-])-{1,2}(?P<name>[A-Za-z][\w-]{1,79})"
     r"(?:\s*=\s*|\s+)(?P<value>\"[^\"\n]*\"|'[^'\n]*'"
     r"|[^\s;|&]+)")
 _HEAD_CLI_P_RE = re.compile(
-    r"(?i)\b(?:sshpass|mysql|mysqldump|mariadb|mariadb-dump)\b"
+    r"(?i)\b(?:sshpass|mysql|mysqldump|mariadb|mariadb-dump|"
+    r"(?:docker|podman)\s+login)\b"
     r"[^\n;]*?\s-p\s*(?P<value>\"[^\"\n]*\"|'[^'\n]*'"
     r"|[^\s;|&]+)")
+_HEAD_CLI_USER_RE = re.compile(
+    r"(?i)\b(?:curl|wget)\b[^\n;|&]*?\s"
+    r"(?:--user(?:\s*=\s*|\s+)|-u\s*=?\s*)"
+    r"(?P<value>\"[^\"\n]*\"|'[^'\n]*'|[^\s;|&]+)")
 _GETTER_REF_RE = re.compile(
-    r"(?i)\b[\w.]*(?:getenv|get|fetch)\s*\(\s*"
+    r"(?i)\b[\w.:]*(?:getenv|GetEnvironmentVariable|"
+    r"env::var(?:_os)?|get|fetch)\s*\(\s*"
     r"([\"'])[A-Za-z_][\w .-]*\1\s*\)"
     r"|\b[\w.]*environ\s*\[\s*([\"'])[\w .-]+\2\s*\]"
     r"|\b(?:process\.env|import\.meta\.env)\.[\w]+"
@@ -1261,8 +1406,9 @@ def _expression_end(text, start):
         elif depth == 0 and c == "\n":
             before = text[start:i].rstrip()
             after = text[i + 1:i + 200].lstrip(" \t")
-            if before and before[-1] in "+.%|" \
-                    or after[:1] in ("+", "."):
+            if before and before[-1] in "+.%|\\" \
+                    or after[:1] in ("+", ".") \
+                    or re.match(r"(?:or\b|\|\||\?\?|\?:)", after):
                 i += 1
                 continue
             break
@@ -1340,7 +1486,10 @@ def _expression_spans(text, name, expr_start, sep="="):
 
 
 def _cli_spans(text):
-    """--<nombre-sensible> <valor> y -p de sshpass/mysql."""
+    """Flag sensible (--password/-password), -p de sshpass/
+    mysql/docker login y curl -u/--user usuario:valor. El
+    valor de un flag es literal, no una referencia. -p pelado
+    sin herramienta conocida sigue siendo limite declarado."""
     out = []
     for m in _HEAD_CLI_RE.finditer(text):
         name = m.group("name")
@@ -1351,11 +1500,22 @@ def _cli_spans(text):
         v = value[1:-1] if quoted and len(value) >= 2 else value
         if v.startswith("-") or _is_placeholder(v):
             continue
-        if _assign_is_secret(name, "=", v, quoted):
+        if _assign_is_secret(name, "cli", v, quoted):
             s, e = m.span("value")
             out.append((s + 1 if quoted else s,
                         e - 1 if quoted else e,
                         "secreto-asignado"))
+    for m in _HEAD_CLI_USER_RE.finditer(text):
+        value = m.group("value")
+        quoted = value[:1] in "\"'"
+        v = value[1:-1] if quoted and len(value) >= 2 else value
+        usuario, sep, clave = v.partition(":")
+        if not sep or not clave or _is_placeholder(clave):
+            continue
+        s, e = m.span("value")
+        base = s + 1 if quoted else s
+        out.append((base + len(usuario) + 1,
+                    base + len(v), "secreto-asignado"))
     for m in _HEAD_CLI_P_RE.finditer(text):
         value = m.group("value")
         quoted = value[:1] in "\"'"
@@ -1365,6 +1525,253 @@ def _cli_spans(text):
         s, e = m.span("value")
         out.append((s + 1 if quoted else s,
                     e - 1 if quoted else e, "secreto-asignado"))
+    return out
+
+
+
+def _method_spans(text):
+    """Builder/setter con nombre sensible: .password("..."),
+    setPassword/set_password/setApiToken/withPassword y
+    .apiToken("..."). El literal del argumento es el valor;
+    placeholder, metadato y SSH publica eximen como siempre
+    via _expression_spans. Getter sin literal: sin span."""
+    out = []
+    for m in _HEAD_METHOD_RE.finditer(text):
+        metodo = m.group("name")
+        base = re.sub(r"^(?:set|with)(?=[A-Z_])", "", metodo)
+        base = base.lstrip("_")
+        if base != metodo:
+            nombre = base
+        elif m.group("dot"):
+            nombre = metodo
+        else:
+            continue
+        if not _sensitive_name(nombre)[0]:
+            continue
+        out.extend(_expression_spans(text, nombre, m.end()))
+    return out
+
+
+# Contextos de asignacion con valor literal capturado:
+# Dockerfile ENV/ARG NOMBRE valor (forma espacio), default de
+# expansion shell ${NOMBRE:-valor} / ${NOMBRE:=valor} /
+# ${NOMBRE-valor}, SQL WITH PASSWORD '...' / IDENTIFIED BY
+# '...', R "..." -> nombre y default HCL sin comillas.
+_ENV_SPACE_RE = re.compile(
+    r"(?m)^[ \t]*(?:ENV|ARG)[ \t]+(?P<name>[A-Za-z_][\w.-]*)"
+    r"[ \t]+(?P<value>\"[^\"\n]*\"|'[^'\n]*'|[^\s#]+)")
+_SHELL_DEFAULT_RE = re.compile(
+    r"\$\{(?P<name>[A-Za-z_][\w.-]*)(?::?[-=+])"
+    r"(?P<value>\"[^\"\n}]*\"|'[^'\n}]*'|[^\s}]+)\}")
+_SQL_PASSWORD_RE = re.compile(
+    r"(?i)\b(?:with\s+(?:encrypted\s+)?password|"
+    r"identified\s+(?:with\s+[\w\"]+\s+)?by)\s+"
+    r"(?P<q>['\"])(?P<value>[^'\"]+)(?P=q)"
+    r"|\b(?:create|alter)\s+(?:user|role)\b[^;\n]{0,80}?"
+    r"\bpassword\s+(?P<q2>['\"])(?P<value2>[^'\"]+)(?P=q2)")
+_R_ARROW_RE = re.compile(
+    r"(?P<q>[\"'])(?P<value>[^\"\n]{0,500})(?P=q)"
+    r"\s*-{1,2}>\s*(?P<name>[A-Za-z_][\w.-]*)")
+_HCL_DEFAULT_UQ_RE = re.compile(
+    r"\b(?:variable|output|module)?\s*\"(?P<name>[\w.-]+)\""
+    r"\s*\{[^}]{0,500}?\b(?:default|value)\s*=\s*"
+    r"(?P<value>[^\s\"'}]+)")
+
+
+def _context_spans(text):
+    """ENV/ARG espacio, default shell, SQL, R -> y HCL: el
+    nombre sensible manda y el valor capturado es literal
+    (referencia ${...}/$VAR y placeholder eximen)."""
+    out = []
+    for regex, sep in ((_ENV_SPACE_RE, "env"),
+                       (_SHELL_DEFAULT_RE, "shell"),
+                       (_HCL_DEFAULT_UQ_RE, "env")):
+        for m in regex.finditer(text):
+            value = m.group("value")
+            quoted = value[:1] in "\"'"
+            v = value[1:-1] if quoted and len(value) >= 2 else value
+            if _assign_is_secret(m.group("name"), sep, v, quoted):
+                s, e = m.span("value")
+                out.append((s + 1 if quoted else s,
+                            e - 1 if quoted else e,
+                            "secreto-asignado"))
+    for m in _SQL_PASSWORD_RE.finditer(text):
+        grupo = "value" if m.group("value") is not None else "value2"
+        v = m.group(grupo)
+        if _assign_is_secret("password", "env", v, True):
+            s, e = m.span(grupo)
+            out.append((s, e, "secreto-asignado"))
+    for m in _R_ARROW_RE.finditer(text):
+        if _assign_is_secret(m.group("name"), "env",
+                             m.group("value"), True):
+            s, e = m.span("value")
+            out.append((s, e, "secreto-asignado"))
+    return out
+
+
+_YAML_KEY_RE = re.compile(
+    r"^(?P<indent>[ \t]*)(?:(?P<item>-)\s+)?"
+    r"(?P<q>[\"']?)(?P<name>[A-Za-z_][\w.-]*)(?P=q)"
+    r"\s*:\s*(?P<value>.*)$")
+_YAML_ITEM_RE = re.compile(r"^(?P<indent>[ \t]*)-\s+(?P<value>.*)$")
+
+
+def _yaml_valor_span(base, content, valor, nombre):
+    """Span del valor YAML (con/sin comillas) si es secreto
+    bajo nombre sensible; valor ya recortado de comentario."""
+    v = valor.strip().rstrip(",")
+    if not v:
+        return None
+    ini = content.find(v)
+    quoted = len(v) >= 2 and v[0] in "\"'" and v[-1] == v[0]
+    texto = v[1:-1] if quoted else v
+    if not _assign_is_secret(nombre, "yaml", texto, quoted):
+        return None
+    s = base + ini + (1 if quoted else 0)
+    return (s, s + len(texto), "secreto-asignado")
+
+
+def _yaml_spans(text):
+    """YAML/config por lineas: la estructura manda.
+
+    - Clave padre sin valor (stringData:/data:/metadata:) no
+      suprime la hija indentada password: <valor>.
+    - Padre sensible sin valor: sus items de lista (- valor,
+      con o sin comillas), escalar plano indentado y bloque
+      |/> son el valor (api_tokens:, passwords:).
+    - Lista/mapa inline sin comillas: password: [a, b],
+      password: {primary: a}.
+    - Par name/value multilinea (env de k8s): - name: X con
+      value: <valor> en las lineas siguientes del mismo item,
+      y al reves. Un item nuevo o un cierre reinicia el par.
+    - Anchor: password: &pw <valor> (la asignacion ya lo
+      captura; aqui tambien el padre con anchor).
+    En linea propia clave: valor es literal YAML, no una
+    referencia de codigo (password: abc_def_ghi bloquea;
+    {"password": miPassword} en dict JS sigue pasando)."""
+    out = []
+    stack = []          # (indent, nombre, bloque_escalar)
+    pend_name = None    # (indent, nombre, linea)
+    pend_value = None   # (indent, span_o_None, linea, nombre_valor)
+    offset = 0
+    for idx, raw in enumerate(text.splitlines(True)):
+        linea = raw.rstrip("\r\n")
+        base = offset
+        offset += len(raw)
+        content = linea
+        if content.startswith("+") and not content.startswith("++"):
+            content = content[1:]
+            base += 1
+        if not content.strip() or content.lstrip().startswith("#"):
+            continue
+        indent = len(content) - len(content.lstrip(" \t"))
+        item_m = _YAML_ITEM_RE.match(content)
+        key_m = _YAML_KEY_RE.match(content)
+        es_item = bool(item_m)
+        # Cierre de bloque: reinicia par name/value.
+        if content.strip() in ("}", "]", "},", "],"):
+            pend_name = pend_value = None
+            continue
+        # Salir de padres al desindentar (el item al mismo
+        # nivel que su padre sigue siendo suyo en YAML).
+        while stack and (indent < stack[-1][0] or (
+                indent == stack[-1][0] and not es_item)):
+            stack.pop()
+        padre = next((n for _i, n, _b in reversed(stack)
+                      if _sensitive_name(n)[0]), None)
+        bloque = bool(stack and stack[-1][2]
+                      and indent > stack[-1][0])
+        if key_m and not (bloque and not es_item):
+            nombre = key_m.group("name")
+            valor = key_m.group("value").strip()
+            # Comentario YAML tras valor sin comillas.
+            if valor and valor[0] not in "\"'[{|>":
+                valor = valor.split(" #", 1)[0].strip()
+            if nombre.lower() in ("authorization",
+                                  "proxy-authorization",
+                                  "cookie", "set-cookie"):
+                continue  # cabecera: mandan los patrones propios
+            if valor.startswith(("=", ":=")) or re.match(
+                    r"[A-Za-z_][\w<>\[\]?.,]*\s*=", valor):
+                continue  # password := ... / password: str = ...
+            if key_m.group("item"):
+                pend_name = pend_value = None
+            anchor = re.match(r"&[\w-]+\s*(.*)$", valor)
+            if anchor:
+                valor = anchor.group(1).strip()
+            if not valor:
+                stack.append((indent, nombre, False))
+                continue
+            if re.fullmatch(r"[|>][+-]?\d?", valor):
+                stack.append((indent, nombre, True))
+                continue
+            if valor[0] in "[{":
+                # Inline sin comillas: cada item/valor es literal.
+                cuerpo = valor[1:]
+                for im in re.finditer(r"[^,\[\]{}]+", cuerpo):
+                    trozo = im.group(0).strip()
+                    if ":" in trozo and valor[0] == "{":
+                        trozo = trozo.split(":", 1)[1].strip()
+                    span = _yaml_valor_span(
+                        base, content, trozo, nombre)
+                    if span:
+                        out.append(span)
+                continue
+            # Par name/value multilinea.
+            limpio = valor.strip("\"'").rstrip(",")
+            if nombre.lower() in ("name", "key"):
+                if pend_value and idx - pend_value[2] <= 4 \
+                        and _sensitive_name(limpio)[0]:
+                    span = _yaml_valor_span(
+                        pend_value[3], pend_value[4],
+                        pend_value[5], limpio)
+                    if span:
+                        out.append(span)
+                    pend_value = None
+                pend_name = (indent, limpio, idx) \
+                    if _sensitive_name(limpio)[0] else None
+                continue
+            if nombre.lower() == "value":
+                if pend_name and idx - pend_name[2] <= 4:
+                    span = _yaml_valor_span(
+                        base, content, valor, pend_name[1])
+                    if span:
+                        out.append(span)
+                    pend_name = None
+                else:
+                    pend_value = (indent, None, idx, base,
+                                  content, valor)
+                continue
+            span = _yaml_valor_span(base, content, valor, nombre)
+            if span:
+                out.append(span)
+            elif padre and key_m.group("item"):
+                # passwords: - primary: <valor>
+                span = _yaml_valor_span(base, content, valor, padre)
+                if span:
+                    out.append(span)
+            continue
+        # Item de lista o escalar plano bajo padre sensible /
+        # bloque escalar de clave sensible.
+        if es_item:
+            pend_name = pend_value = None
+            valor = item_m.group("value").strip()
+            if padre and not _YAML_KEY_RE.match(
+                    " " * (indent + 2) + valor):
+                span = _yaml_valor_span(base, content, valor, padre)
+                if span:
+                    out.append(span)
+            continue
+        if bloque and _sensitive_name(stack[-1][1])[0]:
+            span = _yaml_valor_span(
+                base, content, content.strip(), stack[-1][1])
+            if span:
+                out.append(span)
+        elif padre and stack and indent > stack[-1][0]:
+            span = _yaml_valor_span(
+                base, content, content.strip(), padre)
+            if span:
+                out.append(span)
     return out
 
 
@@ -1398,6 +1805,12 @@ def _scan_spans(text):
             if quoted:
                 # El valor real puede ser la concatenacion entera.
                 value, end = _concat_chain(text, start, end)
+            # password=<valor> sin espacios es config compacta:
+            # un token compacto es literal, no referencia.
+            if sep == "=" and not quoted:
+                entre = text[m.end("name"):start]
+                if not re.search(r"\s", entre):
+                    sep = "=compact"
             if not _assign_is_secret(
                     _effective_name(
                         m.group("name"),
@@ -1449,11 +1862,12 @@ def _scan_spans(text):
     # kwarg interior/llamada) aporta sus literales.
     for regex in (_HEAD_ASSIGN_RE, _HEAD_BRACKET_RE,
                   _HEAD_CALL_RE, _HEAD_CALL_KW_RE,
-                  _HEAD_FALLBACK_RE):
+                  _HEAD_FALLBACK_RE, _HEAD_HCL_RE):
         for m in regex.finditer(text):
-            name = m.groupdict().get("name") \
-                or m.groupdict().get("name2") \
-                or m.groupdict().get("name3")
+            name = next((m.groupdict().get(g) for g in
+                         ("name", "name2", "name3", "name4",
+                          "name5", "name6")
+                         if m.groupdict().get(g)), None)
             if not name:
                 continue
             if m.groupdict().get("expr0") is not None:
@@ -1468,6 +1882,18 @@ def _scan_spans(text):
                                or m.groupdict().get("q3"))),
                 start, m.groupdict().get("sep") or "="))
     spans.extend(_cli_spans(text))
+    spans.extend(_method_spans(text))
+    spans.extend(_context_spans(text))
+    spans.extend(_yaml_spans(text))
+    for m in _XML_ATTR_VALUE_RE.finditer(text):
+        quoted = next((g for g in ("dq", "sq")
+                       if m.group(g) is not None), None)
+        valor = m.group(quoted) if quoted else m.group("uq")
+        if valor is None or not _assign_is_secret(
+                m.group("name"), "xml", valor, bool(quoted)):
+            continue
+        s, e = m.span(quoted or "uq")
+        spans.append((s, e, "secreto-asignado"))
     for m in _XML_SECRET_RE.finditer(text):
         tag, valor = m.group(1), m.group(2).strip()
         if not _sensitive_name(tag)[0] or _is_placeholder(valor):

@@ -1,80 +1,36 @@
 ---
 name: bug-bounty-hunter
-description: Run an effective bug bounty program — scope design, triage, researcher relations, and remediation workflows.
-category: security
+description: "Dirigir un programa bug bounty (lado dueño/defensor): diseño de alcance, triage, relación con investigadores y flujo de remediación. Solo testing autorizado dentro del alcance publicado; sin código de explotación."
 ---
 
-## Overview
+# Bug bounty (program owner)
 
-A bug bounty program pays independent researchers for responsibly disclosed vulnerabilities in your systems. Done well, it is continuous, adversarial testing at a scale no internal team can match. Done badly, it is a flood of duplicates, out-of-scope reports, and burned researcher goodwill.
+Mercado: investigadores venden atención/habilidad; pagas con dinero, rapidez y respeto. Triage rápido, pago justo, feedback técnico y crédito público si lo quieren.
 
-This skill is written for **program owners** (defenders running the program) — scoping, triage, payouts, and turning reports into fixes. It covers only authorized, in-scope testing methodology at the standard published level: recon, testing within the published scope, and quality reporting. No exploit code.
+## Método
+1. Readiness: ¿inventario de activos, gestión de vulnerabilidades con SLA y dueño de triage? Si no, arreglar eso primero: bounty amplifica huecos de proceso, no sustituye escaneo/pentest/code review.
+2. Diseñar y publicar todo: alcance estrecho inicial (una app/API), reglas, fuera de alcance explícito, safe harbor, tabla de pagos por severidad, SLA de respuesta/pago.
+3. Lanzar privado: 20-50 investigadores vetted, 4-8 semanas, ajustar alcance/triage con volumen real. Público solo con triage y SLA de arreglo aguantando y alcance estable.
+4. Triage: intake → deduplicar → validar (reproducir en casa) → severidad con rúbrica publicada → equipo dueño con SLA de arreglo → verificar arreglo → pagar → divulgar si la política lo permite. SLA: acuse 1-2 días, primera valoración <1 semana.
+5. Relaciones: comunicar decisiones con razones, pagar pronto, feedback sobre calidad del reporte, invitar a los buenos a alcances privados/bonos/acceso anticipado. Señal > volumen: 10 buenos > 1000 drive-by.
+6. Cerrar el bucle: mismos sistemas que pentest/escáner; tiempo a arreglo y recurrencia; clases frecuentes → formación secure-coding y reglas SAST.
+7. Sostener: revisar tabla anual vs mercado/datos, publicar stats anonimizadas, rotar alcances privados, auditar triage muestreando cerrados cada trimestre.
 
-A bounty program is a marketplace: researchers sell attention and skill, you buy findings with money, responsiveness, and respect. Programs that thrive treat researchers as an extension of the security team — fast triage, fair pay, technical feedback, and public credit where wanted. Programs that treat them as ticket-generators get what they pay for.
+## Brief: checklist
+- En alcance exacto: dominios, apps, APIs, builds móviles (enumerados; «nuestro sitio principal» no es alcance).
+- Fuera: terceros, DoS, spam, ingeniería social salvo invitación.
+- Reglas: sin exfiltrar más allá de la prueba, sin degradar servicio, parar ante PII.
+- Safe harbor explícito: sin acción legal por investigación de buena fe en alcance (sin él, los buenos no vienen).
+- Rúbrica de severidad con ejemplos + tabla de pagos; SLA respuesta/pago.
+- Política de divulgación coordinada con plazos.
+- Reporte esperado: severidad, reproducción, impacto en tu contexto, arreglo sugerido. Premiar calidad, no solo críticos; considerar multiplicador por causa raíz/clase sistémica o arreglo propuesto.
 
-## When to use
+## Métricas
+Mediana a primera respuesta y a decisión de severidad; validación→arreglo por severidad; tasa de reportes válidos; retención de top researchers a 6 meses. Duplicados = dato: muchos en un activo/clase (p. ej. 10 IDOR) = tu gestión/testing de esa clase está roto; arreglar la causa, no culpar al investigador.
 
-- Launching a private or public bounty program (start private, invite-only).
-- Triaging incoming reports quickly and fairly.
-- Setting bounty tables, safe harbor language, and scope that attracts good researchers.
-- Integrating bounty findings into your SDLC so reports become fixes, not backlog.
-- Deciding whether your org is mature enough for bounty (you need vuln-management first).
-
-## Core concepts
-
-- **Safe harbor:** an explicit commitment not to pursue legal action for good-faith, in-scope research. Without it, good researchers stay away.
-- **Scope is the product:** clear in-scope assets, explicit out-of-scope items, and testing rules. Vague scope produces vague reports and disputes.
-- **Private before public:** start with a small vetted researcher pool, tune triage, then open up. Public launch with broken triage is reputational damage.
-- **Triage SLA:** acknowledge in 1–2 days, first assessment in under a week. Slow triage kills researcher motivation faster than low payouts.
-- **Duplicates are data:** high duplicate rates on an asset mean your vuln-management is behind, not that researchers are sloppy. Fix the root cause.
-- **The report is the deliverable:** severity, reproduction steps, impact in your context, suggested fix. Reward quality reports, not just criticals.
-- **Signal over volume.** Ten high-quality researchers outperform a thousand drive-by submitters. Invest in relationships with proven researchers: private scopes, bonuses, early access.
-- **Root-cause bounties.** Consider bonus multipliers for reports that identify systemic issues or come with suggested fixes — it shifts incentives from bugs to classes.
-- **Disclosure policy.** A clear coordinated-disclosure policy with timelines builds researcher trust and turns fixes into positive publicity.
-
-## Practical workflow
-
-1. **Readiness check:** do you have asset inventory, a vuln-management process with SLAs, and someone to own triage? If not, fix that first — bounty amplifies process gaps.
-2. **Design the program:** define scope (start narrow: one app or API), rules of engagement, out-of-scope list, safe harbor text, bounty table by severity, and response SLAs. Publish it all.
-3. **Launch private:** invite 20–50 researchers, run 4–8 weeks, tune scope and triage on real volume.
-4. **Triage pipeline:** intake → deduplicate → validate (reproduce in-house) → severity using your rubric → route to the owning team with a fix SLA → verify the fix → pay → disclose (if policy allows).
-5. **Researcher relations:** communicate decisions with reasons, pay promptly, give feedback on report quality, invite strong researchers to private scopes. Reputation compounds.
-6. **Close the loop:** track bounty findings in the same system as pentest/scanner findings; measure time-to-fix and recurrence. Feed common bug classes into secure-coding training and SAST rules.
-7. **Go public when ready:** triage holding up, fix SLAs holding up, scope stable. Announce with a clear brief and realistic expectations.
-
-### Bounty brief essentials
-
-- In-scope assets (exact domains, apps, APIs, mobile builds)
-- Out-of-scope (third-party services, DoS, spam, social engineering unless invited)
-- Rules: no data exfiltration beyond proof, no degrading service, stop at PII
-- Safe harbor statement
-- Severity rubric and payout table
-- Response and payout SLAs
-
-### Sustaining the practice
-
-- Review the bounty table annually against market rates and program data
-- Publish anonymized program stats to attract quality researchers
-- Rotate fresh private scopes to retain top researchers
-- Audit triage quality by sampling closed reports quarterly
-
-### Metrics that prove it works
-
-- Median time to first triage response and to severity decision
-- Time from validation to fix, by severity
-- Valid-report rate (signal quality of the program)
-- Researcher retention: % of top researchers still active after 6 months
-
-## Common pitfalls
-
-- **Launching public on day one.** You will drown. Private first, always.
-- **Scope ambiguity.** "Our main site" is not scope. Enumerate assets explicitly.
-- **Slow or silent triage.** Researchers talk. A program known for ghosting gets low-effort reports.
-- **Paying late or disputing fairly-earned bounties.** Nothing kills a program faster.
-- **Treating bounty as your vuln-management.** It is a complement to scanning, pentests, and code review — not a replacement.
-- **Ignoring duplicates as signal.** Ten duplicate IDOR reports = your access-control testing is broken. Fix the class.
-- **No fix verification.** Paying without verifying the fix teaches researchers (and your team) that closure does not matter.
-- **Scope that excludes everything interesting.** Researchers invest where scope rewards them. Overly narrow scope gets low-effort reports on the allowed sliver.
-- **Inconsistent severity calls.** Publish your rubric with worked examples. Nothing erodes trust like two identical bugs paid differently.
-- **Scope creep by researcher pressure.** Expanding scope reactively to appease complaints creates inconsistency. Change scope deliberately, announce clearly.
-- **Ignoring the long tail of low-severity reports.** Individually minor, in aggregate they map your attack surface. Mine them for patterns quarterly.
+## Trampas
+- Público el día uno → ahogo y daño reputacional. Privado primero, siempre.
+- Triage lento/silencioso, pagar tarde o disputar pagos ganados: mata el programa más rápido que pagos bajos.
+- Pagar sin verificar arreglo; severidades inconsistentes (mismo bug, distinto pago) sin rúbrica.
+- Alcance que excluye todo lo interesante → esfuerzo bajo; o ampliarlo reactivamente por presión (cambiar deliberado y anunciado).
+- Ignorar la cola larga de severidad baja: en conjunto mapea la superficie; minar patrones trimestralmente.

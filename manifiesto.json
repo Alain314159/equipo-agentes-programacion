@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "descripcion": "Perfiles de agente de seguridad: frente -> perfil -> skills (nombre logico) + permisos. Las skills referenciadas viajan en el repo como snapshot versionado en skills/<nombre>/SKILL.md (equipo-programacion resuelve a la SKILL.md de la raiz, no se copia); raices de resolucion en orden: skills_dir del plan, ENJAMBRE_SKILLS_DIR, skills/ del repo, padre del repo, ~/workspace/custom-skills. Manifiesto v2 exige permisos por perfil (sin permisos, error de esquema); v1 legado sin permisos: en seguridad solo-lectura por defecto (write=[]) y fuera de seguridad comportamiento legado, siempre con aviso en brief y registro. SOLO-LECTURA POR CODIGO: permisos.write es la puerta de validate (tarea write fuera de write se rechaza) y el registro en pizarra; la pizarra NO puede impedir una escritura en el sistema de archivos de un proceso con shell y el mismo uid: prevenir exige frontera del sistema operativo (copia/montaje solo-lectura, uid distinto o sandbox). Sin esa frontera esto declara, valida el plan y registra; no previene.",
+  "descripcion": "Perfiles de agente de seguridad: frente -> perfil -> skills (nombre logico) + permisos. Las skills referenciadas viajan en el repo como snapshot versionado en skills/<nombre>/SKILL.md (enjambre-seguridad es el extracto versionado de la SKILL.md raiz para perfiles; equipo-programacion como skill logica sigue resolviendo a la raiz); raices de resolucion en orden: skills_dir del plan, ENJAMBRE_SKILLS_DIR, skills/ del repo, padre del repo, ~/workspace/custom-skills. Manifiesto v2 exige permisos por perfil (sin permisos, error de esquema); v1 legado sin permisos: en seguridad solo-lectura por defecto (write=[]) y fuera de seguridad comportamiento legado, siempre con aviso en brief y registro. SOLO-LECTURA POR CODIGO: permisos.write es la puerta de validate (tarea write fuera de write se rechaza) y el registro en pizarra; la pizarra NO puede impedir una escritura en el sistema de archivos de un proceso con shell y el mismo uid: prevenir exige frontera del sistema operativo (copia/montaje solo-lectura, uid distinto o sandbox). Sin esa frontera esto declara, valida el plan y registra; no previene.",
   "perfiles": {
     "auditor-superficie-privilegiada": {
       "archivo": "perfiles/auditor-superficie-privilegiada.md",
@@ -155,7 +155,7 @@
       "skills": [
         "bug-bounty-hunter",
         "bug-report",
-        "equipo-programacion"
+        "enjambre-seguridad"
       ],
       "permisos": {
         "fs": "solo-lectura",
@@ -176,7 +176,7 @@
         "cobertura"
       ],
       "skills": [
-        "equipo-programacion",
+        "enjambre-seguridad",
         "source-code-review",
         "static-analysis-sweep"
       ],

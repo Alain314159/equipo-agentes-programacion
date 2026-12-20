@@ -198,9 +198,13 @@ _SECRET_PATTERNS = [
         # son JSON base64 (eyJ...); el punto final es del token.
         r"|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\."
         r"(?:[A-Za-z0-9_-]{2,})?(?![A-Za-z0-9_-])")),
+    # Cabecera de autorizacion: el esquema tambien puede ser
+    # ApiKey/API-Key (Authorization: ApiKey <valor>); X-Api-Key:
+    # <valor> y ApiKey: <valor> caen por asignacion sensible.
     ("bearer", re.compile(r"(?i)\bBearer\s+([A-Za-z0-9._~+/=-]{12,})")),
     ("autorizacion", re.compile(
-        r"(?i)\bauthorization\s*:\s*(?:bearer|token|basic)\s+"
+        r"(?i)\bauthorization\s*:\s*"
+        r"(?:bearer|token|basic|api[-_]?key)\s+"
         r"([A-Za-z0-9._~+/=-]{12,})")),
     ("credencial-url", re.compile(
         r"\b[a-z][a-z0-9+.-]*://[^\s/:@]+:([^\s/@]{3,})@")),
@@ -552,8 +556,23 @@ def _is_placeholder(value):
         return False  # test123456, example-key-1: ya no es puro
     if re.search(r"[^A-Za-z\s\-_./]", v):
         return False  # changeme!, example-key!: simbolo anadido
-    if v and len(set(v)) <= 2:
-        return True  # aaaaaa, ababab (sin digitos aqui)
+    # Un valor de un solo caracter repetido (o dos alternados:
+    # zzzzzzzzzzzz, abababab) NO es placeholder: es
+    # indistinguible de un secreto debil real y en contexto de
+    # credencial (Authorization Bearer/Token/Basic/ApiKey,
+    # X-Api-Key, password=..., ?api_token=..., cookie, URL con
+    # credencial, XML/prosa/concat) debe bloquear (fail-closed,
+    # integracion R4: test_privacy espera bearer/autorizacion
+    # con e*30/z*24). La mascara de documentacion si exime y ya
+    # salio arriba: xxx/xxxx.../****/.... (solo xX*._-), igual
+    # que <token>, {{token}}, ${TOKEN} y las palabras
+    # placeholder puras (YOUR_TOKEN, example-placeholder-key).
+    # El False es explicito y va antes de partir en palabras
+    # placeholder: "aaaa..." se partiria en el segmento "a" y
+    # "meme..."/"a-a-a" tambien colarian como placeholder puro.
+    core = re.sub(r"[^A-Za-z]", "", v)
+    if core and len(set(core.lower())) <= 2:
+        return False
     segs = [s for s in re.split(r"[^a-z]+", low) if s]
     if not segs:
         return False

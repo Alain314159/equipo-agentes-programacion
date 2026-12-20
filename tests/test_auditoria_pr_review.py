@@ -785,6 +785,37 @@ class CorpusCruzadoRonda3Test(unittest.TestCase):
          "abc123XYZ9"),
         ('one_time_code = "123456"', "123456"),
         ("clave=abcdefghijkl", "abcdefghijkl"),
+        # Integracion R4: valor de un caracter repetido (o dos
+        # alternados) en contexto de credencial NO es
+        # placeholder y bloquea (fail-closed); la mascara
+        # xxx/**** y <token>/{{token}}/YOUR_TOKEN si pasan
+        # (ver LIMPIOS). Incluye Basic/ApiKey/X-Api-Key y los
+        # demas contextos que eximia _is_placeholder.
+        ("Authorization: Bearer " + "e" * 30, "e" * 30),
+        ("Authorization: Token " + "z" * 24, "z" * 24),
+        ("Authorization: Basic " + "q" * 24, "q" * 24),
+        ("Authorization: ApiKey " + "q" * 24, "q" * 24),
+        ("Authorization: API-Key " + "q" * 24, "q" * 24),
+        ("X-Api-Key: " + "q" * 24, "q" * 24),
+        ('"X-Api-Key": "' + "q" * 24 + '"', "q" * 24),
+        ("ApiKey: " + "q" * 24, "q" * 24),
+        ("Bearer " + "ab" * 12, "ab" * 12),
+        ("Authorization: Bearer " + "a" * 24, "a" * 24),
+        ("password=" + "z" * 12, "z" * 12),
+        ('password="' + "z" * 12 + '"', "z" * 12),
+        ('password="' + "ab" * 8 + '"', "ab" * 8),
+        ("password: " + "z" * 12, "z" * 12),
+        ("api_key=" + "z" * 24, "z" * 24),
+        ("https://x.test/cb?api_token=" + "z" * 24, "z" * 24),
+        ("Cookie: foo=" + "z" * 24, "z" * 24),
+        ("postgres://user:" + "z" * 12 + "@host/db", "z" * 12),
+        ("<password>" + "z" * 12 + "</password>", "z" * 12),
+        ("mi password es " + "z" * 12, "z" * 12),
+        ("password = '" + "z" * 6 + "' + '" + "z" * 6 + "'",
+         "z" * 12),
+        ("password = ''.join(['zzzzzz','zzzzzz'])", "z" * 12),
+        ("password = f'" + "z" * 12 + "{x}'", "z" * 12),
+        ("a" * 64, "a" * 64),
     ]
 
     LIMPIOS = [
@@ -853,6 +884,29 @@ class CorpusCruzadoRonda3Test(unittest.TestCase):
         "password = getpass()",
         "password - required",
         "mi contrasena actual no funciona",
+        # Integracion R4: placeholder puro de documentacion en
+        # cabecera de autorizacion sigue pasando.
+        "Bearer <token>",
+        "Bearer xxx",
+        "Bearer YOUR_TOKEN",
+        "Bearer {{token}}",
+        "Authorization: Bearer <token>",
+        "Authorization: Bearer xxx",
+        "Authorization: Bearer YOUR_TOKEN",
+        "Authorization: Bearer YOUR_TOKEN_HERE",
+        "Authorization: Bearer {{token}}",
+        "Authorization: Bearer " + "x" * 24,
+        "Authorization: Bearer " + "*" * 24,
+        "Authorization: ApiKey <token>",
+        "Authorization: Basic xxx",
+        "X-Api-Key: <token>",
+        "X-Api-Key: xxx",
+        "X-Api-Key: YOUR_TOKEN",
+        "X-Api-Key: {{token}}",
+        "X-Api-Key: " + "x" * 24,
+        'password = "xxxxxx"',
+        'api_key = "****************"',
+        "sha256: " + "a" * 64,
     ]
 
     def test_secretos_detectados_y_redactados(self):

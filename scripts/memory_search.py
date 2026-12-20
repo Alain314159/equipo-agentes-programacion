@@ -21,6 +21,11 @@ la raiz pedida; solo archivos regulares y de tamano acotado. Un nombre
 no codificable en UTF-8 se salta con aviso sin tumbar la busqueda.
 --limit se acota a [1, 100].
 Con --no-cache se indexa en memoria en cada ejecucion.
+La cache es desechable: si esta corrupta/incompatible se aparta
+(.bad-<ts>) y se reconstruye; si no se puede abrir/escribir se cae
+a :memory: con aviso, nunca traceback por la cache. WAL +
+busy_timeout para busquedas paralelas; directorio 0700 y archivo
+0600 (guarda el corpus en claro). Corpus vacio tambien poda.
 """
 import argparse
 import hashlib
@@ -31,6 +36,7 @@ import sqlite3
 import stat
 import sys
 import time
+import unicodedata
 
 DEFAULT_PATHS = ["~/MEMORY.md", "~/memory/topics"]
 DEFAULT_CACHE = "~/.cache/equipo-programacion/memory-fts.db"
@@ -39,6 +45,7 @@ MAX_FILE_BYTES = 8_000_000
 MAX_LIMIT = 100
 MAX_QUERY_TERMS = 32
 SKIP_DIRS = {".git", ".hg", ".svn", "vendor", "node_modules"}
+BUSY_TIMEOUT_MS = 30000
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS files(
@@ -188,7 +195,10 @@ def blocks(text):
     """Parte el markdown en bloques (parrafos/listas) con linea inicial.
 
     Devuelve (linea, encabezado_vigente, texto). Bloques muy largos se
-    parten por lineas para que el snippet y la linea sean utiles.
+    parten por lineas y una linea unica enorme tambien por caracteres
+    (linea constante), para acotar de verdad MAX_BLOCK_CHARS. Un `#`
+    dentro de un fence ``` / ~~~ no es encabezado, y un encabezado
+    exige espacio tras los # (o fin de linea).
     """
     out = []
     heading = ""
@@ -200,11 +210,19 @@ def blocks(text):
             return
         joined = "\n".join(buf).strip()
         if joined:
-            # Parte bloques enormes en trozos con su linea aproximada.
             lines = joined.split("\n")
             cur, cur_start = [], start
             size = 0
             for i, ln in enumerate(lines):
+                if len(ln) > MAX_BLOCK_CHARS:
+                    if cur:
+                        out.append((cur_start, heading, "\n".join(cur)))
+                        cur, size = [], 0
+                    for j in range(0, len(ln), MAX_BLOCK_CHARS):
+                        out.append((start + i, heading,
+                                    ln[j:j + MAX_BLOCK_CHARS]))
+                    cur_start = start + i + 1
+                    continue
                 if size + len(ln) > MAX_BLOCK_CHARS and cur:
                     out.append((cur_start, heading, "\n".join(cur)))
                     cur, cur_start, size = [], start + i, 0
@@ -214,13 +232,20 @@ def blocks(text):
                 out.append((cur_start, heading, "\n".join(cur)))
         buf.clear()
 
+    in_fence = False
     for i, line in enumerate(text.split("\n"), start=1):
-        if line.startswith("#"):
+        stripped = line.lstrip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            if not buf:
+                start = i
+            buf.append(line)
+        elif not in_fence and re.match(r"#{1,6}(\s|$)", line):
             flush()
             heading = line.lstrip("#").strip()
             start = i
             buf.append(line)
-        elif not line.strip():
+        elif not line.strip() and not in_fence:
             flush()
             start = i + 1
         else:
@@ -231,17 +256,132 @@ def blocks(text):
     return out
 
 
+_FILES_COLS = {"path", "mtime_ns", "size", "sha",
+               "ctime_ns", "ino", "dev"}
+_CHUNKS_COLS = {"content", "heading", "path", "line"}
+
+
+def _schema_state(db):
+    """'ok' | 'missing' | 'bad'. Lanza DatabaseError si el archivo
+    no es una base SQLite (cache corrupta)."""
+    tables = {r[0] for r in db.execute(
+        "SELECT name FROM sqlite_master WHERE type IN ('table','view')")}
+    if "files" not in tables and "chunks" not in tables:
+        return "missing"
+    fcols = {r[1] for r in db.execute("PRAGMA table_info(files)")}
+    ccols = {r[1] for r in db.execute("PRAGMA table_info(chunks)")}
+    # caches viejas sin ctime/ino/dev se migran, no se descartan
+    if {"path", "mtime_ns", "size", "sha"} <= fcols \
+            and _CHUNKS_COLS <= ccols:
+        return "ok"
+    return "bad"
+
+
 def _ensure_schema(db):
+    state = _schema_state(db)
+    if state == "ok":
+        cols = {r[1] for r in db.execute("PRAGMA table_info(files)")}
+        for col in ("ctime_ns", "ino", "dev"):
+            if col not in cols:
+                db.execute(f"ALTER TABLE files ADD COLUMN {col} INTEGER")
+        return  # sin DDL en cada corrida: no pelea por el lock
+    if state == "bad":
+        # Esquema ajeno/incompatible: la cache es desechable, se
+        # reconstruye en vez de tumbar la busqueda para siempre.
+        db.execute("DROP TABLE IF EXISTS chunks")
+        db.execute("DROP TABLE IF EXISTS files")
     db.executescript(SCHEMA)
-    cols = {r[1] for r in db.execute("PRAGMA table_info(files)")}
-    for col in ("ctime_ns", "ino", "dev"):  # caches de versiones viejas
-        if col not in cols:
-            db.execute(f"ALTER TABLE files ADD COLUMN {col} INTEGER")
 
 
-def _read_bounded(path):
-    """Bytes del archivo si es regular y <= MAX_FILE_BYTES; si no, None.
-    O_NONBLOCK+fstat: un FIFO no cuelga; lectura acotada aunque crezca."""
+def _harden_cache_files(cache):
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            os.chmod(cache + suffix, 0o600)
+        except OSError:
+            pass
+
+
+def _connect_cache(cache):
+    """Abre la cache validando; ante corrupcion la aparta y
+    reconstruye una vez; ante cualquier fallo de apertura cae a
+    :memory: con aviso. Nunca lanza por la cache."""
+    if not cache or os.path.isdir(cache):
+        print(f"aviso: cache no usable ({cache!r}), se usa memoria",
+              file=sys.stderr)
+        return sqlite3.connect(":memory:")
+    parent = os.path.dirname(cache)
+    try:
+        if parent and not os.path.isdir(parent):
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+        # Pre-crear 0600: guarda el corpus completo en claro.
+        fd = os.open(cache, os.O_CREAT | os.O_RDWR, 0o600)
+        os.close(fd)
+        os.chmod(cache, 0o600)
+    except OSError as exc:
+        print(f"aviso: no se pudo crear la cache ({exc}), "
+              "se usa memoria", file=sys.stderr)
+        return sqlite3.connect(":memory:")
+    for attempt in (1, 2):
+        db = None
+        try:
+            db = sqlite3.connect(cache, timeout=BUSY_TIMEOUT_MS / 1000)
+            db.execute(f"PRAGMA busy_timeout={int(BUSY_TIMEOUT_MS)}")
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
+            row = db.execute("PRAGMA quick_check(1)").fetchone()
+            if row and row[0] != "ok":
+                raise sqlite3.DatabaseError(f"quick_check: {row[0]}")
+            _ensure_schema(db)
+            db.commit()
+            _harden_cache_files(cache)
+            return db
+        except (sqlite3.Error, OSError) as exc:
+            if db is not None:
+                try:
+                    db.close()
+                except Exception:
+                    pass
+            if "locked" in str(exc) or "busy" in str(exc):
+                # Lock ajeno NO es corrupcion: no apartar la cache
+                # de otro proceso; caer a memoria esta corrida.
+                print(f"aviso: cache ocupada ({exc}), se usa memoria",
+                      file=sys.stderr)
+                return sqlite3.connect(":memory:")
+            if attempt == 2:
+                print(f"aviso: cache no usable ({exc}), se usa memoria",
+                      file=sys.stderr)
+                return sqlite3.connect(":memory:")
+            stamp = time.strftime("%Y%m%d%H%M%S")
+            moved = False
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                try:
+                    os.rename(cache + suffix,
+                              f"{cache}.bad-{stamp}{suffix}")
+                    moved = True
+                except OSError:
+                    pass
+            print(f"aviso: cache corrupta/incompatible ({exc}); "
+                  + ("apartada y reconstruida" if moved
+                     else "se reconstruye"), file=sys.stderr)
+            try:
+                fd = os.open(cache, os.O_CREAT | os.O_RDWR, 0o600)
+                os.close(fd)
+                os.chmod(cache, 0o600)
+            except OSError:
+                return sqlite3.connect(":memory:")
+    return sqlite3.connect(":memory:")
+
+
+def _read_bounded(path, expected=None, root_reals=None):
+    """Bytes si es regular, <= MAX_FILE_BYTES y es EL archivo validado.
+
+    TOCTOU: se compara (dev,ino) del fd abierto con `expected` (el
+    stat ya validado por contencion en index_files); si un symlink
+    se swapeo entre el chequeo y la apertura, el ino difiere y se
+    salta. Ademas, si hay raices, el destino real del fd
+    (/proc/self/fd) debe seguir dentro de alguna raiz sin SKIP_DIRS.
+    O_NONBLOCK+fstat: un FIFO no cuelga; lectura acotada.
+    """
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except OSError:
@@ -250,6 +390,17 @@ def _read_bounded(path):
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FILE_BYTES:
             return None
+        if expected is not None and (st.st_dev, st.st_ino) != expected:
+            return None
+        if root_reals:
+            try:
+                real = os.path.realpath(f"/proc/self/fd/{fd}")
+            except OSError:
+                real = None
+            if real and os.path.exists(real) and not any(
+                    _within(real, rr) and not _rel_has_skip(real, rr)
+                    for rr in root_reals):
+                return None
         chunks, remaining = [], MAX_FILE_BYTES + 1
         while remaining > 0:
             chunk = os.read(fd, min(remaining, 65536))
@@ -333,7 +484,10 @@ def index_files(db, files, roots=None, stats=None):
                     and prev[3] == st.st_ctime_ns and prev[4] == st.st_ino \
                     and prev[5] == st.st_dev:
                 continue  # nada cambio: ni leer
-            data = _read_bounded(path)
+            data = _read_bounded(
+                path, expected=(st.st_dev, st.st_ino),
+                root_reals=root_reals if path not in explicit_files
+                else None)
             if data is None:
                 continue
             sha = hashlib.sha256(data).hexdigest()
@@ -365,6 +519,12 @@ def index_files(db, files, roots=None, stats=None):
     if stats is not None:
         stats.update({"pruned": pruned})
     return reindexed, total_blocks
+
+def _fold(text):
+    """NFKD sin marcas combinantes + casefold (búsqueda->busqueda)."""
+    return "".join(c for c in unicodedata.normalize("NFKD", text)
+                   if unicodedata.category(c) != "Mn").casefold()
+
 
 def fts_query(raw):
     """Convierte texto libre en consulta FTS5 segura.
@@ -407,24 +567,44 @@ def search(db, raw_query, files, limit):
     q = fts_query(raw_query)
     if q is None or not files:
         return []
-    marks = ",".join("?" * len(files))
-    # bm25 con peso extra al encabezado (segunda columna).
-    rows = db.execute(
-        f"""SELECT path, line, heading, content,
-                   snippet(chunks, 0, '[', ']', '…', 24) AS snip,
-                   bm25(chunks, 1.0, 3.0) AS score
-            FROM chunks
-            WHERE chunks MATCH ? AND path IN ({marks})
-            ORDER BY score LIMIT ?""",
-        (q, *files, limit)).fetchall()
-    terms = [t.lower() for t in
+    # bm25 con peso extra al encabezado (segunda columna). Con
+    # muchos archivos, tabla temporal: IN (?,...) revienta el limite
+    # de variables SQL (~999) con corpus grandes.
+    if len(files) > 500:
+        db.execute("DROP TABLE IF EXISTS temp._wanted_paths")
+        db.execute("CREATE TEMP TABLE _wanted_paths(path TEXT PRIMARY KEY)")
+        db.executemany("INSERT OR IGNORE INTO _wanted_paths VALUES (?)",
+                       [(f,) for f in files])
+        rows = db.execute(
+            """SELECT path, line, heading, content,
+                      snippet(chunks, 0, '[', ']', '…', 24) AS snip,
+                      bm25(chunks, 1.0, 3.0) AS score
+               FROM chunks
+               WHERE chunks MATCH ?
+                 AND path IN (SELECT path FROM _wanted_paths)
+               ORDER BY score LIMIT ?""",
+            (q, limit)).fetchall()
+    else:
+        marks = ",".join("?" * len(files))
+        rows = db.execute(
+            f"""SELECT path, line, heading, content,
+                       snippet(chunks, 0, '[', ']', '…', 24) AS snip,
+                       bm25(chunks, 1.0, 3.0) AS score
+                FROM chunks
+                WHERE chunks MATCH ? AND path IN ({marks})
+                ORDER BY score LIMIT ?""",
+            (q, *files, limit)).fetchall()
+    terms = [_fold(t) for t in
              re.findall(r"[\wáéíóúüñÁÉÍÓÚÜÑ]+", raw_query, flags=re.UNICODE)]
     out = []
     for r in rows:
-        # Linea exacta dentro del bloque: primera que contiene un termino.
+        # Linea exacta: primera que contiene un termino, plegando
+        # diacriticos en AMBOS lados (FTS usa remove_diacritics: la
+        # consulta "busqueda" casa "búsqueda" y la linea debe ser la
+        # de "búsqueda", no el inicio del bloque).
         line = r[1]
         for i, ln in enumerate(r[3].split("\n")):
-            low = ln.lower()
+            low = _fold(ln)
             if any(t in low for t in terms):
                 line = r[1] + i
                 break
@@ -448,26 +628,54 @@ def main(argv=None):
     a = ap.parse_args(argv)
 
     t0 = time.perf_counter()
-    files = collect_files(a.rutas or DEFAULT_PATHS)
+    rutas = a.rutas or DEFAULT_PATHS
+    files = collect_files(rutas)
+    cache = None if a.no_cache else os.path.abspath(
+        os.path.expanduser(a.cache)) if a.cache else ""
     if not files:
+        # Corpus vacio TAMBIEN poda: si no, el contenido borrado
+        # quedaba retenido en la cache para siempre.
+        if cache is not None:
+            db = _connect_cache(cache)
+            try:
+                index_files(db, [], roots=rutas)
+            except (sqlite3.Error, OSError) as exc:
+                print(f"aviso: no se pudo podar la cache ({exc})",
+                      file=sys.stderr)
+            finally:
+                db.close()
+                if cache:
+                    _harden_cache_files(cache)
         print("sin archivos .md en las rutas dadas", file=sys.stderr)
         return 2
-    if a.no_cache:
-        db = sqlite3.connect(":memory:")
-    else:
-        cache = os.path.abspath(os.path.expanduser(a.cache))
-        os.makedirs(os.path.dirname(cache), exist_ok=True)
-        db = sqlite3.connect(cache)
+    db = sqlite3.connect(":memory:") if cache is None \
+        else _connect_cache(cache)
     try:
-        idx_stats = {}
-        reindexed, _ = index_files(db, files,
-                                   roots=a.rutas or DEFAULT_PATHS,
-                                   stats=idx_stats)
-        t_index = time.perf_counter()
-        results = search(db, a.consulta, files, a.limit)
+        try:
+            idx_stats = {}
+            reindexed, _ = index_files(db, files, roots=rutas,
+                                       stats=idx_stats)
+            t_index = time.perf_counter()
+            results = search(db, a.consulta, files, a.limit)
+        except (sqlite3.Error, OSError) as exc:
+            # Lock persistente u otro fallo de cache tras WAL/busy:
+            # reintentar en memoria, nunca traceback por la cache.
+            if cache is None:
+                raise
+            print(f"aviso: fallo de cache ({exc}), se usa memoria",
+                  file=sys.stderr)
+            db.close()
+            db = sqlite3.connect(":memory:")
+            idx_stats = {}
+            reindexed, _ = index_files(db, files, roots=rutas,
+                                       stats=idx_stats)
+            t_index = time.perf_counter()
+            results = search(db, a.consulta, files, a.limit)
         t_search = time.perf_counter()
     finally:
         db.close()
+        if cache:
+            _harden_cache_files(cache)
 
     stats = {"archivos": len(files), "reindexados": reindexed,
              "podados": idx_stats.get("pruned", 0),
@@ -494,4 +702,13 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except BrokenPipeError:
+        # Paginar con head no es un error: salida limpia.
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, sys.stdout.fileno())
+        except OSError:
+            pass
+        sys.exit(0)

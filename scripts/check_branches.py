@@ -25,6 +25,13 @@ merge-tree limpio no garantiza compatibilidad semantica ni de API
 viejas: fusiona limpio y rompe al ejecutar). La rama base repetida en
 la lista se deduplica y un check de un commit contra si mismo es
 trivial: no cuenta como limpio ni entra en tree_oids.
+Tope de ramas: con pares el coste es O(n^2) merges, asi que mas de
+MAX_BRANCHES_PAIRS ramas con pares (o MAX_BRANCHES sin pares) es
+error rc=2 con la puerta cerrada, nunca truncamiento silencioso.
+tree_oid es EFIMERO (objeto suelto sin ref: un gc --prune lo borra);
+quien necesite inspeccionarlo despues debe anclarlo de inmediato.
+En conflictos directorio/fichero git puede reportar un nombre
+sintetico "<ruta>~<oid>" que no existe en ninguna rama.
 Los nombres de archivo no-UTF8 se transportan con surrogateescape y
 core.quotePath=false (sin octales para acentos); en el JSON los
 surrogates salen escapados (\\udcXX) y json.loads los recupera.
@@ -36,20 +43,48 @@ import os
 import re
 import subprocess
 import sys
+from types import SimpleNamespace
 
 _OID_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
+GIT_TIMEOUT = 60            # segundos por invocacion de git
+MAX_BRANCHES_PAIRS = 32     # pares = O(n^2) merges: 32 -> 496 pares
+MAX_BRANCHES = 500          # sin pares el coste es lineal
+
+
+def _git_env():
+    """Entorno saneado: ningun GIT_* heredado puede redirigir la
+    comprobacion a otro repo (GIT_DIR/GIT_WORK_TREE/... hacian que
+    `git -C A` comprobara B con gate ok y repo=A en el JSON), ni
+    inyectar config (GIT_CONFIG_*). Sin prompt de credenciales."""
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("GIT_")}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
 
 
 def _git(repo, *argv):
     """git en bytes, decodificado con surrogateescape.
 
     text=True (UTF-8 estricto) tumbaba el proceso con un nombre de
-    archivo no-UTF8 en conflicto: UnicodeDecodeError, stdout vacio y
-    rc=1 indistinguible de "hay conflictos". quotePath=false evita que
-    git cite los nombres con acentos como octales ("\\303\\251").
+    archivo no-UTF8 en conflicto. quotePath=false evita octales.
+    stdin=DEVNULL (un prompt/fetch perezoso no se come el stdin del
+    llamante) y timeout acotado: un git colgado es error de check
+    con JSON y puerta cerrada, no un gate colgado sin salida.
     """
-    r = subprocess.run(["git", "-c", "core.quotePath=false", "-C", repo,
-                        *argv], capture_output=True)
+    try:
+        r = subprocess.run(
+            ["git", "-c", "core.quotePath=false",
+             "-c", "core.fsmonitor=false", "-C", repo, *argv],
+            capture_output=True, stdin=subprocess.DEVNULL,
+            timeout=GIT_TIMEOUT, env=_git_env())
+    except subprocess.TimeoutExpired:
+        return SimpleNamespace(
+            returncode=124, stdout="",
+            stderr=f"git {' '.join(argv[:1])} supero el timeout "
+                   f"de {GIT_TIMEOUT} s")
+    except OSError as exc:  # git ausente/no ejecutable
+        return SimpleNamespace(returncode=127, stdout="",
+                               stderr=f"no se pudo ejecutar git: {exc}")
     r.stdout = r.stdout.decode("utf-8", errors="surrogateescape")
     r.stderr = r.stderr.decode("utf-8", errors="surrogateescape")
     return r
@@ -94,6 +129,7 @@ def _gate(checked=0, conflicts=0, errors=1, tree_oids=None, ok=False):
             "conflicts": conflicts, "errors": errors,
             "tree_oids": tree_oids or {},
             "scope": "textual", "semantic": False,
+            "tree_oids_ephemeral": True,
             "note": "solo fusion textual (merge-tree); limpio no "
                     "garantiza compatibilidad semantica ni de API"}
 
@@ -155,6 +191,13 @@ def check_branches(repo, base, branches, pairs=True, against_base=True):
     report = {"repo": repo, "base": base, "branches": branches,
               "checks": [], "missing_refs": [], "skipped_trivial": [],
               "all_clean": False}
+    cap = MAX_BRANCHES_PAIRS if pairs else MAX_BRANCHES
+    if len(branches) > cap:
+        report["error"] = (
+            f"demasiadas ramas: {len(branches)} > limite {cap}"
+            + (" con pares (coste O(n^2) de merges); usa --no-pairs "
+               "o parte la lista" if pairs else ""))
+        return report, 2
     if not os.path.isdir(repo):
         report["error"] = f"repo no existe o no es un directorio: {repo}"
         return report, 2

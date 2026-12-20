@@ -72,14 +72,18 @@ brief se comportan como antes (fuera de seguridad). **Limite honesto**:
 validate+registro no impide una escritura en el sistema de archivos de un
 agente con shell y el mismo uid; prevenirla exige frontera del sistema
 operativo (montaje solo-lectura, uid distinto o sandbox). Esa frontera
-existe en el repo donde haya bubblewrap: `enjambre.comando_solo_lectura(argv,
-escribibles=['lab','informe'])` en `scripts/enjambre.py` devuelve el
-comando envuelto con `bwrap --ro-bind / /` (raiz solo-lectura, solo
-los directorios escribibles declarados —existentes— en escritura,
-`--dev /dev --proc /proc --die-with-parent`, sin red: si
-`--unshare-net` no funciona en esa maquina falla cerrado, salvo
-`permitir_red_sin_aislar=True` declarado, con aviso; nunca se simula
-un aislamiento que no existe). El brief lo anuncia a
+existe en el repo donde haya bubblewrap:
+`python3 scripts/enjambre.py exec --raiz "$PWD" -- <comando>` (o
+`enjambre.comando_solo_lectura(argv, escribibles=[...],
+raiz_permitida=...)` en `scripts/enjambre.py`) devuelve el comando
+envuelto con lectura acotada (solo `/usr`, ficheros declarados de
+`/etc`, `/dev`+`/proc` minimos, `/tmp` privado, zona en
+solo-lectura y escribibles por allowlist de raiz; el home no
+existe dentro), entorno limpio, `--new-session` y
+`--die-with-parent`, sin red: si `--unshare-net` no funciona en
+esa maquina falla cerrado, salvo `--permitir-red-sin-aislar`
+declarado con aviso; nunca se simula un aislamiento que no
+existe). El brief lo anuncia a
 agentes `solo-lectura`/`lab` cuando `bwrap` existe. Sin bubblewrap,
 `comando_solo_lectura` falla claro: se declara, no se simula. Y solo
 protege los procesos lanzados envueltos asi; un agente con shell sin
@@ -124,7 +128,7 @@ Plan (objeto JSON):
 - `presupuesto_bytes` opcional: entero positivo, bytes de arranque
   por agente (brief+skills+SKILL/detail; tokens ~bytes/4). Si viene
   en el plan es puerta en `validate` y en `launch`; sin el, el
-  defecto 32768 solo avisa en brief/registro.
+  defecto 81920 solo avisa en brief/registro.
 - `perfiles_dir` / `skills_dir` opcionales: override de la biblioteca
   (ver arriba; relativos resuelven contra el directorio del plan).
 

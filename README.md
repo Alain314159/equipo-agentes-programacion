@@ -58,9 +58,9 @@ hagan falta según los frentes reales, nunca un número fijo.
   `ENJAMBRE_AGENT_TOKEN`; legado sin hash sigue igual. A mano se
   acuña con `agent <nombre> --role <rol> --mint-token` (o
   `--token-hash <sha256 hex>`), y la rotación es solo del líder:
-  `agent <nombre> --role <rol> --rotate-token --by <lider>
-  --by-token <token-lider>` (sin `--by-token`, si el líder tiene
-  hash, falla; un coordinador no-líder no rota ni ingiere usage).
+  `ENJAMBRE_BY_TOKEN=<token-lider> agent <nombre> --role <rol>
+  --rotate-token --by <lider>` (sin esa credencial en el entorno,
+  si el líder tiene hash, falla; un coordinador no-líder no rota ni ingiere usage).
   Residual: con shell y el mismo uid se pueden leer briefs ajenos o
   la db; es integridad de proceso frente a agentes que usan la CLI,
   no frontera del sistema operativo (detalle en
@@ -151,8 +151,8 @@ $B ack implementador "$SEQ" ajusto
 $B publish explorador test-result "causa reproducida" --task explora \
    --confidence verified \
    --meta "{\"command\":\"grep -n causa src/ui/X.kt\",\"exit_code\":0,\"sha\":\"$SHA\"}"
-$B task-status explora done --evidence "causa localizada en src/ui/X.kt:42" \
-   --by explorador --lease-token "$TOKEN"
+ENJAMBRE_LEASE_TOKEN="$TOKEN" $B task-status explora done \
+   --evidence "causa localizada en src/ui/X.kt:42" --by explorador
 TOKEN=$($B claim implementa implementador | campo lease_token)
 $B publish implementador test-result "suite verde" --task implementa \
    --confidence verified \
@@ -160,8 +160,8 @@ $B publish implementador test-result "suite verde" --task implementa \
 $B cost implementa --agent implementador \
    --input-tokens 12000 --output-tokens 3000 --provider ejemplo \
    --idempotency-key implementa-final
-$B task-status implementa done --evidence "tests en verde" \
-   --by implementador --lease-token "$TOKEN"
+ENJAMBRE_LEASE_TOKEN="$TOKEN" $B task-status implementa done \
+   --evidence "tests en verde" --by implementador
 $B next-actions
 $B snapshot
 $B report
@@ -198,12 +198,13 @@ Coste, cierre y puertas que no se ven en el demo: el agente no conoce
 sus tokens y no los inventa —cierra su tarea con
 `task-status done --cost-unknown-reason 'runtime no entrega usage'` si
 hace falta— y el coordinador ingiere el usage real del runtime con
-`python3 scripts/enjambre.py --db <db> --by <lider> [--by-token <token-lider>] ingest-usage uso.jsonl`
+`ENJAMBRE_BY_TOKEN=<token-lider> python3 scripts/enjambre.py --db <db> --by <lider> ingest-usage uso.jsonl`
 (ese es el orden real de argumentos; filas
 `{agent,task,provider,model,input,output,session}`, idempotente por
 `session`, `--by` debe ser líder). Autoría de `cost`: sobre tarea con
 dueño exige `--agent <dueno>` (con su token si tiene hash), o ingesta
-`--by <lider>`, o `--lease-token <lease>` (vale tras `done`); un
+`--by <lider>`, o `ENJAMBRE_LEASE_TOKEN=<lease>` en el entorno
+(credenciales nunca en argv; vale tras `done`); un
 `cost` ajeno o sin `--agent` se rechaza, no se atribuye al dueño en
 silencio. `report` expone `cost_coverage` (% de tareas done/agentes
 con usage) y `next-actions` avisa `coste-cobertura-parcial` si falta;
@@ -229,7 +230,7 @@ el `hash` declarado debe ser hex 7-64 no trivial en todo scope y se
 conserva tal cual (la huella del objeto va en el sello de la
 pizarra). Y en la tabla de comandos: `ack-all` sin
 `--include-important` solo confirma info; liberar reservas de una
-tarea viva (`release`) exige `--lease-token` vigente o `--by`
+tarea viva (`release`) exige `ENJAMBRE_LEASE_TOKEN` vigente o `--by`
 líder; `heartbeat` sin `--token` de claim con tarea viva devuelve
 `ok:false` sin renovar nada.
 
@@ -328,7 +329,7 @@ obligatorio (una línea), `agents` y `tasks` no vacías, y opcionales
 `mode` (defecto `crear`), `level` (defecto `estandar`), `acceptance`,
 `coordinator` (un agente del plan; defecto el primero),
 `presupuesto_bytes` (entero positivo: bytes de arranque por agente;
-explícito es puerta en `validate` y `launch`, el defecto 32768 solo
+explícito es puerta en `validate` y `launch`, el defecto 81920 solo
 avisa), `perfiles_dir` y `skills_dir`. Cada agente: `name`
 obligatorio y opcionales `role`, `perfil`, `skills`, `permisos`,
 `sin_perfil_motivo`. Cada tarea: `id`, `agent` y los textos
@@ -410,11 +411,15 @@ puerta es validate+registro; la pizarra no puede impedir una
 escritura en el sistema de archivos de un agente con shell y el
 mismo uid — prevenirla exige frontera del sistema operativo. Donde
 exista bubblewrap, el repo trae esa frontera:
-`enjambre.comando_solo_lectura(argv, escribibles=['lab','informe'])`
-envuelve el comando con la raíz en solo-lectura y solo esos
-directorios en escritura (sin red: si `--unshare-net` no funciona
-ahí falla cerrado salvo declaración explícita con aviso; nunca se
-simula un aislamiento que no existe). Solo protege
+`python3 scripts/enjambre.py exec --raiz "$PWD" -- python3 -m unittest discover -s tests`
+(o `enjambre.comando_solo_lectura(argv, escribibles=[...],
+raiz_permitida=...)`) envuelve el comando con lectura acotada
+(solo `/usr`, ficheros declarados de `/etc`, la zona en
+solo-lectura y los escribibles declarados por allowlist de raíz;
+el home no existe dentro), entorno limpio y `--new-session`
+(sin red: si `--unshare-net` no funciona ahí falla cerrado salvo
+`--permitir-red-sin-aislar` declarado con aviso; nunca se simula
+un aislamiento que no existe). Solo protege
 los procesos lanzados envueltos; sin bubblewrap se declara, no se
 simula. Sin `perfil` ni
 `skills`, el brief es el genérico de siempre.

@@ -19,8 +19,8 @@ en su brief 0600; el coordinador nace líder en la pizarra aunque su
 perfil sea no-líder). Con hash, actuar como el agente exige
 `--agent-token` o `ENJAMBRE_AGENT_TOKEN`; legado sin hash igual. A
 mano: `--mint-token`/`--token-hash <sha256>`; rotación solo líder,
-`agent <nombre> --role <rol> --rotate-token --by <lider> --by-token
-<token-lider>` (un coordinador no-líder no rota ni ingiere).
+`ENJAMBRE_BY_TOKEN=<token-lider> agent <nombre> --role <rol>
+--rotate-token --by <lider>` (no-líder no rota ni ingiere).
 Residual: mismo uid puede leer briefs ajenos/db; integridad de
 proceso, no frontera OS (`detail/pizarra.md` del repo).
 Crear: `B init --objective ... --mode seguridad|auditar --level profundo`.
@@ -36,10 +36,10 @@ solo `close --force --reason '<motivo>' --agent <lider>` y close
 no-success con trabajo vivo exige `--agent <lider>` + `--reason`.
 Coste por tarea: `task-status done --cost-unknown-reason '<motivo>'`
 si el runtime no entrega usage; el coordinador ingiere el real con
-`enjambre.py --db <db> --by <lider> [--by-token <token-lider>] ingest-usage uso.jsonl`
+`ENJAMBRE_BY_TOKEN=<token-lider> enjambre.py --db <db> --by <lider> ingest-usage uso.jsonl`
 (idempotente por session). Autoría de `cost`: `--agent <dueno>`
-(con su token), `--by <lider>` o `--lease-token <lease>` (vale tras
-done); ajeno/sin `--agent` con dueño se rechaza. `report` da
+(con su token), `--by <lider>` o `ENJAMBRE_LEASE_TOKEN=<lease>`
+(vale tras done; credenciales por entorno, nunca en argv); ajeno/sin `--agent` con dueño se rechaza. `report` da
 `cost_coverage` + aviso `coste-cobertura-parcial`; Gemini sin
 `usageMetadata` -> `usage=null`, no se inventa. Puertas genéricas
 en cualquier modo: `sin_tareas_abiertas` + artefacto pendiente
@@ -144,7 +144,7 @@ Severidad por impacto demostrado con prerrequisitos reales.
 | Comando | Cuándo |
 |---|---|
 | `init --mode --level [--force-new]` / `close --outcome` | enrutado y cierre |
-| `agent [--mint-token\|--rotate-token --by <lider> --by-token <token>]` / `agent-status <nombre> planned\|active\|done [--by]` | registrar/estado y token (identidad arriba) |
+| `agent [--mint-token\|--rotate-token --by <lider>]` (`ENJAMBRE_BY_TOKEN` en entorno) / `agent-status <nombre> planned\|active\|done [--by]` | registrar/estado y token (identidad arriba) |
 | `task/claim/task-status` | montar y repartir |
 | `publish finding --meta {...}` / `verdict` | pipeline auditoría |
 | `verdict`/`reject`/`answer` | verdict solo finding/claim, confirmed=`--evidence`, nunca autor; reject solo retirables (resto supersedes); answer nunca auto/rechazada |
@@ -152,8 +152,8 @@ Severidad por impacto demostrado con prerrequisitos reales.
 | `publish` (`--namespace`, `--supersedes`) | hechos, decisiones |
 | `inbox [--digest]` / `ack` / `ack-all [--include-important]` / `wait` | buzón; ack-all sin el flag solo info, con él también important/critical |
 | `context [--delta] [--namespace]` | paquete mínimo por referencias |
-| `reserve` / `release [--task] [--lease-token] [--by <lider>]` | dueño único; liberar tarea viva exige lease vigente o líder (fencing) |
-| `heartbeat [--token <lease>]` / `reclaim [--by] [--task <id>]` / `next-actions` | alquiler; heartbeat sin token con tarea viva = `ok:false`, no renueva; caídos (todas, o solo `--task`) |
+| `reserve` / `release [--task] [--by <lider>]` (`ENJAMBRE_LEASE_TOKEN` en entorno) | dueño único; liberar tarea viva exige lease vigente o líder (fencing) |
+| `heartbeat` (`ENJAMBRE_LEASE_TOKEN` en entorno) / `reclaim [--by] [--task <id>]` / `next-actions` | alquiler; heartbeat sin token con tarea viva = `ok:false`, no renueva; caídos (todas, o solo `--task`) |
 | `snapshot [--findings\|--security\|…]` / `watch` / `report` / `cost --idempotency-key` | estado y métricas |
 | `backup <ruta> [--force]` / `restore <ruta> --yes` / `integrity` | copia validada, restauración validada antes de tocar destino, chequeo (sale 1 si corrupta) |
 | `serve --socket` / `--socket` / `batch` | muchos agentes |
@@ -208,10 +208,13 @@ perfil/permisos y publica registro con hashes; el brief inyecta perfil,
 skills, método, restricciones y permisos. Límite honesto: validate no
 impide escritura de un agente con shell y mismo uid; eso exige frontera
 del sistema operativo. Donde haya bubblewrap,
-`enjambre.comando_solo_lectura(argv, escribibles=['lab','informe'])`
-(raíz solo-lectura, solo esos directorios escribibles; sin red, y si
-`--unshare-net` no funciona falla cerrado salvo declaración con
-aviso) es esa frontera para
+`python3 scripts/enjambre.py exec --raiz "$PWD" -- <comando>` (o
+`enjambre.comando_solo_lectura(argv, escribibles=[...],
+raiz_permitida=...)`: lectura acotada —solo `/usr`, `/etc`
+declarado y la zona en solo-lectura; el home no existe dentro—,
+solo esos directorios escribibles, entorno limpio; sin red, y si
+`--unshare-net` no funciona falla cerrado salvo
+`--permitir-red-sin-aislar` declarado con aviso) es esa frontera para
 procesos lanzados envueltos; sin bwrap se declara, no se simula. Una skill en la biblioteca no mejora a nadie si
 su brief no se la mete.
 

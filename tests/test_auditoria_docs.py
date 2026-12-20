@@ -338,7 +338,7 @@ class DocsDivergenciasR3Test(unittest.TestCase):
             texto = self._doc(*partes)
             for marca in ("token por agente", "brief 0600", "sha256",
                           "enjambre_agent_token", "--agent-token",
-                          "--rotate-token", "--by-token",
+                          "--rotate-token", "enjambre_by_token",
                           "etiqueta, no una credencial",
                           "residual", "mismo uid"):
                 self.assertIn(marca, texto, (partes, marca))
@@ -360,7 +360,7 @@ class DocsDivergenciasR3Test(unittest.TestCase):
                           "task-status done --cost-unknown-reason",
                           "cost_coverage", "coste-cobertura-parcial",
                           "usagemetadata", "usage=null",
-                          "--lease-token", "sin_tareas_abiertas",
+                          "enjambre_lease_token", "sin_tareas_abiertas",
                           "artefacto pendiente",
                           "integracion_profunda"):
                 self.assertIn(marca, texto, (partes, marca))
@@ -475,10 +475,11 @@ class DocsDivergenciasR3Test(unittest.TestCase):
                           encoding="utf-8") as fh:
                     texto = re.sub(r"\s+", " ", fh.read())
                 # ingest-usage tal cual: placeholders sustituidos.
+                # 615: credencial por entorno, nunca en argv.
                 m = re.search(
-                    r"enjambre\.py --db <db> --by <lider> "
-                    r"\[--by-token <token-lider>\] ingest-usage "
-                    r"uso\.jsonl", texto)
+                    r"ENJAMBRE_BY_TOKEN=<token-lider> "
+                    r"(?:python3 scripts/)?enjambre\.py --db <db> "
+                    r"--by <lider> ingest-usage uso\.jsonl", texto)
                 self.assertIsNotNone(m, partes)
                 uso = os.path.join(tmp, "uso%d.jsonl" % i)
                 with open(uso, "w", encoding="utf-8") as fh:
@@ -487,23 +488,30 @@ class DocsDivergenciasR3Test(unittest.TestCase):
                          "provider": "p", "model": "m", "input": 10,
                          "output": 5, "session": "docs-%d" % i}) + "\n")
                 argv = [sys.executable, enjambre, "--db", db, "--by",
-                        "lider", "--by-token", tokens["lider"],
-                        "ingest-usage", uso]
-                r = corre(argv)
+                        "lider", "ingest-usage", uso]
+                env = {**os.environ,
+                       "ENJAMBRE_BY_TOKEN": tokens["lider"]}
+                r = subprocess.run(argv, capture_output=True,
+                                   text=True, timeout=60, env=env)
                 self.assertEqual(r.returncode, 0,
                                  (partes, r.stdout, r.stderr))
                 self.assertEqual(json.loads(r.stdout)["inserted"], 1)
-                r = corre(argv)  # reingesta: duplicates, no duplica
+                r = subprocess.run(argv, capture_output=True,
+                                   text=True, timeout=60, env=env)
+                # reingesta: duplicates, no duplica
                 self.assertEqual(json.loads(r.stdout)["duplicates"], 1)
                 # Rotacion tal cual esta escrita en esa doc.
                 m = re.search(
+                    r"ENJAMBRE_BY_TOKEN=<token-lider> (?:B )?"
                     r"agent <nombre> --role <rol> --rotate-token "
-                    r"--by <lider>\s*--by-token <token-lider>", texto)
+                    r"--by <lider>", texto)
                 self.assertIsNotNone(m, partes)
-                r = corre([sys.executable, board, "--db", db, "agent",
-                           "impl", "--role", "impl", "--rotate-token",
-                           "--by", "lider", "--by-token",
-                           tokens["lider"]])
+                r = subprocess.run(
+                    [sys.executable, board, "--db", db, "agent",
+                     "impl", "--role", "impl", "--rotate-token",
+                     "--by", "lider"],
+                    capture_output=True, text=True, timeout=60,
+                    env=env)
                 self.assertEqual(r.returncode, 0, (partes, r.stderr))
                 self.assertTrue(json.loads(r.stdout)["agent_token"])
 

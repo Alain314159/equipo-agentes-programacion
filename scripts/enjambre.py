@@ -35,10 +35,10 @@ puerta en validate y en launch sobre el MISMO estimado canonico
 (brief con ruta de db canonica y token de longitud real: la ruta real
 de la db no mueve la frontera validate-ok/launch-err, seq 599/560).
 Sin presupuesto en el plan, el defecto solo avisa en brief/registro:
-73728, porque el arranque medido del perfil de seguridad mas caro
-(coordinador, 48.348 B) mas los comunes que SKILL manda leer
-(brief 8.759 + pizarra 7.648 + verificacion 4.430 = 20.837) suma
-69.185 B y el defecto anterior (32768) dejaba 8/8 perfiles de
+81920, porque el arranque medido del perfil de seguridad mas caro
+(coordinador) tras la integracion R3 (docs e09 + brief e02/e04)
+es 77.289 B contando brief+skills+comunes que SKILL manda leer,
+y el defecto anterior (32768, luego 73728) dejaba los perfiles de
 seguridad sobre el aviso (seq 560/601). El brief manda leer esa
 lectura con rutas absolutas, ensena inbox --digest/ack-all y el
 ejemplo JSON de meta test-result, cita las zonas con shlex.quote,
@@ -113,14 +113,14 @@ CLAVES_AGENTE = {"name", "role", "perfil", "skills", "permisos",
 CLAVES_TAREA = {"id", "agent", "kind", "title", "files", "depends",
                 "reviews", "dentro", "fuera", "contrato", "evidencia",
                 "parada", "meta"}
-# Aviso de arranque por agente (seq 560/601): medido en R3, el perfil
-# de seguridad mas caro (coordinador) arranca en 48.348 B contando
-# brief+skills+SKILL/detail, y los comunes que SKILL manda leer suman
-# 20.837 B mas (brief 8.759 + pizarra 7.648 + verificacion 4.430):
-# 69.185 B reales. El defecto anterior (32768) dejaba 8/8 perfiles de
-# seguridad sobre el aviso; 73728 (72 KiB) cubre el maximo medido con
-# margen y el aviso vuelve a significar "esto se salio de lo normal".
-PRESUPUESTO_DEFECTO_BYTES = 73728
+# Aviso de arranque por agente (seq 560/601): medido tras la
+# integracion R3, el perfil de seguridad mas caro (coordinador)
+# arranca en 77.289 B contando brief+skills+SKILL/detail y los
+# comunes que SKILL manda leer (docs e09 + brief e02/e04 lo
+# subieron desde los 69.185 B de e05). 81920 (80 KiB) cubre el
+# maximo medido con margen y el aviso vuelve a significar "esto
+# se salio de lo normal".
+PRESUPUESTO_DEFECTO_BYTES = 81920
 
 
 def kind_canonico(kind):

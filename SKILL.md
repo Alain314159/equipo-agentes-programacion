@@ -44,8 +44,7 @@ estructurada, nunca prosa (`detail/pizarra.md`). Siempre: `sin_tareas_abiertas` 
 puertas por artefacto pendiente (lista en `detail/pizarra.md`)
 bloquean success en cualquier modo; `integracion_profunda` tambien
 en arreglar/crear/refactorizar profundo con done solapadas.
-**Informe final en la pizarra, no en el mensaje del agente** (fallo real
-2026-12-19: coordinadores terminaron sin dar reporte dos veces): el
+**Informe final en la pizarra, no en el mensaje del agente**: el
 cierre success exige ademas `--report-resultado '<hecho>'
 --report-evidencia '<tests/CI/enlaces>' --report-pendiente '<falta o
 ninguno>' --agent <coordinador>`; la pizarra lo guarda como evento
@@ -53,56 +52,39 @@ ninguno>' --agent <coordinador>`; la pizarra lo guarda como evento
 uno ajeno/rechazado/temprano no cuenta) y lo expone en `B report`
 (`final_report`). Auditar sin findings no cierra vacuo: exige
 cobertura con `close ... --report-coverage '<zonas>'` (con el
-informe) o `meta.coverage` (check `cobertura_o_findings`). Coste cero no es coste conocido: tokens/usd >0 o
-motivo desconocido, nunca ambos. Coste automatico: el agente no
-conoce sus tokens y no los inventa; cierra con
-`task-status done --cost-unknown-reason 'runtime no entrega usage'`
-si hace falta y el coordinador ingiere el usage real con
-`enjambre.py --db <db> --by <lider> [--by-token <token-lider>] ingest-usage uso.jsonl`
-(filas {agent,task,provider,model,input,output,session},
-idempotente por session; `--by` lider: un coordinador no-lider no
-ingiere ni rota, en `launch` nace lider en la pizarra). Autoria de
-`cost`: `--agent <dueno>` (con su token), `--by <lider>` (con
-`ENJAMBRE_BY_TOKEN` en el entorno) o `ENJAMBRE_LEASE_TOKEN=<lease>`
-en el entorno (vale tras done; credenciales por entorno, nunca en
-argv); sin `--agent` no se atribuye al dueno en silencio.
-`B report`: `cost_coverage` y aviso `coste-cobertura-parcial`;
-Gemini sin `usageMetadata` -> `usage=null`, no se inventa.
-Rotacion (solo lider, con su token en el entorno):
-`B agent <nombre> --role <rol> --rotate-token --by <lider>`.
-Crear/promover lider habiendo lider, acuñar sobre agente legado
-e `init --force-new` sobre run activo exigen lider autenticado
-con su token; el primer lider es bootstrap solo en pizarra sin
-tokens (launch registra al coordinador primero). Nombres
-legitimos que colisionan en el anti-alias (dara/clara) solo
-cuentan independientes con approval del lider
-`independence:<norm_a>:<norm_b>`.
-Camino manual sin launch: el coordinador se registra con
-`--mint-token` y registra a cada agente con
-`B agent <nombre> --role <rol> --by <lider>` (con
-`ENJAMBRE_BY_TOKEN` en el entorno; la pizarra acuña el token del
-agente y lo entrega una sola vez en esa salida: pasarlo solo en
-su prompt); agente nuevo sin token avisa al registrar y sale en
-`next-actions` (`agente-sin-token`). Fuente de coste: el
-conector Gemini externo imprime solo texto y descarta
-`usageMetadata` (fuera del repo; `gemini_worker` ya lo parsea si
-recibe el JSON) y Muse no expone exportador de usage al
-coordinador: sin JSONL de la fuente el coste es desconocido
-declarado con motivo, nunca inventado. Liveness: publish/ack
-renuevan heartbeat y lease de la tarea viva; agente nuevo no
-hereda important historicos ya ack-eados (solo critical o
-important sin ack de nadie).
-Tras `close` no se muta la pizarra
-(publish/task/agent/cost/claim/ack... rechazados): run nuevo solo con
-`init --force-new` explicito (init nunca pisa un run activo/cerrado;
-re-cierre solo `close --force --reason '<motivo>' --agent <lider>`
-(sin lider falla, mismo outcome incluido), con historial y sin
+informe) o `meta.coverage` (check `cobertura_o_findings`). Coste cero no es coste conocido: tokens/usd >0 o motivo
+desconocido, nunca ambos. El agente no conoce sus tokens y no
+los inventa: cierra con `task-status done --cost-unknown-reason
+'runtime no entrega usage'` y el coordinador ingiere el usage
+real con `ENJAMBRE_BY_TOKEN=<token-lider> enjambre.py --db <db>
+--by <lider> ingest-usage uso.jsonl` (idempotente por session;
+`--by` lider: un coordinador no-lider no ingiere ni rota, en
+`launch` nace lider). Autoria de `cost`: `--agent <dueno>` (con
+su token), `--by <lider>` o `ENJAMBRE_LEASE_TOKEN=<lease>`
+(vale tras done; credenciales por entorno, nunca en argv); sin
+`--agent` no se atribuye al dueno en silencio. `B report`:
+`cost_coverage` y aviso `coste-cobertura-parcial`; Gemini sin
+`usageMetadata` -> `usage=null`, no se inventa (fuente sin
+JSONL = coste desconocido declarado). Rotacion solo lider:
+`ENJAMBRE_BY_TOKEN=<token-lider> B agent <nombre> --role <rol>
+--rotate-token --by <lider>`. Crear/promover lider habiendo
+lider, acuñar sobre legado e `init --force-new` con run activo
+exigen lider autenticado; bootstrap solo sin tokens. Colision
+anti-alias legitima: approval `independence:<norm_a>:<norm_b>`
+del lider. Manual sin launch: coordinador con `--mint-token`
+registra a cada agente con `--by <lider>` (acuña su token, una
+sola vez en esa salida); sin token avisa y sale en
+`next-actions` (`agente-sin-token`). Liveness: publish/ack
+renuevan heartbeat/lease; agente nuevo no hereda important ya
+ack-eados.
+Tras `close` no se muta la pizarra: run nuevo solo con
+`init --force-new` explicito; re-cierre solo `close --force
+--reason '<motivo>' --agent <lider>`, con historial y sin
 duplicar coste; `close` no-success con trabajo vivo tambien exige
-`--agent <lider>` + `--reason`; anonimo solo sin trabajo vivo). Si un agente
-termina sin responder, el padre lee el informe de la pizarra; si no hay
-informe ni cierre, el trabajo NO esta terminado: se reanuda o se relanza
-solo el cierre, nunca se da por bueno ni se repite el trabajo. El brief
-de cada agente y `enjambre.py verify` ya lo fuerzan en codigo.
+`--agent <lider>` + `--reason`. Sin informe ni cierre, el
+trabajo NO esta terminado: se reanuda o se relanza solo el
+cierre, nunca se da por bueno. El brief y `enjambre.py verify`
+ya lo fuerzan en codigo.
 
 ## Enrutado: funcion de decision modo + nivel
 

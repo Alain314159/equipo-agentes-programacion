@@ -646,6 +646,212 @@ class Ci201Test(unittest.TestCase):
                 self.assertFalse(ci["verificable"])
                 self.assertEqual(ci["estado"], "verde-no-verificable")
 
+class CorpusCruzadoRonda3Test(unittest.TestCase):
+    """Seq 350-353: MISMO corpus contra AMBOS escaneos.
+
+    Este bloque es identico en test_auditoria_gemini.py y
+    test_auditoria_pr_review.py (solo cambia _MOD): la asimetria
+    entre escaneos fue la causa raiz y el corpus comun es la
+    puerta que impide que vuelva. Secretos falsos por
+    concatenacion; el valor no debe salir ni en redact ni en
+    los hallazgos.
+    """
+
+    _MOD = pr
+
+    SECRETOS = [
+        ("API_TOKEN2=" + "abc123def456ghi789", "abc123def456"),
+        ("db_pass=" + "hunter2secreto", "hunter2secreto"),
+        ("pass=" + "hunter2secreto", "hunter2secreto"),
+        ("clave=" + "abc123", "abc123"),
+        ("secreto=" + "abc123def456", "abc123def456"),
+        ("credencial=" + "abc123def456", "abc123def456"),
+        ("claveDeAcceso=" + "abc123def456", "abc123def456"),
+        ("userPass=" + "hunter2secreto", "hunter2secreto"),
+        ("AccountKey=" + "AbCd1234EfGh5678IjKl9012==", "AbCd1234"),
+        ("session=" + "abc123def456ghi789", "abc123def456"),
+        ("session_id=" + "abc123def456", "abc123def456"),
+        ("<password>hunter2secreto</password>", "hunter2secreto"),
+        ("<clave>abc123def456</clave>", "abc123def456"),
+        ("hook https://example.com/hook/"
+         + "abc123def456ghi789", "abc123def456"),
+        ("https://hooks.slack.com/services/"
+         + "T00000000/B00000000/abcdefghijklmnopqrstuvwx",
+         "abcdefghijklmnopqrstuvwx"),
+        ("https://discord.com/api/webhooks/"
+         + "123456789/abcDEF123456-ghiJKL789", "abcDEF123456"),
+        ("url https://x.test/cb?sig=" + "abc123def456&ok=1",
+         "abc123def456"),
+        ("tarjeta 4111.1111.1111.1111", "4111.1111"),
+        ("tarjeta 4111/1111/1111/1111", "4111/1111"),
+        ("telefono 51234567", "51234567"),
+        ("dni " + "12345678Z", "12345678Z"),
+        ("nie " + "X1234567L", "X1234567L"),
+        ("Juan Perez Garcia, Calle Mayor 5, 28013 Madrid",
+         "Juan Perez Garcia"),
+        ("juan perez garcia calle mayor 5 28013 madrid",
+         "juan perez garcia"),
+        ("John Smith 123 Main Street, Springfield", "John Smith"),
+        ("pin=" + "1234", "1234"),
+        ("cvv=" + "123", "123"),
+        ("otp=" + "123456", "123456"),
+        ("mi contrasena es " + "secreto123", "secreto123"),
+        ("mi contraseña es " + "secreto123", "secreto123"),
+        ("the password is " + "hunter2secreto", "hunter2secreto"),
+        ("pasaporte: " + "AB1234567", "AB1234567"),
+        ("ssn: " + "123-45-6789", "123-45-6789"),
+        ("nacio el 12 de marzo de 1990", "12 de marzo de 1990"),
+        # Concatenaciones (seq 352): ninguna parte sale.
+        ("password = 'sec' . 'retvalue123'", "retvalue123"),
+        ("password = ('sec' 'retvalue123')", "retvalue123"),
+        ("password = ('sec' + 'retvalue123')", "retvalue123"),
+        ("password = ''.join(['sec','retvalue123'])",
+         "retvalue123"),
+        ("password = 'sec'\n+ 'retvalue123'", "retvalue123"),
+        ("password = 'sec' +\n'retvalue123'", "retvalue123"),
+        ("password = ('sec'\n 'retvalue123')", "retvalue123"),
+        ("password = f'sec{parte}retvalue123'", "retvalue123"),
+        ('password="sec"+"retvalue123"', "retvalue123"),
+    ]
+
+    LIMPIOS = [
+        'password_label = "Contraseña"',
+        'token_url = "https://example.com/token"',
+        'secret_name = "mi-secreto"',
+        'password_hint = "mi perro"',
+        'api_key = "example-placeholder-key"',
+        'secret = "changeme"',
+        'password = "your-password-here"',
+        'token = "${API_TOKEN}"',
+        "commit " + "ab12" * 10,
+        "sha256: " + "ab12" * 16,
+        'soporte = "ayuda@empresa.com"',
+        'contacto = "info@empresa.com"',
+        "https://example.com/webhook/setup-guide",
+        "https://docs.example.com/hooks/getting-started",
+        'password = os.environ["DB_PASSWORD"]',
+        "token = get_token()",
+        "password = miPassword",
+        "password: String",
+        'key = "primary"',
+        'tokenizer = "bert-base-uncased"',
+        "pass = True",
+        "51234567",
+        "hotel 12345678",
+        "version = 2026.12.18",
+        "fecha 20261218",
+        "tarjeta 4111.1111.1111.1112",
+        "12345678A",
+        "pedido 1234567812345678",
+        "ts 1735689600000",
+        'password = "example" + "placeholder"',
+        "password = ''.join(['example','-','placeholder'])",
+        "token = f'Bearer {session.token}'",
+        'val token = "Bearer " + session.token',
+        "fun login(password: String, token: String) {}",
+        "la clave es importante",
+        "the password is required",
+        "passport is required",
+        "Juan Perez Garcia vino ayer",
+        "la Calle Mayor 5 es peatonal",
+    ]
+
+    def test_secretos_detectados_y_redactados(self):
+        for texto, secreto in self.SECRETOS:
+            with self.subTest(texto=texto[:40]):
+                redacted, findings = self._MOD.redact_secrets(texto)
+                self.assertTrue(findings, texto)
+                self.assertNotIn(secreto, redacted)
+                self.assertNotIn(secreto, repr(findings))
+
+    def test_legitimos_siguen_pasando(self):
+        for texto in self.LIMPIOS:
+            with self.subTest(texto=texto[:40]):
+                self.assertEqual(self._MOD.scan_secrets(texto), [])
+
+    def test_hosts_github(self):
+        for url in ("https://github.com/o/r.git",
+                    "https://www.github.com/o/r.git",
+                    "ssh://git@ssh.github.com:443/o/r.git",
+                    "ssh://git@github.com:22/o/r.git",
+                    "git@GitHub.com:o/r.git",
+                    "https://GITHUB.COM/o/r",
+                    "https://github.com./o/r",
+                    "git@github.com.:o/r",
+                    "github.com./o/r",
+                    "git@ssh.github.com:o/r"):
+            self.assertEqual(
+                self._MOD.parse_github_remote(url), "o/r", url)
+        for url in ("https://notgithub.com/o/r",
+                    "https://evilgithub.com/o/r",
+                    "https://evil.com/github.com/o/r",
+                    "https://api.github.com/o/r",
+                    "https://github.com.evil.com/o/r",
+                    "https://www.github.com.evil.com/o/r",
+                    "git@notgithub.com:o/r",
+                    "https://github.com@evil.com/o/r"):
+            self.assertIsNone(
+                self._MOD.parse_github_remote(url), url)
+
+
+class Ci354Test(unittest.TestCase):
+    """Ronda 3 seq 354: CI negado residual no es verde."""
+
+    def test_negados_residuales_no_verde(self):
+        for value in ("success: not yet run 123",
+                      "success: pending run 123",
+                      "non-success run 123",
+                      "it was not, in the end, a success run 123",
+                      "passed: pending run 123",
+                      "success=false run 123"):
+            ci = pr.ci_evidence_status(value)
+            self.assertFalse(ci["cuenta_como_verde"], value)
+            self.assertEqual(ci["estado"], "roja-aportada", value)
+
+    def test_legitimos_siguen_verdes(self):
+        for value in ("success run 123",
+                      "gh run 123: success, 0 failed",
+                      "42 tests passed run 123",
+                      "no failures, success run 1",
+                      "success: true run 123"):
+            ci = pr.ci_evidence_status(value)
+            self.assertTrue(ci["cuenta_como_verde"], value)
+        for body in ("tests passed\n", "conclusion: success\n"):
+            with tempfile.NamedTemporaryFile(
+                    "w", suffix=".txt", delete=False) as fh:
+                fh.write(body)
+                path = fh.name
+            try:
+                ci = pr.ci_evidence_status(path)
+            finally:
+                os.unlink(path)
+            self.assertTrue(ci["cuenta_como_verde"], body)
+
+
+class Dedup355Test(unittest.TestCase):
+    """Ronda 3 seq 355: dedup determinista con evidence/fix/check."""
+
+    def test_orden_de_llegada_no_decide(self):
+        a = finding(evidence="ev-A", fix="fix-A", check="check-A")
+        b = finding(evidence="ev-B", fix="fix-B", check="check-B",
+                    sources=["glm"])
+        self.assertEqual(pr.dedup([dict(a), dict(b)]),
+                         pr.dedup([dict(b), dict(a)]))
+        out = pr.dedup([dict(b), dict(a)])
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["evidence"], "ev-A")
+        self.assertEqual(out[0]["also"][0]["evidence"], "ev-B")
+        self.assertEqual(out[0]["also"][0]["fix"], "fix-B")
+        self.assertEqual(out[0]["also"][0]["check"], "check-B")
+
+    def test_tres_evidencias_orden_invertido(self):
+        items = [finding(evidence=f"ev-{c}", fix=f"fix-{c}",
+                         check=f"check-{c}") for c in "ABC"]
+        self.assertEqual(pr.dedup([dict(x) for x in items]),
+                         pr.dedup([dict(x) for x in reversed(items)]))
+        self.assertEqual(
+            len(pr.dedup([dict(items[0]) for _ in range(5)])), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

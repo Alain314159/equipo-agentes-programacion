@@ -703,6 +703,189 @@ class ErroresTmpTruncadoFallbackTest(unittest.TestCase):
         self.assertFalse(os.path.exists(capturado["tmp"]))
         self.assertNotIn("ghp_" + "A" * 36, str(ctx.exception))
 
+class CorpusCruzadoRonda3Test(unittest.TestCase):
+    """Seq 350-353: MISMO corpus contra AMBOS escaneos.
+
+    Este bloque es identico en test_auditoria_gemini.py y
+    test_auditoria_pr_review.py (solo cambia _MOD): la asimetria
+    entre escaneos fue la causa raiz y el corpus comun es la
+    puerta que impide que vuelva. Secretos falsos por
+    concatenacion; el valor no debe salir ni en redact ni en
+    los hallazgos.
+    """
+
+    _MOD = gw
+
+    SECRETOS = [
+        ("API_TOKEN2=" + "abc123def456ghi789", "abc123def456"),
+        ("db_pass=" + "hunter2secreto", "hunter2secreto"),
+        ("pass=" + "hunter2secreto", "hunter2secreto"),
+        ("clave=" + "abc123", "abc123"),
+        ("secreto=" + "abc123def456", "abc123def456"),
+        ("credencial=" + "abc123def456", "abc123def456"),
+        ("claveDeAcceso=" + "abc123def456", "abc123def456"),
+        ("userPass=" + "hunter2secreto", "hunter2secreto"),
+        ("AccountKey=" + "AbCd1234EfGh5678IjKl9012==", "AbCd1234"),
+        ("session=" + "abc123def456ghi789", "abc123def456"),
+        ("session_id=" + "abc123def456", "abc123def456"),
+        ("<password>hunter2secreto</password>", "hunter2secreto"),
+        ("<clave>abc123def456</clave>", "abc123def456"),
+        ("hook https://example.com/hook/"
+         + "abc123def456ghi789", "abc123def456"),
+        ("https://hooks.slack.com/services/"
+         + "T00000000/B00000000/abcdefghijklmnopqrstuvwx",
+         "abcdefghijklmnopqrstuvwx"),
+        ("https://discord.com/api/webhooks/"
+         + "123456789/abcDEF123456-ghiJKL789", "abcDEF123456"),
+        ("url https://x.test/cb?sig=" + "abc123def456&ok=1",
+         "abc123def456"),
+        ("tarjeta 4111.1111.1111.1111", "4111.1111"),
+        ("tarjeta 4111/1111/1111/1111", "4111/1111"),
+        ("telefono 51234567", "51234567"),
+        ("dni " + "12345678Z", "12345678Z"),
+        ("nie " + "X1234567L", "X1234567L"),
+        ("Juan Perez Garcia, Calle Mayor 5, 28013 Madrid",
+         "Juan Perez Garcia"),
+        ("juan perez garcia calle mayor 5 28013 madrid",
+         "juan perez garcia"),
+        ("John Smith 123 Main Street, Springfield", "John Smith"),
+        ("pin=" + "1234", "1234"),
+        ("cvv=" + "123", "123"),
+        ("otp=" + "123456", "123456"),
+        ("mi contrasena es " + "secreto123", "secreto123"),
+        ("mi contraseña es " + "secreto123", "secreto123"),
+        ("the password is " + "hunter2secreto", "hunter2secreto"),
+        ("pasaporte: " + "AB1234567", "AB1234567"),
+        ("ssn: " + "123-45-6789", "123-45-6789"),
+        ("nacio el 12 de marzo de 1990", "12 de marzo de 1990"),
+        # Concatenaciones (seq 352): ninguna parte sale.
+        ("password = 'sec' . 'retvalue123'", "retvalue123"),
+        ("password = ('sec' 'retvalue123')", "retvalue123"),
+        ("password = ('sec' + 'retvalue123')", "retvalue123"),
+        ("password = ''.join(['sec','retvalue123'])",
+         "retvalue123"),
+        ("password = 'sec'\n+ 'retvalue123'", "retvalue123"),
+        ("password = 'sec' +\n'retvalue123'", "retvalue123"),
+        ("password = ('sec'\n 'retvalue123')", "retvalue123"),
+        ("password = f'sec{parte}retvalue123'", "retvalue123"),
+        ('password="sec"+"retvalue123"', "retvalue123"),
+    ]
+
+    LIMPIOS = [
+        'password_label = "Contraseña"',
+        'token_url = "https://example.com/token"',
+        'secret_name = "mi-secreto"',
+        'password_hint = "mi perro"',
+        'api_key = "example-placeholder-key"',
+        'secret = "changeme"',
+        'password = "your-password-here"',
+        'token = "${API_TOKEN}"',
+        "commit " + "ab12" * 10,
+        "sha256: " + "ab12" * 16,
+        'soporte = "ayuda@empresa.com"',
+        'contacto = "info@empresa.com"',
+        "https://example.com/webhook/setup-guide",
+        "https://docs.example.com/hooks/getting-started",
+        'password = os.environ["DB_PASSWORD"]',
+        "token = get_token()",
+        "password = miPassword",
+        "password: String",
+        'key = "primary"',
+        'tokenizer = "bert-base-uncased"',
+        "pass = True",
+        "51234567",
+        "hotel 12345678",
+        "version = 2026.12.18",
+        "fecha 20261218",
+        "tarjeta 4111.1111.1111.1112",
+        "12345678A",
+        "pedido 1234567812345678",
+        "ts 1735689600000",
+        'password = "example" + "placeholder"',
+        "password = ''.join(['example','-','placeholder'])",
+        "token = f'Bearer {session.token}'",
+        'val token = "Bearer " + session.token',
+        "fun login(password: String, token: String) {}",
+        "la clave es importante",
+        "the password is required",
+        "passport is required",
+        "Juan Perez Garcia vino ayer",
+        "la Calle Mayor 5 es peatonal",
+    ]
+
+    def test_secretos_detectados_y_redactados(self):
+        for texto, secreto in self.SECRETOS:
+            with self.subTest(texto=texto[:40]):
+                redacted, findings = self._MOD.redact_secrets(texto)
+                self.assertTrue(findings, texto)
+                self.assertNotIn(secreto, redacted)
+                self.assertNotIn(secreto, repr(findings))
+
+    def test_legitimos_siguen_pasando(self):
+        for texto in self.LIMPIOS:
+            with self.subTest(texto=texto[:40]):
+                self.assertEqual(self._MOD.scan_secrets(texto), [])
+
+    def test_hosts_github(self):
+        for url in ("https://github.com/o/r.git",
+                    "https://www.github.com/o/r.git",
+                    "ssh://git@ssh.github.com:443/o/r.git",
+                    "ssh://git@github.com:22/o/r.git",
+                    "git@GitHub.com:o/r.git",
+                    "https://GITHUB.COM/o/r",
+                    "https://github.com./o/r",
+                    "git@github.com.:o/r",
+                    "github.com./o/r",
+                    "git@ssh.github.com:o/r"):
+            self.assertEqual(
+                self._MOD.parse_github_remote(url), "o/r", url)
+        for url in ("https://notgithub.com/o/r",
+                    "https://evilgithub.com/o/r",
+                    "https://evil.com/github.com/o/r",
+                    "https://api.github.com/o/r",
+                    "https://github.com.evil.com/o/r",
+                    "https://www.github.com.evil.com/o/r",
+                    "git@notgithub.com:o/r",
+                    "https://github.com@evil.com/o/r"):
+            self.assertIsNone(
+                self._MOD.parse_github_remote(url), url)
+
+
+class VisibilidadHosts353Test(unittest.TestCase):
+    """Seq 353: host ajeno no verifica; ssh/puerto/caja si."""
+
+    def test_ajeno_no_es_verificada_publica(self):
+        runner = FakeRunner({"o/r": "PUBLIC"})
+        for url in ("https://notgithub.com/o/r",
+                    "https://evilgithub.com/o/r",
+                    "https://evil.com/github.com/o/r",
+                    "https://api.github.com/o/r"):
+            with self.assertRaises(gw.PrivacyBlocked, msg=url):
+                gw.verify_visibility(
+                    "/repo", False, runner=runner,
+                    which=lambda _: "/usr/bin/gh", remotes=[url])
+            out = gw.verify_visibility(
+                "/repo", True, runner=runner,
+                which=lambda _: "/usr/bin/gh", remotes=[url])
+            self.assertNotEqual(out["estado"], "verificada-publica")
+
+    def test_legitimo_privado_bloquea_publico_verifica(self):
+        for url in ("ssh://git@ssh.github.com:443/o/privado.git",
+                    "ssh://git@github.com:22/o/privado.git",
+                    "git@GitHub.com:o/privado.git",
+                    "https://github.com./o/privado.git"):
+            runner = FakeRunner({"o/privado": "PRIVATE"})
+            with self.assertRaises(gw.PrivacyBlocked, msg=url):
+                gw.verify_visibility(
+                    "/repo", True, runner=runner,
+                    which=lambda _: "/usr/bin/gh", remotes=[url])
+        runner = FakeRunner({"o/publico": "PUBLIC"})
+        out = gw.verify_visibility(
+            "/repo", False, runner=runner,
+            which=lambda _: "/usr/bin/gh",
+            remotes=["ssh://git@ssh.github.com:443/o/publico.git"])
+        self.assertEqual(out["estado"], "verificada-publica")
+
 
 if __name__ == "__main__":
     unittest.main()

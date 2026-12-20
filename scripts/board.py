@@ -263,6 +263,9 @@ MAX_AGENT_NAME_CHARS = 64
 MAX_ROLE_CHARS = 64
 MAX_WAIT_SECONDS = 86400
 MIN_COST_USD = 0.01
+# Horizonte maximo de una approval (152): una aprobacion de run no
+# es eterna; 730 dias cubre campanas largas sin 9999-12-31.
+MAX_APPROVAL_HORIZON_DAYS = 730
 LEAD_ROLES = {"lider", "leader", "lead", "coordinador", "coordinadora",
               "coordinator", "jefe", "jefa", "jefe de equipo",
               "jefa de equipo", "lider adjunto", "lider adjunta"}
@@ -270,11 +273,15 @@ LEAD_ROLES = {"lider", "leader", "lead", "coordinador", "coordinadora",
 GOVERNANCE_TYPES = {"final-report", "protocol", "security-scope",
                     "mode-change", "phase0", "approval"}
 SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
-FAILURE_EVIDENCE = ("fallaron", "fallo", "fallos", "failed", "failure",
-                    "failures", "failing", "en rojo", "tests rojos",
-                    "no pasa", "no pasan", "sin probar", "no probado",
+FAILURE_EVIDENCE = ("fallaron", "fallo", "fallos", "falla", "fallas",
+                    "fallaran", "fallara", "fallase", "fallando",
+                    "fallar", "failed", "failure", "failures",
+                    "failing", "en rojo", "tests rojos", "no pasa",
+                    "no pasan", "sin probar", "no probado",
+                    "no esta probado", "no estan probados",
                     "pendiente de probar", "errores", "error", "errors",
-                    "hubo errores", "broken", "roto", "rota")
+                    "hubo errores", "broken", "roto", "rota", "rompio",
+                    "rompieron")
 BUCKETS = {"hacer-ya", "planificar", "vigilar", "no-hacer"}
 VERDICT_TYPES = {"finding", "claim"}
 # Reject retira evidencia/hallazgos; el resto se corrige con supersedes
@@ -1000,6 +1007,58 @@ def _clean_text(v, minimum=2, numeric_placeholder=False):
     tokens = [tok for tok in tokens if tok]
     if not tokens:
         return False
+    # Forma compacta (462/v19 F3): separadores dentro del token y
+    # leet de digitos no crean una palabra nueva ('t.o.d.o',
+    # 't-o-d-o', 't0do', 'tod0', '7bd', 'p1aceholder', 'l0rem').
+    _leet = str.maketrans("01345789", "oleastbg")
+    def _compact(tok):
+        c = re.sub(r"[^0-9a-zñ]+", "", tok)
+        if any(ch.isalpha() for ch in c):
+            c = c.translate(_leet)
+        return c
+    compact = [_compact(tok) for tok in tokens]
+    compact = [c for c in compact if c]
+    # Sin leet: 'test123'/'a1b2c3' se juzgan por su forma cruda,
+    # el leet convertiria el sufijo numerico en letras.
+    compact_raw = [re.sub(r"[^0-9a-zñ]+", "", tok) for tok in tokens]
+    compact_raw = [c for c in compact_raw if c]
+    if compact and all(c in PLACEHOLDERS or c in ("na", "naa")
+                       or len(set(c)) == 1 for c in compact):
+        return False
+    if any(any(w in c for w in ("lorem", "ipsum", "placeholder",
+                                 "fillertext", "dummytext",
+                                 "sampletext", "yourtext"))
+           for c in compact):
+        return False
+    # Token blando/de secuencia con digitos de coartada, patron
+    # alternante o secuencia numerica, en solitario o componiendo
+    # todo el texto ('test123', 'ejemplo123', 'foo123', 'abc123',
+    # 'a1b2c3', '123456', 'xyxy', 'abab'): en min=2 tambien.
+    def _token_relleno(c):
+        if c in ("foo", "bar", "baz", "qux", "blah"):
+            return True
+        bare_c = c.rstrip("0123456789")
+        if bare_c != c and bare_c and (
+                bare_c in PLACEHOLDERS | PLACEHOLDERS_SOFT
+                or (len(bare_c) >= 3 and bare_c.isalpha() and (
+                    bare_c in "abcdefghijklmnopqrstuvwxyz"
+                    or bare_c in "abcdefghijklmnopqrstuvwxyz"[::-1]))):
+            return True
+        if re.fullmatch(r"(?:[a-z][0-9]){2,}[a-z]?", c) or \
+                re.fullmatch(r"(?:[0-9][a-z]){2,}[0-9]?", c):
+            return True
+        if len(c) >= 4 and re.fullmatch(r"(.)(.)(?:\1\2)+\1?", c):
+            return True
+        if c.isdigit() and len(c) >= 4:
+            digs = [int(ch) for ch in c]
+            if all(digs[i + 1] - digs[i] == 1
+                   for i in range(len(digs) - 1)) or all(
+                    digs[i] - digs[i + 1] == 1
+                    for i in range(len(digs) - 1)):
+                return True
+        return False
+    if compact_raw and all(_token_relleno(c) for c in compact_raw):
+        return False
     if all(tok in PLACEHOLDERS or len(set(tok)) == 1 for tok in tokens):
         return False
     # Lorem tambien pegado ('loremipsum') o como subcadena del token.
@@ -1007,10 +1066,12 @@ def _clean_text(v, minimum=2, numeric_placeholder=False):
         return False
     # Teclado: token que es tramo de una fila qwerty/asdf/zxcv
     # ('asdf', 'qwer', 'zxcv'); ninguna palabra real es tramo asi.
-    rows = ("qwertyuiop", "asdfghjkl", "zxcvbnm")
+    rows = ("qwertyuiop", "asdfghjkl", "zxcvbnm", "qwertzuiop",
+            "azertyuiop", "qazwsxedc", "wsxedcrfv", "edcrfvtgb",
+            "rfvtgbyhn", "tgbyhnujm")
     if any(len(tok) >= 3 and tok.isalpha() and any(
             tok in row or tok in row[::-1] for row in rows)
-           for tok in tokens):
+           for tok in tokens + compact + compact_raw):
         return False
     # Repeticion de token o de frase corta = relleno. Los digitos
     # finales no distinguen ('test123 test124' = test test).
@@ -1050,7 +1111,11 @@ def _clean_text(v, minimum=2, numeric_placeholder=False):
     # ('en-construccion' = en construccion).
     words = []
     for tok in bare:
-        words.extend(w for w in re.split(r"[^0-9a-zñ]+", tok) if w)
+        parts = [w for w in re.split(r"[^0-9a-zñ]+", tok) if w]
+        if parts and all(len(w) == 1 for w in parts) and len(parts) > 1:
+            words.append(_compact(tok))
+        else:
+            words.extend(_compact(w) for w in parts)
     # Negacion legitima de pendiente/datos (z10#8): 'sin datos
     # nuevos', 'no hay nada pendiente' es respuesta real, no
     # relleno; 'sin datos' a secas sigue bloqueado por filler.
@@ -1071,10 +1136,7 @@ def _clean_text(v, minimum=2, numeric_placeholder=False):
             ("one", "two", "three", "four", "five", "six",
              "seven", "eight", "nine", "ten")):
         if len(words) >= 2 and all(w in seq_words for w in words):
-            idx = [seq_words.index(w) for w in words]
-            if idx == list(range(idx[0], idx[0] + len(idx))) or \
-                    idx == list(range(idx[0], idx[0] - len(idx), -1)):
-                return False
+            return False
     filler_phrases = (
         ("texto", "de", "relleno"), ("esto", "es", "relleno"),
         ("es", "relleno"), ("relleno", "total"),
@@ -1136,7 +1198,34 @@ def _clean_text(v, minimum=2, numeric_placeholder=False):
         ("rellena", "este", "campo"), ("fill", "this", "field"),
         ("fill", "in", "the", "blank"), ("todo", "completar"),
         ("por", "escribir"), ("sin", "escribir"),
-        ("a", "determinar"), ("to", "be", "filled"))
+        ("a", "determinar"), ("to", "be", "filled"),
+        # 462/v19 F3: diferimiento semantico ES/EN; el campo se
+        # promete para luego en vez de contener el dato.
+        ("texto", "provisional"), ("a", "rellenar"),
+        ("a", "definir"), ("se", "completara"),
+        ("completara", "mas", "adelante"), ("mas", "adelante"),
+        ("por", "hacer"), ("sin", "hacer"), ("queda", "pendiente"),
+        ("quedan", "pendientes"), ("queda", "por", "hacer"),
+        ("queda", "por", "definir"), ("queda", "por", "completar"),
+        ("aun", "no"), ("todavia", "no"), ("en", "curso"),
+        ("en", "proceso"), ("en", "preparacion"),
+        ("en", "elaboracion"), ("mas", "tarde"), ("ya", "veremos"),
+        ("pendiente", "de", "definir"), ("por", "ahora", "nada"),
+        ("nada", "de", "momento"), ("nada", "por", "el", "momento"),
+        ("contenido", "por", "venir"), ("descripcion", "por",
+         "venir"), ("por", "venir"), ("rellenar", "luego"),
+        ("se", "completa", "despues"), ("completa", "despues"),
+        ("se", "escribe"), ("falta", "completar"),
+        ("falta", "definir"), ("falta", "escribir"),
+        ("sin", "completar"), ("to", "do"), ("not", "yet"),
+        ("in", "progress"), ("work", "pending"),
+        ("pending", "for", "now"), ("to", "be", "added"),
+        ("will", "fill"), ("fill", "later"), ("fill", "me"),
+        ("change", "me"), ("edit", "me"), ("replace", "me"),
+        ("your", "text"), ("your", "description"),
+        ("add", "description", "later"), ("description", "coming"),
+        ("coming", "eventually"), ("text", "to", "come"),
+        ("content", "to", "come"), ("description", "to", "come"))
     covered = set()
     phrase_covered = set()
     for phrase in filler_phrases:
@@ -1158,12 +1247,37 @@ def _clean_text(v, minimum=2, numeric_placeholder=False):
     # relleno/generico o la frase ya cubre la mitad.
     single = {i for i, tok in enumerate(words)
               if tok in ("relleno", "filler", "placeholder",
-                         "vacio", "vacia", "pendiente")}
+                         "vacio", "vacia", "pendiente", "pending",
+                         "luego", "despues", "proximamente",
+                         "provisional", "eventualmente", "later",
+                         "eventually")}
     covered.update(single)
     genericos = {"aqui", "total", "solo", "esto", "es", "un",
                  "una", "texto", "contenido", "pagina",
-                 "descripcion", "de", "del", "la", "el"}
+                 "descripcion", "de", "del", "la", "el", "los",
+                 "las", "en", "esta", "este", "estos", "estas",
+                 "zona", "equipo", "favor", "manana", "todavia",
+                 "aun", "ya", "mas", "adelante", "pronto", "breve",
+                 "momento", "ahora", "por", "para", "con", "sin",
+                 "que", "se", "lo", "al", "su", "sus", "calma",
+                 "gracias", "thanks", "please", "later", "soon",
+                 "now", "here", "this", "that", "the", "a", "an",
+                 "for", "of", "to", "in", "on", "will", "be",
+                 "added", "add", "fill", "coming", "eventually",
+                 "pending", "provisional", "definir", "rellenar",
+                 "completar", "escribir", "venir", "hacer", "curso",
+                 "proceso", "pendiente", "palabras", "adicionales",
+                 "varias", "distintas", "superar", "minimo",
+                 "exigido", "campo", "completo", "completa"}
     if phrase_covered and len(phrase_covered) * 2 >= len(words):
+        return False
+    # Coartada generica larga: frase + vocabulario generico
+    # cubren casi todo (>=4/5); un texto real que menciona la
+    # frase con contenido propio no cae por las stopwords.
+    if phrase_covered and sum(
+            1 for i, w in enumerate(words)
+            if i in phrase_covered or w in genericos) * 5 >= \
+            len(words) * 4:
         return False
     if single and all(
             i in single or words[i] in genericos
@@ -1253,11 +1367,21 @@ _DOC_EXTENSIONS = (".html", ".htm", ".shtml", ".xhtml", ".php",
                    ".asmx", ".docx", ".epub")
 
 
+def _canonical_param_key(key):
+    """Clave query canonica unica (473/479): camelCase, kebab y
+    array son la misma clave y la guardada es esa forma, asi
+    re-normalizar no pierde el parametro (articleId ->
+    article_id, article-id -> article_id, id[] -> id)."""
+    k = re.sub(r"(?<=[A-Z])(?=[A-Z][a-z])", "_", str(key))
+    k = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", k)
+    lk = k.casefold().replace("-", "_").replace(".", "_")
+    while lk.endswith("[]"):
+        lk = lk[:-2]
+    return lk
+
+
 def _is_identifier_param(key, value):
-    # camelCase -> snake (articleId identifica igual que
-    # article_id) y sufijo [] de array (id[] = id).
-    k = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", str(key))
-    lk = k.casefold().replace("-", "_").removesuffix("[]")
+    lk = _canonical_param_key(key)
     compact = lk.replace("_", "")
     if lk in _VERSION_PARAMS:
         return not re.fullmatch(r"\d+(\.\d+)*", value.strip())
@@ -1284,7 +1408,15 @@ _PUBLIC_SUFFIXES = {"co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk",
                     "herokuapp.com", "netlify.app", "vercel.app",
                     "appspot.com", "firebaseapp.com", "web.app",
                     "s3.amazonaws.com", "blogspot.com",
-                    "wordpress.com", "githubusercontent.com"}
+                    "wordpress.com", "githubusercontent.com",
+                    "tumblr.com", "typepad.com", "livejournal.com",
+                    "substack.com", "ghost.io", "notion.site",
+                    "webflow.io", "squarespace.com", "wixsite.com",
+                    "weebly.com", "neocities.org", "gitbook.io",
+                    "readthedocs.io", "pythonanywhere.com",
+                    "replit.dev", "deno.dev", "fly.dev",
+                    "railway.app", "onrender.com", "streamlit.app",
+                    "hf.space", "medium.com", "carrd.co"}
 
 
 def _parse_ipv4_form(host):
@@ -1322,7 +1454,8 @@ def _canonical_host(raw):
     if not raw:
         return None
     host = urllib.parse.unquote(str(raw))
-    host = unicodedata.normalize("NFC", host).strip().casefold()
+    # lower, no casefold: casefold mapea ß->ss (479)
+    host = unicodedata.normalize("NFC", host).strip().lower()
     if host.endswith("."):
         host = host[:-1]
     if not host or any(c.isspace() for c in host) or "_" in host:
@@ -1347,7 +1480,14 @@ def _canonical_host(raw):
     canon = []
     for label in labels:
         try:
-            ascii_label = label.encode("idna").decode("ascii")
+            if any(c in label for c in "ßς"):
+                # IDNA2003 (codec stdlib) mapea ß->ss y ς->σ y
+                # fusiona dominios distintos (479); punycode
+                # directo es la forma IDNA2008.
+                ascii_label = "xn--" + label.encode(
+                    "punycode").decode("ascii")
+            else:
+                ascii_label = label.encode("idna").decode("ascii")
         except (UnicodeError, ValueError):
             return None
         if not re.fullmatch(r"[a-z0-9]([a-z0-9-]*[a-z0-9])?",
@@ -1357,17 +1497,74 @@ def _canonical_host(raw):
     return ".".join(canon)
 
 
-def norm_url(url):
-    """URL normalizada para identidad de placement/source (raiz):
-    http=https, userinfo fuera, host canonico (IDNA/NFC/percent/
-    IP), subdominios de presentacion/idioma fuera salvo sufijo
-    publico, path NFC en minusculas, backslash = barra (https),
-    puerto por defecto y fragmento de seccion fuera, query del
-    fragmento SPA conservada, dot-segments/barras dobles
-    resueltos, ;params fuera, extension de documento e index
-    fuera, query default-deny salvo identificadores (camelCase
-    incluido, secretos fuera). URL invalida -> '' (nunca la cruda
-    con userinfo)."""
+def _lang_label(label):
+    """Etiqueta de idioma con region/script: es, pt-br, es-419,
+    zh-hans, zh-hans-cn (479)."""
+    m = re.fullmatch(
+        r"([a-z]{2,3})(?:-([a-z]{4}))?(?:-([a-z]{2}|[0-9]{3}))?",
+        label.replace("_", "-"))
+    return bool(m and m.group(1) in _LANG_CODES
+                and (m.group(2) or m.group(3) or "-" not in label))
+
+
+def _unquote_segment(seg, strict=False):
+    """Percent-decode UTF-8 de un segmento sin crear
+    delimitadores: %2F/%5C/%3F/%23/%26/%3D/%3B quedan
+    codificados canonicos (465/479: a%2Fb no es a/b). Raiz
+    decodifica hasta punto fijo (%252e%252e = .., idempotente);
+    estricta solo unreserved en una pasada (%252e sigue %252e,
+    %C3%A9 sigue %C3%A9 y casa con la forma unicode al citar)."""
+    reserved = "/\\?#&=;"
+    unreserved = ("ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+                  "abcdefghijklmnopqrstuvwxyz0123456789-._~")
+    def one_pass(text):
+        raw = bytearray()
+        i = 0
+        while i < len(text):
+            m = re.match(r"%([0-9a-fA-F]{2})", text[i:])
+            if m:
+                byte = int(m.group(1), 16)
+                ch = chr(byte)
+                if (strict and ch not in unreserved) or \
+                        (not strict and ch in reserved):
+                    raw += ("%" + m.group(1).upper()).encode()
+                else:
+                    raw.append(byte)
+                i += 3
+            else:
+                raw += text[i].encode()
+                i += 1
+        return raw.decode("utf-8", "replace")
+    out = seg
+    for _ in range(len(seg) + 1):
+        new = one_pass(out)
+        if new == out or strict:
+            out = new
+            break
+        out = new
+    return unicodedata.normalize("NFC", out)
+
+
+def norm_url(url, strict=False):
+    """URL normalizada e IDEMPOTENTE (473: norm(norm(u))==norm(u)).
+
+    Raiz (strict=False, fuentes/independencia): http=https,
+    userinfo fuera, host canonico (IDNA/NFC/percent/IP),
+    subdominios de presentacion/idioma fuera salvo sufijo
+    publico/tenant, path en minusculas, backslash = barra,
+    puerto por defecto y fragmento de seccion fuera, ruta SPA
+    del fragmento como recurso, dot-segments resueltos,
+    ;params fuera, presentacion/idioma solo al principio/final
+    de la ruta (a/m/b conserva m), extension de documento e
+    index fuera hasta punto fijo, query default-deny salvo
+    identificadores con clave canonica snake (secretos fuera;
+    name/title se guardan hasheados, nunca en claro).
+
+    Estricta (strict=True, identidad de placement 465): lo
+    anterior sin fusionar caso de path, %2F/%5C, www/api/idioma
+    ni segmentos de presentacion/extension: un warning solo lo
+    resuelve la misma URL, no una variante que el servidor
+    puede distinguir. URL invalida -> '' en ambas."""
     if not isinstance(url, str):
         return ""
     u = url.strip()
@@ -1384,72 +1581,107 @@ def norm_url(url):
     host = _canonical_host(parts.hostname or "")
     if host is None:
         return ""
-    while "." in host and not host.startswith("["):
-        label, rest = host.split(".", 1)
-        if "." not in rest or rest in _PUBLIC_SUFFIXES:
-            break
-        if (label in _PRESENTATION_SUBDOMAINS
-                or re.fullmatch(
-                    r"(?:www|m|amp|mobile|cdn|api|static|assets|"
-                    r"media|img|images)\d+", label)
-                or label in _LANG_CODES
-                or re.fullmatch(r"([a-z]{2})-[a-z]{2}", label)
-                and label.split("-")[0] in _LANG_CODES):
-            host = rest
-        else:
-            break
+    if not strict:
+        while "." in host and not host.startswith("["):
+            label, rest = host.split(".", 1)
+            if "." not in rest or rest in _PUBLIC_SUFFIXES:
+                break
+            if (label in _PRESENTATION_SUBDOMAINS
+                    or re.fullmatch(
+                        r"(?:www|m|amp|mobile|cdn|api|static|assets|"
+                        r"media|img|images)\d+", label)
+                    or _lang_label(label)):
+                host = rest
+            else:
+                break
     scheme = "https"
     if port in (80, 443):
         port = None
     netloc = host + (f":{port}" if port is not None else "")
-    raw_path = unicodedata.normalize(
-        "NFC", urllib.parse.unquote(parts.path or "/")).casefold()
-    frag = unicodedata.normalize(
-        "NFC", urllib.parse.unquote(parts.fragment or "")).casefold()
-    frag_query = ""
-    frag_path = ""
+    frag = parts.fragment or ""
     if frag.startswith("#"):
         frag = frag[1:]
+    frag_path, frag_query = "", ""
     if frag.startswith("!/"):
         frag_path, _, frag_query = frag[1:].partition("?")
     elif frag.startswith("/"):
         frag_path, _, frag_query = frag.partition("?")
+    raw_segments = (parts.path or "/").split("/")
     if frag_path:
-        raw_path = (frag_path if raw_path in ("", "/")
-                    else raw_path.rstrip("/") + frag_path)
+        # SPA: en raiz la ruta del fragmento ES el recurso
+        # (/app#/paper = /paper, 479); en estricta el prefijo
+        # de la app forma parte de la identidad.
+        raw_segments = frag_path.split("/") if not strict else \
+            raw_segments + frag_path.split("/")
     segments = []
-    for seg in raw_path.split("/"):
-        seg = seg.split(";", 1)[0]
-        if seg in ("", ".") or _PRESENTATION_SEGMENT_RE.fullmatch(seg):
+    for seg in raw_segments:
+        if not strict:
+            seg = seg.split(";", 1)[0]
+        seg = _unquote_segment(seg, strict=strict)
+        if not strict:
+            seg = re.sub(r"%([0-9a-f]{2})",
+                         lambda m: "%" + m.group(1).upper(),
+                         seg.casefold())
+        if seg in ("", "."):
             continue
         if seg == "..":
             if segments:
                 segments.pop()
             continue
-        if not segments and (seg in _LANG_CODES or (
-                re.fullmatch(r"[a-z]{2}-[a-z]{2}", seg)
-                and seg.split("-")[0] in _LANG_CODES)):
-            continue
         segments.append(seg)
-    if segments:
-        last = segments[-1]
-        for suffix in _DOC_EXTENSIONS:
-            if last.endswith(suffix) and len(last) > len(suffix):
-                last = last[:-len(suffix)]
-                break
-        if last in ("index", "default"):
+    if not strict:
+        while segments and (
+                _PRESENTATION_SEGMENT_RE.fullmatch(segments[0])
+                or _lang_label(segments[0])):
+            segments.pop(0)
+        while segments and _PRESENTATION_SEGMENT_RE.fullmatch(
+                segments[-1]):
             segments.pop()
-        else:
-            segments[-1] = last
-    path = "/" + "/".join(segments) if segments else "/"
+        while segments:
+            last = segments[-1]
+            peeled = last
+            for suffix in _DOC_EXTENSIONS:
+                while peeled.endswith(suffix) and \
+                        len(peeled) > len(suffix):
+                    peeled = peeled[:-len(suffix)]
+            if peeled in ("index", "default"):
+                segments.pop()
+                continue
+            segments[-1] = peeled
+            break
+        while segments and _PRESENTATION_SEGMENT_RE.fullmatch(
+                segments[-1]):
+            segments.pop()
+    path = "/" + "/".join(
+        urllib.parse.quote(seg, safe="-._~!$&'()*+,;=:@%")
+        for seg in segments) if segments else "/"
     kept = []
     for query in (parts.query, frag_query):
-        for k, v in urllib.parse.parse_qsl(
-                query, keep_blank_values=True):
-            if _is_identifier_param(k, v):
-                kept.append((k.casefold(), unicodedata.normalize(
-                    "NFC", v)))
-    query = urllib.parse.urlencode(sorted(kept))
+        for pair in re.split(r"[&;]", query):
+            if not pair:
+                continue
+            k, _, v = pair.partition("=")
+            k = urllib.parse.unquote_plus(k)
+            for _ in range(len(v) + 1):
+                nv = urllib.parse.unquote_plus(v)
+                if nv == v:
+                    break
+                v = nv
+            if not _is_identifier_param(k, v):
+                continue
+            ck = _canonical_param_key(k)
+            v = unicodedata.normalize("NFC", v).strip()
+            if ck in ("name", "title"):
+                # Identifica sin guardar el valor en claro (479);
+                # la forma hasheada se reconoce al re-normalizar.
+                if not re.fullmatch(r"h[0-9a-f]{16}", v):
+                    v = "h" + hashlib.sha256(
+                        v.encode()).hexdigest()[:16]
+            elif ck == "id" or ck.endswith("_id"):
+                v = v.casefold()
+            kept.append((ck, v))
+    query = urllib.parse.urlencode(
+        sorted(kept), quote_via=urllib.parse.quote, safe="-._~")
     return urllib.parse.urlunsplit((scheme, netloc, path, query, ""))
 
 
@@ -1546,6 +1778,13 @@ def _glob_tokens(pattern, kind="file"):
     ] inicial en clase es literal incluido en el cuerpo ([]a] casa
     ] y a; [!]a] niega ambos). Rangos como intervalos: [a-Ω] no se
     degrada. Clase invalida legada ([z-a]) = literales."""
+    if kind == "file":
+        # Segmentos ** consecutivos son uno solo (478): src/**/**
+        # = src/** y **/** = **; sin colapsar, el par
+        # globstar_slash+slash_globstar exigia una segunda barra
+        # y dos reservas solapadas coexistian.
+        pattern = re.sub(r"(^|/)(?:\*\*/)+", r"\1**/", pattern)
+        pattern = re.sub(r"(^|/)\*\*(?:/\*\*)+$", r"\1**", pattern)
     toks, i, n = [], 0, len(pattern)
     while i < n:
         c = pattern[i]
@@ -3109,6 +3348,33 @@ def _expiry_dt(value):
     return dt
 
 
+def _expiry_within_horizon(value):
+    """Expires ISO y dentro del horizonte de approval (152)."""
+    exp = _expiry_dt(value)
+    return exp is not None and exp <= datetime.now(
+        timezone.utc) + timedelta(days=MAX_APPROVAL_HORIZON_DAYS)
+
+
+_STRUCTURED_SCOPES = ("deploy:", "retest_exception:",
+                      "parity_exempt:", "zone_change:")
+
+
+def _canonical_approval_scope(scope):
+    """Scope canonico (474): sin espacios de borde y prefijo
+    estructurado en minusculas; el resto (artefacto/tarea)
+    conserva su caso. ' deploy:app' y 'Deploy:app' son
+    deploy:app con su puerta de objeto, no un token generico
+    que salda la request sin delivery."""
+    if not isinstance(scope, str):
+        return scope
+    scope = scope.strip()
+    low = scope.casefold()
+    for prefix in _STRUCTURED_SCOPES:
+        if low.startswith(prefix):
+            return prefix + scope[len(prefix):].strip()
+    return scope
+
+
 def _opt_wave(meta, type_):
     """meta.wave opcional (ola de campana): entero >=1 si viene."""
     if "wave" in meta:
@@ -3142,7 +3408,7 @@ def _valid_approval_scope(scope):
     token; no satisface ninguna puerta de modo)."""
     if not isinstance(scope, str):
         return False
-    scope = scope.strip()
+    scope = _canonical_approval_scope(scope)
     if not scope or any(c.isspace() for c in scope) \
             or not _clean_text(scope, 2):
         return False
@@ -3319,6 +3585,7 @@ def validate_event(type_, meta, reply_to):
                              "obligatorio (true/false)")
     elif type_ == "approval":
         _req_str(meta, type_, "scope", "hash", "expires")
+        meta["scope"] = _canonical_approval_scope(meta["scope"])
         if not _valid_approval_scope(meta["scope"]):
             raise SystemExit(
                 "evento approval: meta.scope estructurado obligatorio"
@@ -3327,31 +3594,33 @@ def validate_event(type_, meta, reply_to):
                 "<origen>-><destino> o token sin espacios); la prosa"
                 " libre no autoriza")
         h = meta["hash"].strip()
-        # Scope de objeto (retest/parity/zone): la pizarra ata y
-        # reescribe meta.hash con la huella del objeto al
-        # publicar; el declarado no manda. Generico/deploy: el
-        # declarado debe ser no trivial (deploy ademas casa con
-        # la delivery, ver publish).
-        objeto = meta["scope"].startswith(
-            ("retest_exception:", "parity_exempt:", "zone_change:"))
-        if not SHA_RE.match(h) or (not objeto
-                                   and len(set(h.casefold())) < 4):
+        # Hash declarado no trivial en TODO scope (74): tambien
+        # en objeto, donde la huella real va en el sello _board
+        # y el declarado se conserva tal cual, sin reescribirlo
+        # en silencio al contenido que haya al publicar.
+        if not SHA_RE.match(h) or len(set(h.casefold())) < 4:
             raise SystemExit("evento approval: meta.hash debe ser hash"
                              " hex de 7-64 no trivial (no aaaaaaa ni"
                              " 0000000)")
-        if _expiry_dt(meta["expires"]) is None:
-            raise SystemExit("evento approval: meta.expires fecha ISO"
-                             " valida obligatoria")
+        if not _expiry_within_horizon(meta["expires"]):
+            raise SystemExit(
+                "evento approval: meta.expires fecha ISO valida"
+                f" obligatoria, maximo {MAX_APPROVAL_HORIZON_DAYS}"
+                " dias desde hoy (una aprobacion no es eterna)")
     elif type_ == "approval-request":
         _req_str(meta, type_, "scope", clean=2)
+        meta["scope"] = _canonical_approval_scope(meta["scope"])
         if not _valid_approval_scope(meta["scope"]):
             raise SystemExit(
                 "evento approval-request: meta.scope estructurado"
                 " obligatorio (deploy:<artefacto> o token sin"
                 " espacios, no placeholder)")
-        if "expires" in meta and _expiry_dt(meta["expires"]) is None:
-            raise SystemExit("evento approval-request: meta.expires"
-                             " fecha ISO valida si viene")
+        if "expires" in meta and not _expiry_within_horizon(
+                meta["expires"]):
+            raise SystemExit(
+                "evento approval-request: meta.expires fecha ISO"
+                f" valida si viene, maximo"
+                f" {MAX_APPROVAL_HORIZON_DAYS} dias desde hoy")
     elif type_ == "incident":
         if meta.get("state") not in {"open", "mitigated", "resolved"}:
             raise SystemExit("evento incident: meta.state debe ser "
@@ -3361,18 +3630,43 @@ def validate_event(type_, meta, reply_to):
         if not _clean_text(meta["reason"], 3):
             raise SystemExit("evento mode-change: meta.reason real"
                              " obligatorio")
-        _parse_mode_level(meta["from"], "evento mode-change meta.from")
+        from_mode, from_level = _parse_mode_level(
+            meta["from"], "evento mode-change meta.from")
         to_mode, to_level = _parse_mode_level(
             meta["to"], "evento mode-change meta.to")
+        # Nivel suelto en meta (464): level/to_level/from_level
+        # no se ignoran en silencio; o coinciden con el de
+        # from/to o son el nivel efectivo de destino.
+        for key, parsed in (("level", to_level),
+                            ("to_level", to_level),
+                            ("from_level", from_level)):
+            if key in meta and meta[key] is not None:
+                suelto = _norm_word(str(meta[key]))
+                if suelto not in LEVELS:
+                    raise SystemExit(
+                        f"evento mode-change: meta.{key} nivel"
+                        f" invalido: {meta[key]}")
+                if parsed is not None and suelto != parsed:
+                    raise SystemExit(
+                        f"evento mode-change: meta.{key}={suelto}"
+                        " contradice el nivel de from/to")
+                if key != "from_level" and to_level is None:
+                    to_level = suelto
+                if key == "from_level" and from_level is None:
+                    from_level = suelto
         if to_mode == "seguridad" and to_level == "expres":
             raise SystemExit("seguridad nunca es expres: usa profundo")
+        if to_level:
+            meta["to"] = f"{to_mode}/{to_level}"
+        if from_level:
+            meta["from"] = f"{from_mode}/{from_level}"
     elif type_ == "placement":
         _req_str(meta, type_, "url", "channel", "disclosure")
         if not valid_http_url(meta["url"]):
             raise SystemExit("evento placement: meta.url debe ser una URL"
                              " http(s) completa con host valido, sin"
                              " espacios")
-        meta["url"] = norm_url(meta["url"])
+        meta["url"] = norm_url(meta["url"], strict=True)
         if not _clean_text(meta["disclosure"], 10):
             raise SystemExit("evento placement: meta.disclosure texto"
                              " real del aviso publicado (>=10, no"
@@ -3623,7 +3917,7 @@ def _validate_supersedes(db, run, author, author_row, type_, summary,
             f" ({old['severity']} -> {severity}): el reemplazo debe"
             " llegar al menos igual de fuerte")
     if type_ == "placement" and norm_url(
-            meta_of(old).get("url")) != meta["url"]:
+            meta_of(old).get("url"), strict=True) != meta["url"]:
         raise SystemExit("supersedes de placement solo desde la"
                          " misma URL normalizada")
     if type_ == "protocol" and not (
@@ -3649,9 +3943,21 @@ def _validate_mode_change(db, run, author, meta):
             "mode-change solo lo registra lider/coordinador")
     from_mode, from_level = _parse_mode_level(meta["from"], "from")
     to_mode, to_level = _parse_mode_level(meta["to"], "to")
+    for key in ("level", "to_level"):
+        if meta.get(key) is not None:
+            suelto = _norm_word(str(meta[key]))
+            if suelto not in LEVELS or (
+                    to_level is not None and suelto != to_level):
+                raise SystemExit(
+                    f"mode-change meta.{key} contradice meta.to")
+            to_level = to_level or suelto
     to_level = to_level or (
         "profundo" if to_mode == "seguridad"
         else run["level"] or "estandar")
+    # El nivel efectivo queda registrado en meta.to (464): lo
+    # publicado no contradice el nivel que entra en el run.
+    meta["to"] = f"{to_mode}/{to_level}"
+    meta["from"] = f"{from_mode}/{from_level or run['level']}"
     if from_mode != run["mode"] or (
             from_level and from_level != run["level"]):
         raise SystemExit(
@@ -3869,10 +4175,11 @@ def publish(db, author, type_, summary, severity="info",
             approval_stamp = {
                 "kind": kind, "id": ident, "extra": extra,
                 "sha256": _object_fingerprint(db, kind, ident, extra)}
-            if kind != "deploy":
-                # Hash atado de verdad: el registrado es la huella
-                # del objeto aprobado, no el declarado decorativo.
-                meta["hash"] = approval_stamp["sha256"]
+            # 74: meta.hash conserva el declarado (no trivial,
+            # validado); la huella del objeto al publicar va en
+            # el sello _board.approval_object y es la que casa
+            # _approval_for. Reescribir el declarado ataba en
+            # silencio la decision a otro contenido.
 
     if supersedes is not None:
         _validate_supersedes(
@@ -3933,7 +4240,8 @@ def publish(db, author, type_, summary, severity="info",
     if type_ == "placement":
         prev = None
         for e in _vigente_events(db, "placement"):
-            if norm_url(meta_of(e).get("url")) == meta["url"]:
+            if norm_url(meta_of(e).get("url"),
+                        strict=True) == meta["url"]:
                 prev = e
         if prev and meta_of(prev).get("status") == "warning" \
                 and meta.get("status") in ("published", "pending",
@@ -4371,6 +4679,7 @@ def _approval_object(scope):
     zone_change:<task>:<origen>-><nueva>), si no None."""
     if not isinstance(scope, str):
         return None
+    scope = _canonical_approval_scope(scope)
     if scope.startswith("retest_exception:"):
         ident = scope.split(":", 1)[1]
         if ident.isdigit() and len(ident) <= 18:
@@ -4419,13 +4728,15 @@ def _approval_for(db, scope, exclude_author=None, lead_or=None):
     objeto registrada por la pizarra al publicarse y casar con el
     contenido actual: una approval pre-registrada con seq/tarea
     futura y hash arbitrario no satisface la puerta."""
+    scope = _canonical_approval_scope(scope)
     obj = _approval_object(scope)
     for e in _vigente_events(db, "approval"):
         m = meta_of(e)
-        if m.get("scope") != scope:
+        if _canonical_approval_scope(m.get("scope")) != scope:
             continue
         exp = _expiry_dt(m.get("expires"))
-        if exp is None or exp <= datetime.now(timezone.utc):
+        if exp is None or exp <= datetime.now(timezone.utc) or \
+                not _expiry_within_horizon(m.get("expires")):
             continue
         if exclude_author and _in_chain(exclude_author,
                                         _chain_authors(db, e)):
@@ -4553,8 +4864,9 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
                     return bool(m.get("verdict_at")
                                 and e["ts"] > m["verdict_at"])
                 exc = m.get("retest_exception")
-                exc_ok = _clean_text(exc, 10) and _expiry_dt(
-                    m.get("retest_exception_expires")) is not None and \
+                exc_ok = _clean_text(exc, 10) and \
+                    _expiry_within_horizon(
+                        m.get("retest_exception_expires")) and \
                     _expiry_dt(m["retest_exception_expires"]) > \
                     datetime.now(timezone.utc) and _approval_for(
                         db, f"retest_exception:{d['seq']}",
@@ -4569,10 +4881,8 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
                 # busqueda negativa con cobertura declarada
                 # (final-report/disclosure no-finding con
                 # meta.coverage real), como seguridad.
-                fr = _valid_final_report(db, run)
-                cobertura = bool(
-                    fr is not None and _clean_text(
-                        meta_of(fr).get("coverage"), 10)) or any(
+                cobertura = _final_report_coverage(db) is not None \
+                    or any(
                     meta_of(e).get("status") == "no-finding"
                     and _clean_text(meta_of(e).get("coverage"), 10)
                     for e in _vigente_events(db, "disclosure"))
@@ -4708,7 +5018,7 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
         # negaciones que lavar.
         approvals = []
         for e in _vigente_events(db, "approval"):
-            scope = meta_of(e).get("scope")
+            scope = _canonical_approval_scope(meta_of(e).get("scope"))
             if isinstance(scope, str) and scope.startswith(
                     "deploy:") and _approval_for(db, scope) is not None:
                 approvals.append(e)
@@ -4899,6 +5209,32 @@ def success_criteria(db, run, errors_after=None, errors_before=None):
     return checks
 
 
+def _leader_final_reports(db):
+    """Final-reports vigentes firmados por quien era lider al
+    publicarlos (sello _board.author_lead; legado: rol actual)."""
+    out = []
+    for e in _vigente_events(db, "final-report"):
+        stamp = (meta_of(e).get("_board") or {}).get("author_lead")
+        if stamp is True or (stamp is None
+                             and is_lead(find_agent(db, e["author"]))):
+            out.append(e)
+    return out
+
+
+def _final_report_coverage(db, after_seq=None):
+    """Coverage declarada en CUALQUIER final-report de lider
+    vigente (482): el informe que inserta close sin coverage no
+    tapa el que la declaro; verify tras close success en
+    auditar/seguridad sin findings queda en verde."""
+    for e in reversed(_leader_final_reports(db)):
+        if after_seq is not None and e["seq"] <= after_seq:
+            continue
+        cov = meta_of(e).get("coverage")
+        if _clean_text(cov, 10):
+            return cov.strip()
+    return None
+
+
 def _valid_final_report(db, run):
     """Ultimo final-report vigente del run de quien era lider AL
     PUBLICARLO (sello _board.author_lead): hacerse lider despues no
@@ -5033,6 +5369,17 @@ def cmd_close(db, a):
            getattr(a, "report_evidencia", "") or "",
            getattr(a, "report_pendiente", "") or ""]
     rep_given = [x for x in rep if x.strip()]
+    report_coverage = (getattr(a, "report_coverage", "") or "").strip()
+    if report_coverage and len(rep_given) != 3:
+        raise SystemExit(
+            "--report-coverage va con el informe completo"
+            " (--report-resultado/-evidencia/-pendiente); no se"
+            " descarta en silencio")
+    if report_coverage and not _clean_text(report_coverage, 10):
+        raise SystemExit(
+            "--report-coverage debe ser cobertura real (>=10,"
+            " no placeholder): zonas/ficheros revisados en la"
+            " busqueda negativa")
     if rep_given and len(rep_given) != 3:
         raise SystemExit(
             "informe parcial: --report-resultado, --report-evidencia y"
@@ -5084,11 +5431,9 @@ def cmd_close(db, a):
                 a.reason, 2):
             raise SystemExit("re-cierre --reason debe ser texto"
                              " real, no placeholder")
-        # Actor del cierre: success exige lider; re-cierre que
-        # CAMBIA outcome exige lider (degradar un success no es
-        # anonimo); no-success anonimo solo sin trabajo vivo
-        # (sin tareas abiertas/failed ni acks pendientes), si no
-        # es el escape de las puertas. Lider done firma
+        # Actor del cierre: success y todo re-cierre exigen
+        # lider; no-success con trabajo vivo tambien (459/461),
+        # anonimo solo sin trabajo vivo. Lider done firma
         # no-success y correcciones de re-cierre (trampa
         # lider-done: tras cerrar ya no puede reactivarse);
         # success en primer cierre sigue exigiendo lider activo.
@@ -5109,14 +5454,20 @@ def cmd_close(db, a):
                 raise SystemExit(
                     "close success solo lo firma lider/coordinador:"
                     f" {agent} tiene rol {agent_row['role']!r}")
-        cambia_outcome = reclose and run["outcome"] != a.outcome
-        if cambia_outcome and not (
+        # 461: TODO re-cierre lo firma lider, tambien con el
+        # mismo outcome: anonimo/no-lider no reescribe coste
+        # total, outcome_reason ni informe de un run cerrado.
+        if reclose and not (
                 agent_row is not None and is_lead(agent_row)):
             raise SystemExit(
-                "re-cierre que cambia outcome"
-                f" ({run['outcome']} -> {a.outcome}) exige"
-                " --agent <lider/coordinador> y --reason real")
-        if not reclose and a.outcome != "success" and not agent:
+                "re-cierre exige --agent <lider/coordinador> y"
+                " --reason real (tambien con el mismo outcome:"
+                " no se reescribe coste ni motivo sin lider)")
+        # 459: no-success con trabajo vivo lo firma lider, no
+        # cualquier agente nombrado; sin trabajo vivo queda el
+        # escape anonimo/operador.
+        if not reclose and a.outcome != "success" and not (
+                agent_row is not None and is_lead(agent_row)):
             vivas = db.execute(
                 "SELECT COUNT(*) c FROM tasks WHERE run_id=? AND"
                 " status IN ('pending','running','blocked',"
@@ -5124,9 +5475,9 @@ def cmd_close(db, a):
                 (run["run_id"],)).fetchone()["c"]
             if vivas or _ack_gate(db, run):
                 raise SystemExit(
-                    "close no-success anonimo con trabajo vivo"
+                    "close no-success con trabajo vivo"
                     f" ({vivas} tareas abiertas/failed o acks"
-                    " pendientes) no vale: firma --agent <lider>"
+                    " pendientes) solo lo firma --agent <lider>"
                     " con --reason, o resuelve el trabajo")
         # Coste capturado en el cierre: >0 real o motivo desconocido.
         in_tok, out_tok, usd = a.input_tokens, a.output_tokens, a.cost_usd
@@ -5163,6 +5514,8 @@ def cmd_close(db, a):
                 or (reclose and run["cost_unknown_reason"]))
             has_report = _valid_final_report(db, run) is not None
             criteria["informe_final"] = has_report or len(rep_given) == 3
+            if report_coverage and "cobertura_o_findings" in criteria:
+                criteria["cobertura_o_findings"] = True
             failed = [k for k, v in criteria.items() if not v]
             if failed:
                 extra = ""
@@ -5175,6 +5528,12 @@ def cmd_close(db, a):
                     extra += ("; coste desconocido sin motivo -> close"
                               " --input-tokens/--output-tokens o"
                               " --cost-unknown-reason '<motivo>'")
+                if not criteria.get("cobertura_o_findings", True):
+                    extra += ("; auditar sin findings exige cobertura"
+                              " -> final-report de lider con"
+                              " meta.coverage real o close"
+                              " --report-coverage '<zonas revisadas>'"
+                              " junto al informe")
                 if not criteria["informe_final"]:
                     extra += ("; sin informe final vigente de"
                               " lider/coordinador -> close"
@@ -5218,6 +5577,9 @@ def cmd_close(db, a):
             meta = {"resultado": rep[0].strip(),
                     "evidencia": rep[1].strip(),
                     "pendiente": rep[2].strip()}
+            cov = report_coverage or _final_report_coverage(db)
+            if cov:
+                meta["coverage"] = cov
             validate_event("final-report", meta, None)
             cur = db.execute(
                 "INSERT INTO events(ts,author,type,severity,confidence,"
@@ -5421,10 +5783,12 @@ def cmd_wait(db, a):
         time.sleep(0.05)
 
 
-def _set_subscriptions(db, name, topics, files):
-    """Suscripciones con since_seq: las nuevas solo reciben desde
-    ahora (backfill no entrega lo anterior a suscribirse); las que
-    ya estaban conservan su since."""
+def _set_subscriptions(db, name, topics, files, new_agent=False):
+    """Suscripciones con since_seq (270): agente NUEVO recibe los
+    previos de sus topics/files (suscriptor tardio); agente
+    existente que anade una suscripcion solo recibe desde ahora,
+    tuviera o no topics antes. Las que ya estaban conservan
+    su since."""
     max_seq = db.execute("SELECT COALESCE(MAX(seq),0) FROM events"
                          ).fetchone()[0]
     old_t = {r[0]: r[1] for r in db.execute(
@@ -5433,14 +5797,15 @@ def _set_subscriptions(db, name, topics, files):
         "SELECT pattern,since_seq FROM agent_files WHERE agent=?", (name,))}
     db.execute("DELETE FROM agent_topics WHERE agent=?", (name,))
     db.execute("DELETE FROM agent_files WHERE agent=?", (name,))
+    since_new = 0 if new_agent else max_seq
     for t in topics:
         db.execute("INSERT OR IGNORE INTO agent_topics"
                    "(agent,topic,since_seq) VALUES(?,?,?)",
-                   (name, t, old_t.get(t, max_seq if old_t else 0)))
+                   (name, t, old_t.get(t, since_new)))
     for f in files:
         db.execute("INSERT OR IGNORE INTO agent_files"
                    "(agent,pattern,since_seq) VALUES(?,?,?)",
-                   (name, f, old_f.get(f, max_seq if old_f else 0)))
+                   (name, f, old_f.get(f, since_new)))
 
 
 def _identity_change_gate(db, by, target, promoting, changing):
@@ -5579,7 +5944,8 @@ def cmd_agent(db, a):
             " heartbeat_at=excluded.heartbeat_at",
             (name, a.role.strip(), json.dumps(topics), json.dumps(files),
              a.status, now(), now()))
-        _set_subscriptions(db, name, topics, files)
+        _set_subscriptions(db, name, topics, files,
+                           new_agent=existing is None)
         backfilled = _backfill_deliveries(db, only_agent=name) \
             if a.status == "active" else 0
     result = {"ok": True, "agent": name, "status": a.status,
@@ -6130,45 +6496,96 @@ def _structured_evidence(db, task, by):
 
 
 def _evidence_declares_failure(evidence):
-    """Fallo declarado en evidencia de done: esqueleto confundeable
-    ('fаllaron' cirilico, 'fall<ZW>aron'), guiones como espacio
-    ('en-rojo', 'sin-probar'), errores/failing/broken cuentan, y
+    """Fallo declarado en evidencia de done, por clausulas (477):
+    la puntuacion separa ('sin fallos no: fallaron dos' declara,
+    el 'no' de la clausula siguiente no niega la anterior ni al
+    reves). Esqueleto confundeable, guiones como espacio,
     negaciones reales no bloquean ('sin fallos', 'cero fallos',
-    '0 fallos', 'sin errores ni fallos', 'no se detectaron fallos',
-    'nunca fallaron'). 'sin fallos pero fallaron' si bloquea."""
+    'no aparecieron fallos', 'ausencia de fallos', 'ni un fallo',
+    'without any failure', 'not a single failure'); doble
+    negacion si ('no dejaron de fallar', 'no sin fallos',
+    'es falso que no fallaran')."""
     t = _skeleton(evidence).replace("-", " ").replace("_", " ")
-    t = " " + re.sub(r"[^0-9a-zñ ]+", " ", t) + " "
-    t = re.sub(r"\s+", " ", t)
-    # Negaciones ES/EN simetricas (526): 'no failures', 'zero
-    # errors', 'without errors or failures', 'never failed',
-    # 'not failing', 'failure-free' no bloquean; el resto de la
-    # frase sigue contando ('no failures but failed' bloquea).
-    neg = (r"(?:sin|ningun|ninguna|ninguno|cero|0|no hay|no hubo|"
-           r"no se detectaron|no se encontraron|no se observo|"
-           r"no se observaron|nunca hubo|jamas hubo|libre de|"
-           r"no|zero|without|never|not|none|free of)")
-    noun = r"(?:fallos?|failures?|errores|error|errors|failing|failed)"
-    t = re.sub(r"\b" + neg + r"\s+(?:ningun\w*\s+)?" + noun + r"\b",
-               " ", t)
-    t = re.sub(r"\b(?:ni|or|nor)\s+" + noun + r"\b", " ", t)
-    # 'no tests failed' / 'none failed' / 'did not fail' (600)
-    t = re.sub(r"\b(?:no|not|never|nunca|jamas|ningun\w*|none)\s+"
-               r"(?:tests?|pruebas?)\s+(?:failed|fallaron|failing)\b",
-               " ", t)
-    t = re.sub(r"\b(?:did|does|do)\s+not\s+(?:fail|failed)\b",
-               " ", t)
-    t = re.sub(r"\b(?:no|nunca|jamas|tampoco|never|not|none)\s+"
-               r"(?:fallaron|fallo|failed|failing|fail)\b", " ", t)
-    t = re.sub(r"\b" + noun + r"\s+free\b", " ", t)
-    # Negacion postpuesta (497/526/600): 'fallos: ninguno',
-    # 'failure count: 0', 'error count zero' (puntuacion = espacio).
-    t = re.sub(r"\b" + noun + r"\s+(?:(?:count|total|numero)\s+)?"
-               r"(?:(?:is|es)\s+)?"
-               r"(?:ninguno|ninguna|ningun|cero|0|none|zero)\b", " ", t)
-    # Palabra completa, no substring: 'roto' dentro de 'protocolo'
-    # y 'rota' dentro de 'rotacion' no declaran fallo (497).
-    return any(re.search(r"\b" + re.escape(w) + r"\b", t)
-               for w in FAILURE_EVIDENCE)
+    # Clausulas: puntuacion y conectores adversativos separan.
+    t = re.sub(r"[^0-9a-zñ.,;:!?]+", " ", t)
+    noun = (r"(?:fallos?|fallas?|failures?|errores|error|errors|"
+            r"failing|failed)")
+    # Postpuesta con dos puntos antes de trocear: 'fallos:
+    # ninguno' / 'failure count: 0' es negacion, no dos clausulas.
+    t = re.sub(r"\b" + noun + r"(?:\s+(?:count|total|numero))?"
+               r"\s*:\s*(?:ninguno|ninguna|ningun|cero|0|none|zero)"
+               r"\b(?!\s+no\b)", " ", t)
+    clauses = re.split(
+        r"[.,;:!?]+|\b(?:pero|but|salvo|excepto|aunque|however)\b", t)
+    verb = (r"(?:fallaron|fallo|fallaran|fallara|fallase|fallando|"
+            r"fallar|falla|failed|failing|fail)")
+    for clause in clauses:
+        c = " " + re.sub(r"\s+", " ", clause).strip() + " "
+        if not c.strip():
+            continue
+        # Correccion/doble negacion dentro de la clausula: la
+        # negacion inicial queda anulada por el 'no' corrector o
+        # por la segunda negacion.
+        if re.search(r"\b(?:sin|cero|0|ningun\w*|no hay|no hubo)"
+                     r"\s+" + noun + r"\s+no\b", c) or \
+                re.search(r"\b" + noun +
+                          r"\s+(?:0|cero)\s+no\b", c) or \
+                re.search(r"\b(?:no|nunca|jamas|tampoco|sin|never|"
+                          r"not)\s+(?:dejaron|dejan|deja|dejar|dejo)"
+                          r"\s+de\s+(?:fallar|fallando|failing)\b",
+                          c) or \
+                re.search(r"\b(?:no|jamas|nunca|tampoco|never|not)"
+                          r"\s+sin\s+" + noun + r"\b", c) or \
+                re.search(r"\bnever\s+not\s+" + verb + r"\b", c) or \
+                re.search(r"\b(?:es falso|no es cierto|no es verdad|"
+                          r"not true|false that)\b[^.]*"
+                          r"\b(?:no|not|never|sin)\b[^.]*\b" +
+                          verb + r"\b", c):
+            return True
+        # Vocabulario con sujeto: no pasaron/paso + tests/suite.
+        if re.search(r"\bno\s+(?:pasaron|paso)\s+(?:los|las|la|el)?"
+                     r"\s*(?:tests?|pruebas?|suite)\b", c) or \
+                re.search(r"\bno\s+pasaron\s*$", c.strip()):
+            return True
+        neg = (r"(?:sin|ningun|ninguna|ninguno|cero|0|no hay|"
+               r"no hubo|no se detectaron|no se encontraron|"
+               r"no se observo|no se observaron|no se registro|"
+               r"no se registraron|no aparecieron|no surgieron|"
+               r"no ocurrieron|nunca hubo|jamas hubo|libre de|"
+               r"ausencia de|exento de|exenta de|exentos de|"
+               r"exentas de|no|zero|without|never|not|none|"
+               r"free of)")
+        c = re.sub(r"\b" + neg + r"\s+(?:any\s+)?"
+                   r"(?:ningun\w*\s+)?(?:un\s+|una\s+|a\s+|an\s+)?"
+                   r"(?:solo\s+|sola\s+|single\s+)?" + noun +
+                   r"(?:\s+alguno|\s+alguna)?\b", " ", c)
+        c = re.sub(r"\b(?:ni|or|nor)\s+(?:un\s+|una\s+)?"
+                   r"(?:solo\s+|sola\s+)?" + noun + r"\b", " ", c)
+        c = re.sub(r"\b" + noun + r"\s+(?:ausentes?|inexistentes?)"
+                   r"\b", " ", c)
+        # 'no tests failed' / 'ninguna prueba fallo' / 'none failed'
+        c = re.sub(r"\b(?:no|not|never|nunca|jamas|ningun\w*|none)"
+                   r"\s+(?:tests?|pruebas?|suite)\s+" + verb + r"\b",
+                   " ", c)
+        c = re.sub(r"\b(?:did|does|do)\s+not\s+(?:fail|failed)\b",
+                   " ", c)
+        c = re.sub(r"\b(?:no|nunca|jamas|tampoco|never|not|none)"
+                   r"\s+(?:a\s+|un\s+|una\s+)?" + verb + r"\b",
+                   " ", c)
+        c = re.sub(r"\b" + noun + r"\s+free\b", " ", c)
+        # Negacion postpuesta: 'fallos: ninguno', 'error count 0'
+        # (la puntuacion ya separo; dentro de la clausula manda
+        # el orden sustantivo -> cero).
+        c = re.sub(r"\b" + noun +
+                   r"\s+(?:(?:count|total|numero)\s+)?"
+                   r"(?:(?:is|es)\s+)?"
+                   r"(?:ninguno|ninguna|ningun|cero|0|none|zero)\b",
+                   " ", c)
+        c = re.sub(r"\b(?:0|cero|zero)\s+" + noun + r"\b", " ", c)
+        if any(re.search(r"\b" + re.escape(w) + r"\b", c)
+               for w in FAILURE_EVIDENCE):
+            return True
+    return False
 
 
 def cmd_task_status(db, a):
@@ -7138,7 +7555,7 @@ def campaign_view(db):
     latest, published_urls = {}, set()
     for e in _current_events(db, "type='placement' AND status<>'rejected'"):
         d = _event_view(e)
-        url = norm_url(d["meta"].get("url"))
+        url = norm_url(d["meta"].get("url"), strict=True)
         if not url:
             continue
         if d["meta"].get("status") == "published":
@@ -7285,12 +7702,9 @@ def security_view(db):
         latest and latest["meta"].get("status") == "no-finding"
         and scope_seq is not None and latest["seq"] > scope_seq
         and _clean_text(latest["meta"].get("coverage"), 10))
-    if not coverage:
-        run = current_run(db)
-        fr = _valid_final_report(db, run) if run else None
-        if fr and scope_seq is not None and fr["seq"] > scope_seq \
-                and _clean_text(meta_of(fr).get("coverage"), 10):
-            coverage = True
+    if not coverage and scope_seq is not None:
+        coverage = _final_report_coverage(
+            db, after_seq=scope_seq) is not None
     # Alcance previo del scope VIGENTE (538): la version sustantiva
     # ya existia antes del primer trabajo historico (finding
     # superseded/rechazado, blocker, tarea...); cambiar cualquier
@@ -8402,7 +8816,10 @@ def cmd_report(db, a):
         final_report = {"seq": fr["seq"], "author": fr["author"],
                         "resultado": fm.get("resultado") or fr["detail"],
                         "evidencia": fm.get("evidencia") or fr["evidence"],
-                        "pendiente": fm.get("pendiente"), "ts": fr["ts"]}
+                        "pendiente": fm.get("pendiente"),
+                        "coverage": fm.get("coverage")
+                        or _final_report_coverage(db),
+                        "ts": fr["ts"]}
     cv = campaign_view(db)
     out({
         "mode": run.get("mode"), "level": run.get("level"),
@@ -9044,6 +9461,7 @@ def build_parser():
     s.add_argument("--report-resultado", default="")
     s.add_argument("--report-evidencia", default="")
     s.add_argument("--report-pendiente", default="")
+    s.add_argument("--report-coverage", default="")
     s.set_defaults(fn=cmd_close)
 
     s = sub.add_parser("agent"); s.add_argument("name")

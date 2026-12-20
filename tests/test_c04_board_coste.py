@@ -82,19 +82,24 @@ class CosteIdempotenteTest(C04Base):
                 "--agent", "lider")
         self.assertEqual(
             self.totals()["gen_ai.usage.input_tokens"], 100)
-        # re-cierre identico anonimo: no duplica
+        # re-cierre identico de lider: no duplica (461: anonimo no)
+        self.bad("close", "--outcome", "failed", "--reason",
+                 "repetido", "--force", "--input-tokens", "100")
         self.ok("close", "--outcome", "failed", "--reason",
-                "repetido", "--force", "--input-tokens", "100")
+                "repetido", "--force", "--input-tokens", "100",
+                "--agent", "lider")
         self.assertEqual(
             self.totals()["gen_ai.usage.input_tokens"], 100)
         # corregir el total a 150 sustituye, no suma 250
         self.ok("close", "--outcome", "failed", "--reason",
-                "total corregido", "--force", "--input-tokens", "150")
+                "total corregido", "--force", "--input-tokens", "150",
+                "--agent", "lider")
         self.assertEqual(
             self.totals()["gen_ai.usage.input_tokens"], 150)
         # motivo desconocido con coste conocido: rechazado
         self.bad("close", "--outcome", "failed", "--reason", "motivo",
-                 "--force", "--cost-unknown-reason", "no se sabe")
+                 "--force", "--cost-unknown-reason", "no se sabe",
+                 "--agent", "lider")
         # cost en run cerrado: rechazado
         self.bad("cost", "-", "--input-tokens", "10")
         acts = self.ok("next-actions")["actions"]

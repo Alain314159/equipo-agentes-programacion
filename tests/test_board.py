@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+import atexit
+import importlib.util
 import json
 import os
 import shutil
@@ -9,6 +11,13 @@ import tempfile
 import unittest
 
 BOARD = os.path.join(os.path.dirname(__file__), "..", "scripts", "board.py")
+# En proceso (run_argv, como test_auditoria_board): un spawn de
+# board.py por llamada (361 en este archivo) costaba ~15x la
+# operacion. Subprocess solo donde hace falta la frontera real:
+# stdin (batch), watch, serve y db corrupta ya tienen sus tests.
+_spec = importlib.util.spec_from_file_location("board_test_board", BOARD)
+_board_mod = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_board_mod)
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
 
@@ -22,33 +31,37 @@ class BoardHarness:
     historicos; los tests estrictos usan raw() sin inyeccion."""
 
     def _raw(self, *args, stdin=None):
-        return subprocess.run([sys.executable, BOARD, "--db", self.db, *args],
-                              capture_output=True, text=True, input=stdin,
-                              timeout=TIMEOUT)
+        if stdin is not None:
+            # run_argv no acepta stdin: batch sigue por subprocess.
+            return subprocess.run(
+                [sys.executable, BOARD, "--db", self.db, *args],
+                capture_output=True, text=True, input=stdin,
+                timeout=TIMEOUT)
+        text, code = _board_mod.run_argv(["--db", self.db, *args])
+        return subprocess.CompletedProcess(args, code, text, "")
 
     # Pizarra plantilla por especificacion de setUp: se construye una
-    # vez por proceso (init+agentes = 4 arranques de Python) y cada
-    # test copia el archivo. Sin esto, setUp solo ya eran ~4 spawns
-    # por test. La plantilla se crea ejecutando board.py, asi que
-    # sigue el esquema vigente aunque board.py cambie.
+    # vez por proceso y cada test copia el archivo. La plantilla se
+    # crea con run_argv sobre board.py, asi que sigue el esquema
+    # vigente aunque board.py cambie.
     _templates = {}
 
     def _fresh_board(self, init_args, agent_args_list):
         self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         self.db = os.path.join(self.dir, "board.db")
         self._leases = {}
         key = (tuple(init_args),
                tuple(tuple(a) for a in agent_args_list))
         tpl = self._templates.get(key)
         if tpl is None:
-            tpl = os.path.join(tempfile.mkdtemp(), "board.db")
+            tpl_dir = tempfile.mkdtemp()
+            atexit.register(shutil.rmtree, tpl_dir, ignore_errors=True)
+            tpl = os.path.join(tpl_dir, "board.db")
             for args in [init_args, *agent_args_list]:
-                r = subprocess.run(
-                    [sys.executable, BOARD, "--db", tpl, *args],
-                    capture_output=True, text=True, timeout=TIMEOUT)
-                if r.returncode != 0:
-                    self.fail(f"plantilla {args} fallo: "
-                              f"{r.stderr}{r.stdout}")
+                text, code = _board_mod.run_argv(["--db", tpl, *args])
+                if code != 0:
+                    self.fail(f"plantilla {args} fallo: {text}")
             con = sqlite3.connect(tpl)
             con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             con.close()
@@ -492,7 +505,11 @@ class BoardFixCoreTest(BoardHarness, unittest.TestCase):
                 self.assertFalse(ask([cmd])["ok"], cmd)
         finally:
             proc.terminate()
-            proc.wait(timeout=10)
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
 
     def test_reclaim_does_not_steal_renewed_lease(self):
         import sqlite3

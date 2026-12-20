@@ -2,6 +2,7 @@
 """Modo campana (placement/redemption, snapshot --campaign, puertas de
 cierre, next-actions) e investigar reforzado (protocol pre-registrado,
 puerta de cierre en profundo). Solo biblioteca estandar."""
+import atexit
 import importlib.util
 import json
 import os
@@ -14,6 +15,12 @@ import unittest
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 BOARD = os.path.join(ROOT, "scripts", "board.py")
+# En proceso (run_argv, como test_auditoria_board): un spawn de
+# board.py por llamada costaba ~15x la operacion. La frontera CLI
+# real queda cubierta por test_cli_real_smoke (subprocess).
+_spec = importlib.util.spec_from_file_location("board_campana", BOARD)
+_board_mod = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_board_mod)
 
 DISCLOSURE = "Si usas mi codigo, ambos recibimos credito."
 
@@ -21,6 +28,7 @@ DISCLOSURE = "Si usas mi codigo, ambos recibimos credito."
 class Harness(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         self.db = os.path.join(self.dir, "board.db")
 
     def board(self, *args, expect_ok=True):
@@ -30,8 +38,8 @@ class Harness(unittest.TestCase):
                            "--report-evidencia", "tests en verde",
                            "--report-pendiente", "ninguno",
                            "--agent", "lider")
-        r = subprocess.run([sys.executable, BOARD, "--db", self.db, *args],
-                           capture_output=True, text=True, timeout=60)
+        text, code = _board_mod.run_argv(["--db", self.db, *args])
+        r = subprocess.CompletedProcess(args, code, text, "")
         if expect_ok and r.returncode != 0:
             self.fail(f"{args} fallo: {r.stderr}{r.stdout}")
         if not expect_ok:
@@ -59,16 +67,15 @@ class Harness(unittest.TestCase):
             return
         tpl = self._templates.get((mode, level))
         if tpl is None:
-            tpl = os.path.join(tempfile.mkdtemp(), "board.db")
+            tpl_dir = tempfile.mkdtemp()
+            atexit.register(shutil.rmtree, tpl_dir, ignore_errors=True)
+            tpl = os.path.join(tpl_dir, "board.db")
             for argv in (("init", "--objective", "probar", "--mode", mode,
                           "--level", level),
                          ("agent", "lider", "--role", "lead")):
-                r = subprocess.run(
-                    [sys.executable, BOARD, "--db", tpl, *argv],
-                    capture_output=True, text=True, timeout=60)
-                if r.returncode != 0:
-                    self.fail(f"plantilla {argv} fallo: "
-                              f"{r.stderr}{r.stdout}")
+                text, code = _board_mod.run_argv(["--db", tpl, *argv])
+                if code != 0:
+                    self.fail(f"plantilla {argv} fallo: {text}")
             con = sqlite3.connect(tpl)
             con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             con.close()
@@ -105,6 +112,26 @@ class CampanaTest(Harness):
                                 "to": "campana/estandar",
                                 "reason": "a publicar"}))
         self.assertEqual(self.board("report")["mode"], "campana")
+
+    def test_cli_real_smoke(self):
+        # Frontera CLI real (argv/exit code), el resto va en proceso.
+        cli_db = os.path.join(self.dir, "cli.db")
+        r = subprocess.run([sys.executable, BOARD, "--db", cli_db,
+                            "init", "--objective", "codigo",
+                            "--mode", "campana"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(json.loads(r.stdout)["mode"], "campana")
+        r = subprocess.run([sys.executable, BOARD, "--db", cli_db,
+                            "snapshot", "--campaign", "--json"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("campaign", json.loads(r.stdout))
+        r = subprocess.run([sys.executable, BOARD, "--db", cli_db,
+                            "comando-que-no-existe"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
 
     def test_placement_validacion_fail_closed(self):
         self.init("campana")

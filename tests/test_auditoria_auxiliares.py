@@ -4,10 +4,12 @@
 seq 86-87 repo_map, 88-89 memory_search (primeros tests del script),
 90-91 check_branches; ronda 2: seq 215/217 memory_search.
 """
+import atexit
 import contextlib
 import io
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -23,6 +25,13 @@ import memory_search  # noqa: E402
 import repo_map  # noqa: E402
 
 
+def _tmp(test):
+    """mkdtemp con limpieza: sin esto cada corrida dejaba dirs."""
+    d = tempfile.mkdtemp()
+    test.addCleanup(shutil.rmtree, d, ignore_errors=True)
+    return d
+
+
 def write(path, text):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as fh:
@@ -31,8 +40,8 @@ def write(path, text):
 
 class RepoMapSeguridadTest(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
-        self.outside = tempfile.mkdtemp()
+        self.dir = _tmp(self)
+        self.outside = _tmp(self)
         write(os.path.join(self.dir, "core.py"), "class Motor:\n    pass\n")
         write(os.path.join(self.outside, "secret.py"),
               "def secreto_fuera():\n    pass\n")
@@ -109,23 +118,29 @@ class RepoMapSeguridadTest(unittest.TestCase):
 
 class MemorySearchTest(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
-        self.cache = os.path.join(tempfile.mkdtemp(), "cache.db")
+        self.dir = _tmp(self)
+        self.cache = os.path.join(_tmp(self), "cache.db")
         write(os.path.join(self.dir, "a.md"),
               "# Motores\n\nEl motor alpha arranca en frio.\n")
         write(os.path.join(self.dir, "b.md"),
               "# Cocina\n\nLa receta lleva alpha tambien.\n")
 
     def run_cli(self, query, *paths, limit=None):
-        argv = [sys.executable, os.path.join(SCRIPTS, "memory_search.py"),
-                query, *(paths or [self.dir]),
+        # En proceso (main): 25 spawns de memory_search.py por suite.
+        # La frontera CLI real queda en test_nombre_no_utf8 (2 runs).
+        argv = [query, *(paths or [self.dir]),
                 "--cache", self.cache, "--json"]
         if limit is not None:
             argv += ["--limit", str(limit)]
-        out = subprocess.run(argv, capture_output=True, text=True,
-                             timeout=30)
-        self.assertEqual(out.returncode, 0, out.stderr)
-        return json.loads(out.stdout)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            try:
+                code = memory_search.main(argv)
+            except SystemExit as e:
+                code = e.code if isinstance(e.code, int) else 1
+        self.assertEqual(code, 0, err.getvalue())
+        return json.loads(out.getvalue())
 
     def cache_paths(self):
         db = sqlite3.connect(self.cache)
@@ -156,7 +171,7 @@ class MemorySearchTest(unittest.TestCase):
                              for r in out["resultados"]), out)
 
     def test_poda_de_borrados_sin_tocar_otro_corpus(self):  # seq 88
-        otro = tempfile.mkdtemp()
+        otro = _tmp(self)
         write(os.path.join(otro, "c.md"), "# Otro\n\nContenido gamma.\n")
         self.run_cli("alpha")
         self.run_cli("gamma", otro)
@@ -181,7 +196,7 @@ class MemorySearchTest(unittest.TestCase):
               "# Git\n\nsecretogit unico.\n")
         write(os.path.join(self.dir, "vendor", "lib.md"),
               "# Vendor\n\nsecretovendor unico.\n")
-        outside = tempfile.mkdtemp()
+        outside = _tmp(self)
         write(os.path.join(outside, "fuera.md"),
               "# Fuera\n\nsecretofuera unico.\n")
         try:
@@ -330,33 +345,45 @@ class MemorySearchTest(unittest.TestCase):
 
 
 class CheckBranchesAuxTest(unittest.TestCase):
-    def setUp(self):
-        self.repo = tempfile.mkdtemp()
-        self.git("init", "-q", "-b", "main")
-        self.git("config", "user.email", "t@t")
-        self.git("config", "user.name", "T")
-        self.commit("base", {"f.txt": "uno\n"})
-        self.branch("feat-b", {"b.txt": "b\n"})
-        self.git("checkout", "-q", "main")
+    # Plantilla una vez por proceso y copytree por test (antes:
+    # init+config+2 commits+rama en cada setUp).
+    _template = None
 
-    def git(self, *argv):
-        r = subprocess.run(["git", "-C", self.repo, *argv],
+    def setUp(self):
+        self.repo = _tmp(self)
+        if CheckBranchesAuxTest._template is None:
+            tpl = tempfile.mkdtemp()
+            atexit.register(shutil.rmtree, tpl, ignore_errors=True)
+            self.git("init", "-q", "-b", "main", repo=tpl)
+            self.git("config", "user.email", "t@t", repo=tpl)
+            self.git("config", "user.name", "T", repo=tpl)
+            self.commit("base", {"f.txt": "uno\n"}, repo=tpl)
+            self.branch("feat-b", {"b.txt": "b\n"}, repo=tpl)
+            self.git("checkout", "-q", "main", repo=tpl)
+            CheckBranchesAuxTest._template = tpl
+        shutil.copytree(CheckBranchesAuxTest._template, self.repo,
+                        dirs_exist_ok=True)
+
+    def git(self, *argv, repo=None):
+        r = subprocess.run(["git", "-C", repo or self.repo, *argv],
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r.stdout.strip()
 
-    def commit(self, msg, files):
+    def commit(self, msg, files, repo=None):
+        repo = repo or self.repo
         for name, text in files.items():
             mode = "wb" if isinstance(text, bytes) else "w"
-            with open(os.path.join(self.repo, name), mode) as fh:
+            with open(os.path.join(repo, name), mode) as fh:
                 fh.write(text)
-        self.git("add", ".")
-        self.git("commit", "-qm", msg)
+        self.git("add", ".", repo=repo)
+        self.git("commit", "-qm", msg, repo=repo)
 
-    def branch(self, name, files):
-        self.git("checkout", "-q", "-b", name, "main")
-        self.commit(name, files)
-        self.git("checkout", "-q", "main")
+    def branch(self, name, files, repo=None):
+        repo = repo or self.repo
+        self.git("checkout", "-q", "-b", name, "main", repo=repo)
+        self.commit(name, files, repo=repo)
+        self.git("checkout", "-q", "main", repo=repo)
 
     def run_cli(self, *argv):
         r = subprocess.run(

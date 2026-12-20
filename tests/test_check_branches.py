@@ -4,9 +4,13 @@
 main: f.txt="uno". feat-a: f.txt="A" (limpia contra base, choca con
 feat-c). feat-c: f.txt="C". feat-b: anade b.txt (limpia con todas).
 """
+import atexit
+import contextlib
+import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,45 +19,74 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPT = os.path.join(HERE, "..", "scripts", "check_branches.py")
 OID = re.compile(r"^[0-9a-f]{40}$")
+sys.path.insert(0, os.path.join(HERE, "..", "scripts"))
+import check_branches  # noqa: E402
 
 
 class CheckBranchesTest(unittest.TestCase):
+    # Plantilla una vez por proceso y copytree por test (antes:
+    # init+config+4 commits/ramas en cada setUp).
+    _template = None
+
     def setUp(self):
         self.repo = tempfile.mkdtemp()
-        self.git("init", "-q", "-b", "main")
-        self.git("config", "user.email", "t@t")
-        self.git("config", "user.name", "T")
-        self.commit("base", {"f.txt": "uno\n"})
-        self.branch("feat-a", {"f.txt": "A\n"})
-        self.branch("feat-c", {"f.txt": "C\n"})
-        self.branch("feat-b", {"b.txt": "b\n"})
-        self.git("checkout", "-q", "main")
+        self.addCleanup(shutil.rmtree, self.repo, ignore_errors=True)
+        if CheckBranchesTest._template is None:
+            tpl = tempfile.mkdtemp()
+            atexit.register(shutil.rmtree, tpl, ignore_errors=True)
+            self.git("init", "-q", "-b", "main", repo=tpl)
+            self.git("config", "user.email", "t@t", repo=tpl)
+            self.git("config", "user.name", "T", repo=tpl)
+            self.commit("base", {"f.txt": "uno\n"}, repo=tpl)
+            self.branch("feat-a", {"f.txt": "A\n"}, repo=tpl)
+            self.branch("feat-c", {"f.txt": "C\n"}, repo=tpl)
+            self.branch("feat-b", {"b.txt": "b\n"}, repo=tpl)
+            self.git("checkout", "-q", "main", repo=tpl)
+            CheckBranchesTest._template = tpl
+        shutil.copytree(CheckBranchesTest._template, self.repo,
+                        dirs_exist_ok=True)
 
-    def git(self, *argv):
-        r = subprocess.run(["git", "-C", self.repo, *argv],
+    def git(self, *argv, repo=None):
+        r = subprocess.run(["git", "-C", repo or self.repo, *argv],
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r.stdout.strip()
 
-    def commit(self, msg, files):
+    def commit(self, msg, files, repo=None):
+        repo = repo or self.repo
         for name, text in files.items():
-            with open(os.path.join(self.repo, name), "w") as fh:
+            with open(os.path.join(repo, name), "w") as fh:
                 fh.write(text)
-        self.git("add", ".")
-        self.git("commit", "-qm", msg)
+        self.git("add", ".", repo=repo)
+        self.git("commit", "-qm", msg, repo=repo)
 
-    def branch(self, name, files):
-        self.git("checkout", "-q", "-b", name, "main")
-        self.commit(name, files)
-        self.git("checkout", "-q", "main")
+    def branch(self, name, files, repo=None):
+        repo = repo or self.repo
+        self.git("checkout", "-q", "-b", name, "main", repo=repo)
+        self.commit(name, files, repo=repo)
+        self.git("checkout", "-q", "main", repo=repo)
 
     def run_check(self, *argv, repo=None, base="main"):
+        # En proceso (main); la frontera CLI real queda en
+        # test_cli_real_smoke y en auxiliares (run_cli subprocess).
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            try:
+                code = check_branches.main(
+                    ["--repo", repo or self.repo, "--base", base, *argv])
+            except SystemExit as e:
+                code = e.code if isinstance(e.code, int) else 1
+        self.assertNotIn("Traceback", err.getvalue())
+        return code, json.loads(out.getvalue())  # siempre JSON
+
+    def test_cli_real_smoke(self):
         r = subprocess.run(
-            [sys.executable, SCRIPT, "--repo", repo or self.repo,
-             "--base", base, *argv],
+            [sys.executable, SCRIPT, "--repo", self.repo,
+             "--base", "main", "feat-a", "feat-b"],
             capture_output=True, text=True, timeout=60)
-        self.assertNotIn("Traceback", r.stderr)
-        return r.returncode, json.loads(r.stdout)  # siempre JSON
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertTrue(json.loads(r.stdout)["all_clean"])
 
     def test_limpio_pares_y_base_con_gate_y_oids(self):
         code, out = self.run_check("feat-a", "feat-b")
@@ -129,7 +162,9 @@ class CheckBranchesTest(unittest.TestCase):
                          [("feat-a", "feat-b")])
 
     def test_repo_inexistente_o_no_git(self):
-        for repo in (os.path.join(self.repo, "nada"), tempfile.mkdtemp()):
+        vacio = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, vacio, ignore_errors=True)
+        for repo in (os.path.join(self.repo, "nada"), vacio):
             code, out = self.run_check("feat-a", repo=repo)
             self.assertEqual(code, 2, out)
             self.assertIn("error", out)

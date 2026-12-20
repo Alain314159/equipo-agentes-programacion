@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
 """Modo seguridad: alcance autorizado, PoC segura independiente,
 divulgacion responsable/CVE y puertas de cierre en codigo."""
-import json, os, subprocess, sys, tempfile, unittest
+import importlib.util, json, os, shutil, subprocess, sys, tempfile, unittest
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 BOARD = os.path.join(ROOT, "scripts", "board.py")
+# En proceso (run_argv, como test_auditoria_board): un spawn de
+# board.py por llamada costaba ~15x la operacion. La frontera CLI
+# real queda cubierta por test_cli_real_smoke (subprocess).
+_spec = importlib.util.spec_from_file_location("board_seguridad", BOARD)
+_board_mod = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_board_mod)
 SCOPE = dict(target="polkit", version="124", authorization="codigo abierto, laboratorio propio",
              lab="VM local sin red", out_of_scope="sistemas ajenos",
              disclosure_contact="security@ejemplo.invalid",
@@ -11,14 +17,16 @@ SCOPE = dict(target="polkit", version="124", authorization="codigo abierto, labo
 
 class SeguridadTest(unittest.TestCase):
     def setUp(self):
-        self.db = os.path.join(tempfile.mkdtemp(), "board.db")
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.db = os.path.join(self.dir, "board.db")
     def board(self, *args, ok=True):
         if args[:1] == ("close",) and "success" in args:
             args += ("--report-resultado", "hecho", "--report-evidencia",
                      "tests", "--report-pendiente", "ninguno",
                      "--agent", "lider", "--cost-unknown-reason", "test")
-        r = subprocess.run([sys.executable, BOARD, "--db", self.db, *args],
-                           capture_output=True, text=True, timeout=60)
+        text, code = _board_mod.run_argv(["--db", self.db, *args])
+        r = subprocess.CompletedProcess(args, code, text, "")
         if ok and r.returncode: self.fail(f"{args}: {r.stderr}{r.stdout}")
         if not ok:
             self.assertNotEqual(r.returncode, 0, args); return r
@@ -103,6 +111,21 @@ class SeguridadTest(unittest.TestCase):
                        coverage="polkit: auth checks y helpers revisados")))
         out = self.board("close", "--outcome", "success", "--reason", "ok")
         self.assertTrue(all(out["success_criteria"].values()))
+    def test_cli_real_smoke(self):
+        # Frontera CLI real (argv/exit code), el resto va en proceso.
+        cli_db = os.path.join(self.dir, "cli.db")
+        r = subprocess.run([sys.executable, BOARD, "--db", cli_db,
+                            "init", "--objective", "x", "--mode",
+                            "seguridad", "--level", "expres"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("Traceback", r.stdout + r.stderr)
+        r = subprocess.run([sys.executable, BOARD, "--db", cli_db,
+                            "init", "--objective", "x", "--mode",
+                            "seguridad", "--level", "profundo"],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(json.loads(r.stdout)["mode"], "seguridad")
 
 if __name__ == "__main__":
     unittest.main()

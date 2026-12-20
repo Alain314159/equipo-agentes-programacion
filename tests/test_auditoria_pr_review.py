@@ -108,7 +108,7 @@ class Refutacion137Test(unittest.TestCase):
                     '"reason":""}]}'), 0.1, None, False
 
         with mock.patch.object(pr, "call_model", side_effect=fake):
-            info = pr.refute(findings, "pkg", 10)
+            info = pr.refute(findings, "## Unidades envolventes (codigo en head, con numeros)\n## A.kt\n9: guarda\n10: acusado\n", 10)
         self.assertEqual(calls, [pr.GLM])  # gemini (autor) no se llama
         self.assertEqual(findings[0]["verdict"], "uncertain")
         self.assertTrue(info["glm"]["degradado"])
@@ -123,7 +123,7 @@ class Refutacion137Test(unittest.TestCase):
             with mock.patch.object(
                     pr, "call_model",
                     return_value=(payload, 0.1, None, degraded)):
-                info = pr.refute(findings, "pkg", 10)
+                info = pr.refute(findings, "## Unidades envolventes (codigo en head, con numeros)\n## A.kt\n9: guarda\n10: acusado\n", 10)
             self.assertEqual(findings[0]["verdict"], "uncertain")
             self.assertTrue(info["glm"]["degradado"])
 
@@ -134,7 +134,7 @@ class Refutacion137Test(unittest.TestCase):
             "reason": "A.kt:9 guarda el estado en rememberSaveable"}]})
         with mock.patch.object(pr, "call_model",
                                return_value=(payload, 0.1, None, False)):
-            info = pr.refute(findings, "pkg", 10)
+            info = pr.refute(findings, "## Unidades envolventes (codigo en head, con numeros)\n## A.kt\n9: guarda\n10: acusado\n", 10)
         self.assertEqual(findings[0]["verdict"], "rejected")
         self.assertTrue(info["glm"]["parse_ok"])
 
@@ -537,7 +537,7 @@ class Dedup199Test(unittest.TestCase):
 
         out[0]["sources"] = ["gemini"]
         with mock.patch.object(pr, "call_model", side_effect=fake):
-            info = pr.refute(out, "pkg", 10)
+            info = pr.refute(out, "## Unidades envolventes (codigo en head, con numeros)\n## A.kt\n9: guarda\n10: acusado\n", 10)
         self.assertIn("900", prompts[0])
         self.assertIn("evidencia segunda ubicacion", prompts[0])
         self.assertEqual(out[0]["verdict"], "rejected")
@@ -569,7 +569,7 @@ class Dedup199Test(unittest.TestCase):
                 "detalle": "ok"}), \
                 mock.patch.object(pr, "build_package", return_value=
                                   pr.PackageResult(
-                                      "pkg limpio", ["A.kt"],
+                                      "## Unidades envolventes (codigo en head, con numeros)\n## A.kt\n9: guarda\n10: acusado\n", ["A.kt"],
                                       {"binarios": [],
                                        "diff_truncado": False})), \
                 mock.patch.object(pr, "review_one",

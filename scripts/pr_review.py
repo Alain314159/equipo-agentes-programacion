@@ -3732,14 +3732,26 @@ CHECKLIST = """CHECKLIST DE BORDES OBLIGATORIO (revisa cada punto contra el diff
 """
 
 DECL_RE = re.compile(
-    r"^\s*(?:@\w+(?:\([^)]*\))?\s*)*(?:public\s+|private\s+|internal\s+|"
-    r"protected\s+|suspend\s+|inline\s+|override\s+|abstract\s+|open\s+|"
-    r"final\s+|data\s+|sealed\s+|enum\s+|value\s+)*"
-    r"(fun|class|object|interface|val|var|def|function)\s+"
-    r"(?:<[^>]+>\s*)?([A-Za-z_][\w]*)")
+    r"^\s*(?:@\w+(?:\([^)]*\))?\s*)*"
+    r"(?:export\s+|default\s+|declare\s+|public\s+|private\s+|"
+    r"internal\s+|protected\s+|static\s+|suspend\s+|inline\s+|"
+    r"override\s+|abstract\s+|open\s+|final\s+|data\s+|sealed\s+|"
+    r"enum\s+|value\s+|async\s+)*"
+    r"(?:(fun|class|object|interface|val|var|def|function)\s+"
+    r"(?:<[^>]+>\s*)?([A-Za-z_$][\w$]*)"
+    # const/let/var f = () => / = async () => / = function: unidad
+    # TS/JS que antes caia a ventana +-lineas y degradaba (413).
+    r"|(const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*"
+    r"(?:async\s+)?(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|"
+    r"[A-Za-z_$][\w$]*\s*=>))")
 SYMBOL_RE = re.compile(
     r"\b(?:fun|class|object|interface|val|var|def|function)\s+"
     r"(?:<[^>]+>\s*)?([A-Za-z_][\w]{2,})")
+SYMBOL_ARROW_RE = re.compile(
+    r"\b(?:const|let|var)\s+([A-Za-z_$][\w$]{2,})\s*"
+    r"(?::[^=]+)?=\s*(?:async\s+)?"
+    r"(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|"
+    r"[A-Za-z_$][\w$]*\s*=>)")
 
 
 def git(repo, *args, timeout=120):
@@ -3917,7 +3929,8 @@ def enclosing_units(text, changed, max_units=4, max_lines=110,
             start = i
             while start > 0 and lines[start - 1].strip().startswith("@"):
                 start -= 1
-            decls.append((start, m.group(2), m.group(1)))
+            decls.append((start, m.group(2) or m.group(4),
+                          m.group(1) or m.group(3)))
     spans = []
     truncado = False
     for line_no in changed:
@@ -3925,7 +3938,8 @@ def enclosing_units(text, changed, max_units=4, max_lines=110,
         cand = [d for d in decls if d[0] <= idx]
         # La unidad es la funcion/clase envolvente, no un val interior.
         big = [d for d in cand if d[2] in
-               ("fun", "class", "object", "interface", "def", "function")]
+               ("fun", "class", "object", "interface", "def",
+                "function", "const", "let", "var")]
         cand = big or cand
         chosen = None
         for d in reversed(cand):
@@ -3975,7 +3989,9 @@ def callers(repo, head, symbols, changed, max_per=4, max_symbols=10,
         r = subprocess.run(
             ["git", "-C", repo, "-c", "core.quotePath=false",
              "grep", "-n", "-z", "-w", "-I", sym, head,
-             "--", "*.kt", "*.java", "*.py", "*.ts", "*.tsx", "*.js"],
+             "--", "*.kt", "*.kts", "*.java", "*.py", "*.pyw",
+             "*.ts", "*.tsx", "*.mts", "*.cts", "*.js", "*.jsx",
+             "*.mjs", "*.cjs"],
             capture_output=True, text=True, timeout=60)
         hits = []
         # Formato -z: <ref>:<ruta>\0<linea>\0<codigo>\n por hit.
@@ -4079,7 +4095,8 @@ def build_package(repo, base, head, budget):
     for line in diff.splitlines():
         # Cabecera +++ b/... fuera; una linea anadida "++..." entra.
         if line.startswith("+") and not line.startswith("+++ "):
-            for sym in SYMBOL_RE.findall(line):
+            for sym in SYMBOL_RE.findall(line) + \
+                    SYMBOL_ARROW_RE.findall(line):
                 if sym not in symbols:
                     symbols.append(sym)
     caps_meta = {}
@@ -4087,7 +4104,8 @@ def build_package(repo, base, head, budget):
     for path in files:
         if path not in added or path in binaries:
             continue
-        if re.search(r"\.(kt|java|py|ts|tsx|js)$", path):
+        if re.search(r"\.(kt|kts|java|py|pyw|ts|tsx|mts|cts|js|jsx|"
+                     r"mjs|cjs)$", path, re.IGNORECASE):
             text = file_at(repo, head, path)
             if text:
                 units.append(f"## {path}\n" + enclosing_units(
@@ -4096,8 +4114,11 @@ def build_package(repo, base, head, budget):
                 caps_meta["contexto_truncado"] = True
         elif re.search(r"\.(rs|go|c|h|cpp|cc|cxx|hpp|cs|rb|php|"
                        r"swift|m|mm|scala|pl|sh|bash|zsh|lua|r|jl|"
-                       r"ex|exs|erl|hs|ml|fs|groovy|dart|vue|svelte)$",
-                       path):
+                       r"ex|exs|erl|hs|ml|fs|groovy|dart|vue|svelte|"
+                       r"sql)$", path, re.IGNORECASE) or \
+                os.path.basename(path).lower() in (
+                    "makefile", "gnumakefile", "dockerfile",
+                    "cmakelists.txt"):
             # Codigo sin unidad envolvente en el paquete: el
             # revisor ve el diff sin contexto; no es verde limpio.
             caps_meta["contexto_truncado"] = True
@@ -4111,7 +4132,11 @@ def build_package(repo, base, head, budget):
               f"base={base} ({base_sha[:12]}) "
               f"head={head} ({head_sha[:12]})\n"
               f"archivos: {', '.join(files)}\n{binary_section}\n"
-              f"## {CHECKLIST}\n## Diff\n```diff\n")
+              # CHECKLIST no va en el paquete: dentro del cercado
+              # es dato ignorado y duplicaba el trusted que
+              # review_one antepone fuera (412); en refute tambien
+              # viajaba de balde.
+              f"## Diff\n```diff\n")
     middle = "\n```\n\n## Unidades envolventes (codigo en head, " \
              "con numeros)\n"
     callers_header = "\n\n## Llamadores a 1 salto\n"
@@ -4253,18 +4278,41 @@ MAX_FINDINGS_PER_SAMPLE = 16
 def parse_json(text):
     if not text or len(text) > MAX_MODEL_OUTPUT_CHARS:
         return None
+    # Anidamiento profundo (50k corchetes dentro del tope de
+    # chars) tumba json.loads con RecursionError, no ValueError:
+    # salida no parseable/degradado, nunca traceback (406).
+    profundidad = maximo = 0
+    en_cadena = escape = False
+    for ch in text:
+        if en_cadena:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                en_cadena = False
+            continue
+        if ch == '"':
+            en_cadena = True
+        elif ch in "[{":
+            profundidad += 1
+            maximo = max(maximo, profundidad)
+            if maximo > 100:
+                return None
+        elif ch in "]}":
+            profundidad = max(0, profundidad - 1)
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
     def _reject_const(value):
         raise ValueError(f"constante no JSON: {value}")
     try:
         return json.loads(text, parse_constant=_reject_const)
-    except ValueError:
+    except (ValueError, RecursionError):
         m = re.search(r"\{.*\}", text, re.S)
         if m:
             try:
                 return json.loads(m.group(0),
                                   parse_constant=_reject_const)
-            except ValueError:
+            except (ValueError, RecursionError):
                 return None
     return None
 
@@ -4605,33 +4653,119 @@ def review_one(name, script, pkg, files, timeout):
          any_degraded, parse_failures), descartados, motivos)
 
 
-def _cita_comprobable(reason, finding, pkg):
-    """True si reason cita archivo:linea del paquete o del hallazgo.
+def _lineas_del_paquete(pkg):
+    """{archivo: {lineas presentes en el paquete}}.
 
-    La longitud no es evidencia: un rechazo generico ("eso esta
-    bien cubierto seguro") no puede matar un P1. La cita debe
-    nombrar un archivo citado en el paquete (o el del propio
-    hallazgo, que salio del paquete) con numero de linea.
+    Fuentes: hunks del diff (lado nuevo), unidades envolventes
+    ("## ruta" + "N: codigo") y llamadores ("ruta:N: codigo").
+    Sin esto, citar a.py:999999 o la propia linea acusada
+    "comprobaba" un rechazo decorativo (410).
     """
-    validos = set(cited_files(pkg))
-    if finding.get("file"):
-        validos.add(finding["file"])
+    lineas = {}
+    actual = None          # archivo del hunk/unidad en curso
+    nueva = None
+    quedan_viejas = quedan_nuevas = 0
+    en_unidades = False
+    for raw in (pkg or "").splitlines():
+        if quedan_viejas > 0 or quedan_nuevas > 0:
+            if raw.startswith("\\"):
+                continue
+            if raw.startswith("+"):
+                if actual is not None and quedan_nuevas > 0 \
+                        and nueva is not None:
+                    lineas.setdefault(actual, set()).add(nueva)
+                    nueva += 1
+                quedan_nuevas = max(0, quedan_nuevas - 1)
+            elif raw.startswith("-"):
+                quedan_viejas = max(0, quedan_viejas - 1)
+            else:
+                if actual is not None and quedan_nuevas > 0 \
+                        and nueva is not None:
+                    lineas.setdefault(actual, set()).add(nueva)
+                    nueva += 1
+                quedan_viejas = max(0, quedan_viejas - 1)
+                quedan_nuevas = max(0, quedan_nuevas - 1)
+            continue
+        if raw.startswith("## Unidades envolventes"):
+            en_unidades = True
+            actual = None
+            continue
+        if raw.startswith("## Llamadores"):
+            en_unidades = False
+            actual = None
+            continue
+        m = re.match(r"^\+\+\+ b/(.+)$", raw)
+        if m:
+            actual = m.group(1).rstrip("\t").strip()
+            if actual == "/dev/null":
+                actual = None
+            nueva = None
+            continue
+        if raw.startswith("diff --git "):
+            actual, nueva = None, None
+            continue
+        m = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@",
+                     raw)
+        if m and actual is not None:
+            quedan_viejas = int(m.group(2)) if m.group(2) else 1
+            nueva = int(m.group(3))
+            quedan_nuevas = int(m.group(4)) if m.group(4) else 1
+            if quedan_nuevas == 0:
+                nueva = None
+            continue
+        m = re.match(r"^## (.+\.[A-Za-z0-9]+)$", raw)
+        if m:
+            actual = m.group(1).strip()
+            en_unidades = True
+            continue
+        if en_unidades:
+            m = re.match(r"^(\d+): ", raw)
+            if m and actual is not None:
+                lineas.setdefault(actual, set()).add(int(m.group(1)))
+                continue
+        m = re.match(r"^([^\s:][^:]*?\.[A-Za-z0-9]+):(\d+):", raw)
+        if m and ".." not in m.group(1).split("/"):
+            lineas.setdefault(m.group(1).strip(), set()).add(
+                int(m.group(2)))
+    return lineas
+
+
+def _cita_comprobable(reason, finding, pkg):
+    """True si reason cita archivo:linea REAL del paquete.
+
+    La longitud no es evidencia y la cita decorativa tampoco:
+    debe ser una linea presente en el paquete para ese archivo
+    exacto (un prefijo ajeno otro/repo/a.py no casa con a.py; el
+    basename suelto solo casa si es inequivoco), y no basta la
+    propia linea acusada, que el refutador ya conoce del payload.
+    """
+    lineas = _lineas_del_paquete(pkg)
+    acusadas = set()
+    if finding.get("file") and finding.get("line"):
+        acusadas.add((finding["file"], int(finding["line"])))
     for entry in finding.get("also") or []:
-        if isinstance(entry, dict) and entry.get("file"):
-            validos.add(entry["file"])
+        if isinstance(entry, dict) and entry.get("file") \
+                and entry.get("line"):
+            acusadas.add((entry["file"], int(entry["line"])))
     for m in re.finditer(r'([^\s:()\[\]{}\'"]+\.[A-Za-z0-9]+)'
                          r":(\d+)\b", reason or ""):
         citado, linea = m.group(1).strip("`.,;"), int(m.group(2))
         if linea < 1:
             continue
-        if citado in validos or any(
-                os.path.basename(v) == os.path.basename(citado)
-                and (citado == v or citado.endswith("/" + v)
-                     or v.endswith("/" + citado))
-                for v in validos):
-            return True
+        if citado in lineas:
+            candidatos = [citado]
+        elif "/" not in citado:
+            candidatos = [v for v in lineas
+                          if os.path.basename(v) == citado]
+            if len(candidatos) != 1:
+                continue
+        else:
+            continue        # ruta con prefijo ajeno: no casa
+        for archivo in candidatos:
+            if linea in lineas[archivo] and \
+                    (archivo, linea) not in acusadas:
+                return True
     return False
-
 
 def refute(findings, pkg, timeout, reviewers=None):
     """Refutacion INDEPENDIENTE obligatoria o degradado.
@@ -4758,9 +4892,18 @@ _CI_VERDE = re.compile(
 _CI_ROJO = re.compile(
     r"(?i)\b(failure|failures|failed|failing|unsuccessful|"
     r"errors?|errores|skipped|cancelled|canceled|cancelad[oa]s?|"
-    r"pending|pendiente|queued|en rojo)\b"
+    r"pending|pendiente|queued|en rojo|aborted|abortad[oa]s?|"
+    r"incomplete|incomplet[oa]s?|killed|terminated|terminad[oa]s?|"
+    r"deselected|omitted|omitid[oa]s?|excluded|excluid[oa]s?)\b"
+    r"|\btimed\s+out\b|\btimeout\s+(?:exceeded|reached)\b"
     r"|\b(?:not|never|did not|didn't|no)\s+"
-    r"(?:been\s+)?(?:run|executed|ejecutad[oa]s?)\b"
+    r"(?:been\s+)?(?:run|executed|started|completed|complete|"
+    r"ejecutad[oa]s?|iniciad[oa]s?)\b"
+    r"|\bno\s+tests?\s+(?:were\s+)?(?:ran|run|executed)\b"
+    r"|\b0\s+tests?\s+(?:ran|run|executed)\b"
+    r"|\btests?\s+(?:were\s+)?(?:omitted|deselected|excluded|"
+    r"not\s+started)\b"
+    r"|\bdid\s+not\s+complete\b|\bnot\s+completed\b"
     r"|\bno\s+se\s+ejecutaron\b|\bsin\s+ejecutar\b"
     r"|\bnever\s+ran\b"
     r"|\bonly\s+lint\b|\blint\s+only\b|\bsolo\s+lint\b"
@@ -4768,12 +4911,16 @@ _CI_ROJO = re.compile(
     r"|\bin[-\s]progress\b|✗|✘")
 _CI_CERO_FALLOS = re.compile(
     r"(?i)\b0\s+(failed|failures|errors?|errores|fallos|skipped|"
-    r"cancelled|canceled|pending|pendientes)\b"
+    r"cancelled|canceled|pending|pendientes|aborted|incomplete|"
+    r"killed|terminated|deselected|omitted|excluded)\b"
     r"|\b(failed|failures|errors?|errores|fallos|skipped|"
-    r"cancelled|canceled|pending|pendientes)\s*[:=]\s*0\b"
+    r"cancelled|canceled|pending|pendientes|aborted|incomplete|"
+    r"killed|terminated|deselected|omitted|excluded)"
+    r"\s*[:=]\s*0\b"
     r"|\b(no|sin|not|never|none)\s+(?:a\s+)?"
     r"(failures?|fallos|errors?|errores|failed|issues|problemas|"
-    r"skipped|cancelled|canceled|pending|pendientes)\b"
+    r"skipped|cancelled|canceled|pending|pendientes|aborted|"
+    r"incomplete|killed|terminated|deselected|omitted|excluded)\b"
     r"|\bno\s+(?:tests?\s+)?(?:skipped|cancelled|canceled)\b")
 # Conclusion verde NEGADA: "not success", "no verde", "success:
 # false/falso", "verde: no", "0 passed", "success: not yet/

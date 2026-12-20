@@ -50,7 +50,8 @@ EVENT_TYPES = ["approval", "approval-request", "attempt", "blocker",
                "final-report", "finding", "hypothesis", "incident", "interface-change",
                "measurement", "mode-change", "note", "parity-result",
                "placement", "protocol", "question", "redemption",
-               "reproduction", "source", "test-result"]
+               "reproduction", "security-scope", "poc", "disclosure",
+               "source", "test-result"]
 
 
 def _schema(props, required=()):
@@ -193,11 +194,11 @@ TOOLS = [
     {"name": "board_snapshot",
      "description": "Estado de la pizarra (markdown, o JSON con "
                     "json=true). Vistas: findings, research, attempts, "
-                    "zones, campaign.",
+                    "zones, campaign, security.",
      "inputSchema": _schema({
          "json": _BOOL, "full": _BOOL, "findings": _BOOL,
          "research": _BOOL, "attempts": _BOOL, "zones": _BOOL,
-         "campaign": _BOOL})},
+         "campaign": _BOOL, "security": _BOOL})},
     {"name": "board_next_actions",
      "description": "Proximas acciones deterministas segun el estado de "
                     "la pizarra (revisiones, caducadas, preguntas, "
@@ -590,10 +591,10 @@ def call_tool(db, name, args):
             argv.append("--delta")
     elif t == "board_snapshot":
         _check_args(t, args, ("json", "full", "findings", "research",
-                              "attempts", "zones", "campaign"))
+                              "attempts", "zones", "campaign", "security"))
         argv = ["snapshot"]
         for key in ("json", "full", "findings", "research", "attempts",
-                    "zones", "campaign"):
+                    "zones", "campaign", "security"):
             if _opt_bool(t, args, key):
                 argv.append(f"--{key}")
     elif t == "board_next_actions":

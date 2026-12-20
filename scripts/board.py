@@ -143,7 +143,8 @@ EVENT_TYPES = {"discovery", "blocker", "question", "decision",
                "reproduction", "measurement", "attempt", "parity-result",
                "approval", "approval-request", "incident", "mode-change",
                "integration", "contract", "phase0", "placement",
-               "redemption", "protocol", "final-report"}
+               "redemption", "protocol", "final-report", "security-scope",
+               "poc", "disclosure"}
 SEVERITIES = {"info", "important", "critical"}
 CONFIDENCES = {"suspected", "verified"}
 TASK_STATUSES = {"pending", "running", "blocked", "review", "done", "failed"}
@@ -158,6 +159,13 @@ PLACEMENT_STATUSES = {"planned", "published", "pending", "removed",
 PLACEMENT_REALIZED = {"published", "pending", "removed", "expired",
                       "warning"}
 LEVELS = {"expres", "estandar", "profundo"}
+# Modo seguridad: estados de divulgacion responsable. "no-finding" cierra
+# una busqueda negativa honesta (sin hallazgo confirmado que divulgar).
+DISCLOSURE_STATUSES = {"draft", "sent", "acknowledged", "cve-assigned",
+                       "published", "no-finding"}
+DISCLOSURE_DONE = {"sent", "acknowledged", "cve-assigned", "published",
+                   "no-finding"}
+CVE_RE = re.compile(r"^CVE-\d{4}-\d{4,}$", re.IGNORECASE)
 OUTCOMES = {"success", "failed", "dissolved", "abandoned"}
 VERDICT_STATUSES = {"confirmed", "uncertain", "rejected"}
 FINAL_SEVERITIES = {"critica", "alta", "media", "baja"}
@@ -1002,6 +1010,41 @@ def validate_event(type_, meta, reply_to):
             raise SystemExit(f"evento redemption: meta.{key} entero >=0"
                              " obligatorio")
         _opt_wave(meta, type_)
+    elif type_ == "security-scope":
+        # Alcance autorizado escrito antes de tocar nada: objetivo y
+        # version exactos, base de autorizacion, laboratorio local,
+        # fuera de alcance, contacto de divulgacion y reglas de parada.
+        _req_str(meta, type_, "target", "version", "authorization",
+                 "lab", "out_of_scope", "disclosure_contact",
+                 "stop_rules")
+    elif type_ == "poc":
+        # PoC segura enlazada al finding: comando, entorno de laboratorio,
+        # resultado e impacto demostrado. safe_poc debe ser true: sin
+        # dano ni exfiltracion real, o no entra en la pizarra.
+        if not reply_to:
+            raise SystemExit("evento poc: --reply-to al finding obligatorio")
+        _req_str(meta, type_, "command", "environment", "impact")
+        if meta.get("result") not in {"reproduced", "not-reproduced"}:
+            raise SystemExit("evento poc: meta.result debe ser "
+                             "reproduced|not-reproduced")
+        if meta.get("safe_poc") is not True:
+            raise SystemExit("evento poc: meta.safe_poc debe ser true "
+                             "(prueba acotada, sin dano ni exfiltracion)")
+    elif type_ == "disclosure":
+        _req_str(meta, type_, "channel")
+        if meta.get("status") not in DISCLOSURE_STATUSES:
+            raise SystemExit("evento disclosure: meta.status debe ser "
+                             + "|".join(sorted(DISCLOSURE_STATUSES)))
+        if "cve" in meta and not (isinstance(meta["cve"], str)
+                                  and CVE_RE.match(meta["cve"].strip())):
+            raise SystemExit("evento disclosure: meta.cve debe ser "
+                             "CVE-AAAA-NNNN si viene")
+        if meta.get("status") == "cve-assigned" and "cve" not in meta:
+            raise SystemExit("evento disclosure: cve-assigned exige meta.cve")
+        if "embargo_until" in meta and \
+                _expiry_dt(meta["embargo_until"]) is None:
+            raise SystemExit("evento disclosure: meta.embargo_until debe "
+                             "ser fecha ISO valida si viene")
     elif type_ == "protocol":
         # Protocolo pre-registrado de investigacion: pregunta, umbral que
         # cambiaria la decision y regla de decision, antes de buscar.
@@ -1069,7 +1112,7 @@ def publish(db, author, type_, summary, severity="info", confidence="suspected",
     meta = strip_reserved(raw_meta)
     if type_ == "attempt" and "verdict" in raw_meta:
         meta["verdict"] = raw_meta["verdict"]  # keep|revert, no es verdict de finding
-    if type_ == "placement" and "status" in raw_meta:
+    if type_ in ("placement", "disclosure") and "status" in raw_meta:
         # Estado del placement (published/warning/...), no el status del
         # evento: la validacion lo acota a PLACEMENT_STATUSES.
         meta["status"] = raw_meta["status"]
@@ -1170,6 +1213,9 @@ def cmd_init(db, a):
         raise SystemExit(f"modo invalido: {a.mode} (validos: {sorted(MODES)})")
     if level not in LEVELS:
         raise SystemExit(f"nivel invalido: {a.level} (validos: {sorted(LEVELS)})")
+    if mode == "seguridad" and level == "expres":
+        raise SystemExit("seguridad nunca es expres: usa profundo "
+                         "(alcance autorizado y verificacion independiente)")
     if not a.objective or not a.objective.strip():
         raise SystemExit("init exige --objective no vacio")
     existing = current_run(db)
@@ -1243,6 +1289,18 @@ def success_criteria(db, run, errors_after=None):
             p["meta"].get("status") in PLACEMENT_REALIZED
             for p in cv["placements"])
         checks["sin_warning_sin_resolver"] = not cv["warnings"]
+    elif mode == "seguridad":
+        sv = security_view(db)
+        checks["alcance_autorizado"] = sv["scope"]
+        checks["findings_con_verdict"] = not sv["pending"] and \
+            not sv["uncertain"]
+        # Confirmado sin PoC independiente reproducida no cierra; y sin
+        # ningun confirmado solo cierra como busqueda negativa declarada.
+        checks["poc_independiente"] = not sv["poc_missing"] and bool(
+            sv["confirmed"] or sv["disclosure_status"] == "no-finding")
+        checks["divulgacion"] = sv["disclosure_done"] and not (
+            sv["confirmed"]
+            and sv["disclosure_status"] == "no-finding")
     elif mode == "desplegar":
         incidents = {}
         for e in _current_events(db, "type='incident'"):
@@ -1296,7 +1354,15 @@ def cmd_close(db, a):
             "SELECT d.recipient, d.event_seq, e.severity FROM deliveries d"
             " JOIN events e ON e.seq=d.event_seq WHERE d.ack_at IS NULL"
             " AND e.severity IN ('important','critical')"
-            " ORDER BY d.id")]
+            " AND (e.run_id IS NULL OR e.run_id=?)"
+            " AND COALESCE(d.ack_impact,'')<>'bloqueado'"
+            " ORDER BY d.id", (run["run_id"],))]
+        blocked = [dict(r) for r in db.execute(
+            "SELECT d.recipient, d.event_seq FROM deliveries d"
+            " JOIN events e ON e.seq=d.event_seq"
+            " WHERE d.ack_impact='bloqueado'"
+            " AND (e.run_id IS NULL OR e.run_id=?)", (run["run_id"],))]
+        pending += blocked  # ack bloqueado no satisface success
         criteria["acks_important"] = not pending
         criteria["coste_registrado_o_motivo"] = has_cost or bool(cost_reason)
         # Puerta informe: sin reporte final en la pizarra no hay success.
@@ -1304,6 +1370,7 @@ def cmd_close(db, a):
         # aunque el coordinador termine sin responder, el padre lo lee aqui.
         has_report = db.execute(
             "SELECT COUNT(*) c FROM events WHERE type='final-report'"
+            " AND (run_id IS NULL OR run_id=?)", (run["run_id"],)
         ).fetchone()["c"] > 0
         criteria["informe_final"] = has_report or all(
             x.strip() for x in rep)
@@ -2261,6 +2328,43 @@ def campaign_view(db):
             "count_regressions": regressions}
 
 
+def security_view(db):
+    """Modo seguridad: alcance, findings, PoC independientes y estado de
+    divulgacion. Un finding confirmado sin PoC reproducida por OTRO
+    agente no cuenta como demostrado."""
+    superseded = _superseded_seqs(db)
+    scopes = [_event_view(e) for e in _current_events(
+        db, "type='security-scope' AND status<>'rejected'")
+        if e["seq"] not in superseded]
+    fv = findings_view(db)
+    pocs = [_event_view(e) for e in _current_events(
+        db, "type='poc' AND status<>'rejected'")
+        if e["seq"] not in superseded]
+    confirmed = fv["confirmed"]
+    poc_ok, poc_missing = [], []
+    for f in confirmed:
+        ok = any(p["reply_to"] == f["seq"] and p["author"] != f["author"]
+                 and p["meta"].get("result") == "reproduced"
+                 and p["meta"].get("safe_poc") is True for p in pocs)
+        (poc_ok if ok else poc_missing).append(f["seq"])
+    disclosures = [_event_view(e) for e in _current_events(
+        db, "type='disclosure' AND status<>'rejected'")
+        if e["seq"] not in superseded]
+    latest = disclosures[-1] if disclosures else None
+    return {"scopes": scopes, "scope": bool(scopes),
+            "confirmed": [f["seq"] for f in confirmed],
+            "pending": [f["seq"] for f in fv["pending"]],
+            "uncertain": [f["seq"] for f in fv["uncertain"]],
+            "pocs": pocs, "poc_ok": poc_ok, "poc_missing": poc_missing,
+            "disclosures": disclosures,
+            "disclosure_status": (latest["meta"].get("status")
+                                  if latest else None),
+            "disclosure_done": bool(latest) and latest["meta"].get(
+                "status") in DISCLOSURE_DONE,
+            "cves": sorted({d["meta"]["cve"].upper() for d in disclosures
+                            if d["meta"].get("cve")})}
+
+
 def attempts_view(db):
     measurements = [_event_view(e) for e in _current_events(
         db, "type='measurement'")]
@@ -2332,6 +2436,8 @@ def cmd_snapshot(db, a):
         views["zones"] = zones_view(db)
     if a.campaign:
         views["campaign"] = campaign_view(db)
+    if getattr(a, "security", False):
+        views["security"] = security_view(db)
     if views:
         if a.json:
             out(views)
@@ -2432,6 +2538,19 @@ def cmd_snapshot(db, a):
                 lines.append(f"- canjes #{r['seq']} ola "
                              f"{m.get('wave', 'sin-ola')}: +{r['gained']}"
                              f" (total {r['running_total']})")
+        if "security" in views:
+            v = views["security"]
+            lines.append(f"## Seguridad: alcance={'si' if v['scope'] else 'NO'}"
+                         f" confirmados={v['confirmed']}"
+                         f" poc_ok={v['poc_ok']}"
+                         f" poc_falta={v['poc_missing']}"
+                         f" divulgacion={v['disclosure_status']}"
+                         f" cves={v['cves']}")
+            for sc in v["scopes"]:
+                m = sc["meta"]
+                lines.append(f"- alcance #{sc['seq']}: {m.get('target')}"
+                             f" {m.get('version')} lab={m.get('lab')}"
+                             f" contacto={m.get('disclosure_contact')}")
         print("\n".join(lines))
         return
     st = board_state(db)
@@ -2709,6 +2828,24 @@ def cmd_next_actions(db, a):
                         "detail": "investigar profundo sin protocolo"
                                   " pre-registrado (question/threshold/"
                                   "decision): registrar antes de buscar"})
+    if run and run["mode"] == "seguridad":
+        sv = security_view(db)
+        if not sv["scope"]:
+            actions.append({"action": "seguridad-sin-alcance",
+                            "detail": "sin security-scope (target/version/"
+                                      "authorization/lab/out_of_scope/"
+                                      "disclosure_contact/stop_rules) no"
+                                      " se toca nada"})
+        for seq in sv["poc_missing"]:
+            actions.append({"action": "poc-independiente-pendiente",
+                            "seq": seq,
+                            "detail": "finding confirmado sin PoC segura"
+                                      " reproducida por otro agente"})
+        if sv["scope"] and not sv["disclosure_done"]:
+            actions.append({"action": "divulgacion-pendiente",
+                            "detail": "falta disclosure sent/acknowledged/"
+                                      "cve-assigned/published, o no-finding"
+                                      " si la busqueda fue negativa"})
     for t in db.execute("SELECT * FROM tasks WHERE status='review' ORDER BY id"):
         actions.append({"action": "review", "task": t["id"],
                         "owner": t["owner"], "namespace": t["namespace"]})
@@ -3040,6 +3177,9 @@ def cmd_report(db, a):
                          if rv["claims"] else None),
             "protocol": rv["protocol"],
             "protocols": len(rv["protocols"])},
+        "security": {k: security_view(db)[k] for k in
+                     ("scope", "confirmed", "poc_ok", "poc_missing",
+                      "disclosure_status", "disclosure_done", "cves")},
         "campaign": {
             "placements_total": cv["placements_total"],
             "by_status": cv["by_status"],
@@ -3312,6 +3452,7 @@ def build_parser():
     s.add_argument("--attempts", action="store_true")
     s.add_argument("--zones", action="store_true")
     s.add_argument("--campaign", action="store_true")
+    s.add_argument("--security", action="store_true")
     s.set_defaults(fn=cmd_snapshot)
 
     s = sub.add_parser("context"); s.add_argument("agent")

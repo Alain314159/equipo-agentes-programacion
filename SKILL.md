@@ -1,6 +1,6 @@
 ---
 name: equipo-programacion
-description: Enjambre (nombre elegido por Alain el 2026-12-17; cuando diga «Enjambre» se refiere a esta herramienta). Sistema de programacion por modos (arreglar, crear, auditar, refactorizar, optimizar, investigar, desplegar, seguridad ofensiva, datos/ML, campana) sobre un nucleo comun de pizarra con sincronizacion instantanea, memoria de proyecto, verificacion automatica y metricas. Agentes segun frentes reales, nunca numero fijo; agente solo por defecto, equipo solo donde descompone. Use for any programming task: fix bugs, build features or projects, audit code/technology, refactor/migrate, optimize performance, research options, deploy/operate, offensive security testing, data/ML work, and for distribution/referral campaigns (invite codes, placements in third-party channels, redemption measurement).
+description: Enjambre (nombre elegido por Alain el 2026-12-17; cuando diga «Enjambre» se refiere a esta herramienta). Sistema de programacion por modos (arreglar, crear, auditar, refactorizar, optimizar, investigar, desplegar, seguridad (buscar fallos, CVE, divulgacion responsable), datos/ML, campana) sobre un nucleo comun de pizarra con sincronizacion instantanea, memoria de proyecto, verificacion automatica y metricas. Agentes segun frentes reales, nunca numero fijo; agente solo por defecto, equipo solo donde descompone. Use for any programming task: fix bugs, build features or projects, audit code/technology, refactor/migrate, optimize performance, research options, deploy/operate, offensive security testing, data/ML work, and for distribution/referral campaigns (invite codes, placements in third-party channels, redemption measurement).
 ---
 
 # Enjambre — sistema de programacion por modos
@@ -59,7 +59,7 @@ orden de precedencia (gana la primera que aplica al entregable):
 6. Un numero que siente el usuario debe mejorar -> **optimizar**.
 7. Capacidad nueva -> **crear**. Salida a produccion/externo o paso
    irreversible como entregable -> **desplegar**.
-8. Probar que un sistema resiste ataque -> **seguridad ofensiva**;
+8. Probar que un sistema resiste ataque o buscar fallos para divulgar -> **seguridad**;
    el entregable es un modelo/dataset/pipeline de datos -> **datos/ML**.
 
 | Senal observable | Apunta a | Sonda barata que discrimina |
@@ -71,7 +71,7 @@ orden de precedencia (gana la primera que aplica al entregable):
 | lento, p95, tamano, arranque | optimizar | una medicion repetida del numero |
 | "que conviene", comparar, no se sabe | investigar | ¿una fuente primaria lo cierra? |
 | publicar, desplegar, release, caido | desplegar | estado del pipeline/entorno |
-| explotar, pentest, bypass, CTF | seguridad ofensiva | alcance y autorizacion escritos |
+| explotar, pentest, bypass, CTF, buscar fallos, CVE | seguridad | alcance y autorizacion escritos |
 | entrenar, dataset, precision, deriva | datos/ML | baseline trivial y split honesto |
 | codigo de invitacion, referidos, placements, canjes, publicar en directorios/foros de terceros | campana | ¿entregable = placement + medicion, o solo decision/asset? terminos del programa y blacklist ya escritos |
 
@@ -570,19 +570,52 @@ decision si/no), cumplimiento/licencias (auditar).
 Cadencias que disparan modos, no modos: mantenimiento continuo
 (Dependabot/Renovate, escaneos) y triaje de entrada.
 
-## Modo SEGURIDAD OFENSIVA (breve)
+## Modo SEGURIDAD (buscar fallos / divulgacion responsable)
 
-Entregable: demostrar explotabilidad real en un alcance autorizado, no
-coleccionar tecnicas. Alcance y autorizacion escritos antes de tocar
-nada (sistemas, ventana, que queda fuera, reglas de parada); sin
-autorizacion clara no se empieza. Reconocimiento -> superficie ->
-hipotesis de ataque con prediccion -> explotacion minima que prueba el
-impacto (sin dano ni exfiltracion real: prueba de concepto acotada) ->
-variantes de la misma clase -> informe condicion-criterio-causa-efecto-
-recomendacion con retest tras el arreglo (pipeline de auditar). Cada
-hallazgo con prerrequisitos reales; severidad por impacto demostrado,
-no por la tecnica. Lo encontrado fuera de alcance se reporta y no se
-persigue. Nivel profundo por defecto; expres nunca.
+Entregable: fallo **demostrado** en alcance autorizado y divulgado
+responsablemente (CVE si aplica), o busqueda negativa honesta. Nivel
+profundo por defecto; **expres rechazado en codigo** (`init --mode
+seguridad --level expres` falla). Sin autorizacion clara no se empieza;
+fuera de alcance se reporta y no se persigue. Nada de sistemas ajenos
+sin programa/permiso escrito: laboratorio local propio siempre que el
+objetivo sea codigo abierto o copia autorizada.
+
+1. **Alcance antes de tocar nada** (puerta en codigo): evento
+   `security-scope` con `target, version, authorization, lab,
+   out_of_scope, disclosure_contact, stop_rules`. Sin el, `next-actions`
+   marca `seguridad-sin-alcance` y el cierre success bloquea.
+2. **Auditoria de codigo** por frentes reales (superficie privilegiada
+   primero: setuid, demonios root, parsers de entrada no confiable,
+   fronteras de confianza). Inventario determinista + lectura manual
+   dirigida; cada candidato entra como `finding` falsable
+   (location/scenario/evidence/fix/check), nadie se autoverifica.
+3. **Laboratorio local**: version exacta fijada (commit/paquete),
+   entorno reproducible y desechable, sin red salvo necesidad escrita.
+   Fuzzing/SAST como capas que fallan distinto, no como veredicto.
+4. **PoC segura e independiente** (puerta en codigo): evento `poc`
+   enlazado al finding con `command, environment, impact,
+   result=reproduced, safe_poc=true` — prueba acotada del impacto, sin
+   dano ni exfiltracion real. Debe reproducirla **otro agente** distinto
+   del autor del finding; la PoC propia no cuenta. Verdict confirmado
+   sin PoC independiente = `poc-independiente-pendiente`, sin cierre.
+5. **Variantes**: tras confirmar, buscar la clase entera en el codigo
+   (causa raiz, no instancia) antes de divulgar.
+6. **Divulgacion responsable** (puerta en codigo): evento `disclosure`
+   con `channel, status` en draft|sent|acknowledged|cve-assigned|
+   published|no-finding; `cve-assigned` exige `cve` con formato
+   CVE-AAAA-NNNN; `embargo_until` ISO si hay embargo. Cierre success
+   exige alcance + findings con verdict + PoC independiente por
+   confirmado + disclosure en sent o posterior. Sin hallazgo: cierre
+   solo declarando `no-finding` con la cobertura buscada en el informe
+   final; nunca se inventa un fallo para cerrar.
+7. **Informe**: alcance, cobertura (que se miro y que no), hallazgo
+   condicion-criterio-causa-efecto-recomendacion, PoC, contacto y
+   fechas de divulgacion, CVE si se asigna. `snapshot --security` y
+   `report.security` son la fuente de verdad del estado.
+
+Severidad por impacto demostrado con prerrequisitos reales, no por la
+tecnica. Reportes de IA sin reproducir no se envian: la reproduccion
+independiente es la puerta, no un tramite.
 
 ## Modo DATOS / ML (breve)
 
@@ -734,6 +767,7 @@ para solapes reales (leccion triple: 191 -> 13 entregas).
 | `publish finding --meta {...}` / `verdict` | pipeline de auditoria |
 | `publish protocol --meta {question,threshold,decision}` | protocolo pre-registrado (investigar profundo) |
 | `publish placement --meta {url,channel,disclosure,status}` / `redemption --meta {delta|count,wave}` | registro maestro y canjes de campana; `snapshot --campaign` |
+| `publish security-scope/poc/disclosure --meta {...}` | modo seguridad: alcance autorizado, PoC segura independiente, divulgacion/CVE; `snapshot --security` |
 | `publish` (`--namespace`, `--expect-version`, `--supersedes`) | hechos, decisiones, contratos |
 | `reject` / `answer` | hallazgo falso fuera; responder pregunta enlazada |
 | `inbox [--digest]` / `ack` / `ack-all` / `wait` | buzon; ack solo important/critical |

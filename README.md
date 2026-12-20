@@ -4,7 +4,7 @@ Sistema para que varios agentes de IA programen como un equipo sin perder
 contexto: un núcleo común (pizarra de hechos con sincronización
 instantánea, memoria de proyecto, verificación automática, métricas) y
 modos según el tipo de trabajo — arreglar, crear, auditar, refactorizar,
-optimizar, investigar, desplegar, seguridad ofensiva, datos/ML y
+optimizar, investigar, desplegar, seguridad (buscar fallos, CVE, divulgacion responsable), datos/ML y
 campaña (distribución/referidos) — con nivel de ceremonia
 exprés/estándar/profundo.
 

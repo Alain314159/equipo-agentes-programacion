@@ -169,6 +169,20 @@ PARADA/ESCALADO: <cuando parar, aparcar o pedir decision, y a quien>
 SUPUESTOS: <cada supuesto asumido y como se invalida>
 ```
 
+**Perfil y skills por agente (opcional, aditivo).** Un agente del plan del
+lanzador puede llevar `perfil` (id de una biblioteca de perfiles con
+`manifiesto.json`: perfil -> archivo .md + skills) y/o `skills` (rutas
+extra). El plan puede fijar `perfiles_dir`; sin el, se usa
+`~/workspace/buscar-fallos-linux/agentes-seguridad` (perfiles de seguridad:
+superficie privilegiada, codigo C, historial CVE, fuzzing, verificador,
+PoC, divulgacion, coordinador). `validate` rechaza perfil inexistente,
+archivo de perfil ausente o ruta de skill inexistente; el brief generado
+inyecta perfil, skills a leer enteras, metodo y restricciones del perfil, y
+el rol en la pizarra queda como el perfil si no hay rol explicito. Sin
+`perfil`/`skills`, el plan y el brief se comportan como antes. Una skill en
+la biblioteca no mejora a un agente si su brief no se la mete: agente de
+seguridad sin perfil es agente generico, evitarlo en modo seguridad.
+
 Protocolo de ambiguedad, preguntar vs asumir. **Preguntar** (una
 pregunta, con opciones y recomendacion) si la respuesta cambia el
 entregable y es preferencia del usuario, o si el paso es irreversible,

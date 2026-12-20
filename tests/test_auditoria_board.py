@@ -968,8 +968,9 @@ class Ronda2BoardTest(H):
         self.assertFalse(ov("src/[!ab].py", "src/[ab].py"))
         self.assertTrue(ov("src/[!a].py", "src/[b].py"))
         self.assertFalse(ov("src/x[ab].py", "src/x[cd].py"))
-        self.assertFalse(ov("src/[^a].py", "src/[b].py"))
-        self.assertTrue(ov("src/[^a].py", "src/[a].py"))
+        # F7 (fix3-e03): [^a] niega como [!a], no es literal
+        self.assertTrue(ov("src/[^a].py", "src/[b].py"))
+        self.assertFalse(ov("src/[^a].py", "src/[a].py"))
         self.assertTrue(ov("src", "*/a.py"))
         self.assertTrue(ov("src", "**/a.py"))
         self.assertTrue(ov("src", "*/**"))

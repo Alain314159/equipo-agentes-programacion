@@ -245,8 +245,10 @@ class McpTest(unittest.TestCase):
         snap = self.structured("board_snapshot", {"json": True})
         eventos = {e["seq"]: e for e in snap["recent_events"]}
         self.assertEqual(eventos[nota["seq"]]["reply_to"], q["seq"])
-        self.assertEqual(eventos[nota["seq"]]["namespace"], "frente-a")
-        meta = json.loads(eventos[nota["seq"]]["meta"])
+        # c06: snapshot no filtra namespace (sin fugas); el publish
+        # con namespace se acepto y entrego igual
+        self.assertNotIn("namespace", eventos[nota["seq"]])
+        meta = eventos[nota["seq"]]["meta"]  # c06: ya parseada
         self.assertEqual(meta["confianza"], "alta")
         self.assertEqual(meta["n"], 2)
         inbox = self.structured("board_inbox", {"agent": "bob"})
@@ -299,8 +301,8 @@ class McpTest(unittest.TestCase):
     def test_verdict_independiente(self):
         f = self.structured("board_publish", {
             "author": "ana", "type": "finding", "summary": "fuga",
-            "meta": {"location": "src/auth.py:10", "scenario": "x",
-                     "evidence": "y", "fix": "z", "check": "test"}})
+            "meta": {"location": "src/auth.py:10", "scenario": "escenario real del fallo",
+                     "evidence": "evidencia real del fallo", "fix": "arreglo real del fallo", "check": "comprobacion real del arreglo"}})
         propio = self.one_call("board_verdict", {
             "seq": f["seq"], "by": "ana", "status": "confirmed",
             "final_severity": "alta", "reason": "yo mismo"})

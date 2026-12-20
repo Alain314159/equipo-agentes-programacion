@@ -180,7 +180,7 @@ class BoardTest(BoardBase, unittest.TestCase):
         self.board("task-status", "t1", "done", "--evidence", "tests ok")
 
     def test_done_requires_evidence(self):
-        self.board("task", "t1", "--title", "x")
+        self.board("task", "t1", "--title", "tarea de prueba")
         self.board("claim", "t1", "ana")
         self.board("task-status", "t1", "done", expect_ok=False)
 
@@ -190,7 +190,7 @@ class BoardTest(BoardBase, unittest.TestCase):
         self.board("claim", "t2", "ana", expect_ok=False)
         self.board("claim", "t1", "ana")
         self.board("claim", "t1", "beto", expect_ok=False)
-        self.board("task-status", "t1", "done", "--evidence", "ok")
+        self.board("task-status", "t1", "done", "--evidence", "hecho verificado")
         self.board("claim", "t2", "beto")
 
     def test_reservation_conflict(self):
@@ -276,7 +276,8 @@ class BoardV3Test(BoardBase, unittest.TestCase):
     def test_memory_between_jobs(self):
         mem = os.path.join(self.dir, "memoria.md")
         self.board("init", "--objective", "otro", "--memory", mem, "--mode", "arreglar",
-                   "--force-new")
+                   "--force-new", "--agent", "lider", "--reason",
+                   "siguiente trabajo con memoria")
         self.board("remember", "La ordenacion de carpeta vive en FolderSongSort")
         ctx = self.board("context", "ana")
         self.assertIn("FolderSongSort", ctx)
@@ -302,9 +303,9 @@ class TestAgentDoneStopsDeliveries(BoardBase, unittest.TestCase):
     def test_done_agent_receives_no_new_deliveries(self):
         self.board("agent", "a1", "--role", "impl", "--topics", "cola")
         self.board("agent", "a2", "--role", "impl", "--topics", "cola")
-        self.board("task", "t1", "--title", "t")
+        self.board("task", "t1", "--title", "tarea de prueba")
         self.board("claim", "t1", "a1")
-        self.board("task-status", "t1", "done", "--evidence", "ok")
+        self.board("task-status", "t1", "done", "--evidence", "hecho verificado")
         out = self.board("publish", "a2", "discovery", "nuevo",
                          "--severity", "important", "--topics", "cola")
         self.assertNotIn("a1", out["delivered_to"])
@@ -414,7 +415,7 @@ class BoardMejorasTest(BoardHarness, unittest.TestCase):
         self.board("publish", "ana", "discovery", "algo", "--topics", "db",
                    "--severity", "important")
         self.board("ack-all", "beto", "ajusto", "--include-important")
-        self.board("task-status", "t1", "done", "--evidence", "ok")
+        self.board("task-status", "t1", "done", "--evidence", "hecho verificado")
         rep = self.board("report")
         dump = json.dumps(rep, ensure_ascii=False)
         self.assertIn("t1", dump)
@@ -609,7 +610,7 @@ class BoardFixCoreTest(BoardHarness, unittest.TestCase):
 
 class BoardCostTest(BoardBase, unittest.TestCase):
     def test_cost_acumula_y_report(self):
-        self.board("task", "t1", "--title", "x")
+        self.board("task", "t1", "--title", "tarea de prueba")
         out = self.board("cost", "t1", "--input-tokens", "1000",
                          "--output-tokens", "200", "--usd", "0.01")
         self.assertEqual(out["gen_ai.usage.total_tokens"], 1200)
@@ -630,7 +631,7 @@ class BoardStuckTest(BoardBase, unittest.TestCase):
         return [a for a in out["actions"] if a["action"] == kind]
 
     def test_repetidos_casi_identicos(self):
-        self.board("task", "t1", "--title", "x")
+        self.board("task", "t1", "--title", "tarea de prueba")
         self.board("claim", "t1", "ana")
         for i in range(3):
             self.board("publish", "ana", "discovery",
@@ -646,7 +647,7 @@ class BoardStuckTest(BoardBase, unittest.TestCase):
         self.assertEqual(self.actions("stuck-repeated"), [])
 
     def test_running_sin_heartbeat(self):
-        self.board("task", "t1", "--title", "x")
+        self.board("task", "t1", "--title", "tarea de prueba")
         self.board("claim", "t1", "ana")
         self.assertEqual(self.actions("stuck-no-heartbeat"), [])
         import sqlite3
@@ -658,7 +659,7 @@ class BoardStuckTest(BoardBase, unittest.TestCase):
         self.assertEqual([g["task"] for g in got], ["t1"])
 
     def test_muchos_eventos_sin_cerrar(self):
-        self.board("task", "t1", "--title", "x")
+        self.board("task", "t1", "--title", "tarea de prueba")
         self.board("claim", "t1", "ana")
         for i in range(20):
             self.board("publish", "ana", "note", f"paso distinto numero {i} abc{i}")
@@ -684,11 +685,19 @@ class BoardMaxTest(BoardBase, unittest.TestCase):
 
     def test_init_mode_level_close_y_report(self):
         self.board("init", "--objective", "auditar", "--mode", "auditar",
-                   "--level", "profundo", "--force-new")
+                   "--level", "profundo", "--force-new", "--agent", "lider",
+                   "--reason", "nuevo frente de prueba")
         self.board("init", "--objective", "x", "--mode", "inventado",
                    expect_ok=False)
         self.board("init", "--objective", "auditar", "--mode", "auditar",
                    "--level", "profundo")
+        self.board("publish", "lider", "final-report", "informe",
+                   "--meta", self.meta(
+                       resultado="sin hallazgos tras revisar",
+                       evidencia="busqueda en todo el repo",
+                       pendiente="ninguno",
+                       coverage="cobertura completa de scripts y "
+                                "tests revisados a mano"))
         out = self.board("close", "--outcome", "success", "--reason", "ok",
                          "--cost-unknown-reason", "test sin coste",
                          "--errors-before", "5", "--errors-after", "1")
@@ -709,8 +718,8 @@ class BoardMaxTest(BoardBase, unittest.TestCase):
         self.assertEqual(ev["status"], "proposed")
         ev2 = self.board("publish", "beto", "finding", "CVE en lib",
                          "--confidence", "verified", "--meta", self.meta(
-                             location="lib@1.0", scenario="s", evidence="e",
-                             fix="f", check="c"))
+                             location="lib@1.0", scenario="escenario real del fallo", evidence="evidencia real del fallo",
+                             fix="arreglo real del fallo", check="comprobacion real del arreglo"))
         self.assertEqual(ev2["status"], "proposed")  # no autoverificado
         self.assertEqual(ev2["possible_duplicates"], [ev["seq"]])
 
@@ -796,7 +805,8 @@ class BoardMaxTest(BoardBase, unittest.TestCase):
 
     def test_measurement_attempt_delta_y_puerta_optimizar(self):
         self.board("init", "--objective", "rapido", "--mode", "optimizar",
-                   "--force-new")
+                   "--force-new", "--agent", "lider",
+                   "--reason", "nuevo frente de prueba")
         self.board("task", "t1", "--title", "optimizar arranque")
         self.board("claim", "t1", "ana")
         self.board("task-status", "t1", "done", "--evidence", "creo que va",
@@ -853,7 +863,8 @@ class BoardMaxTest(BoardBase, unittest.TestCase):
                    self.meta(scope="deploy-prod", hash="abc1234",
                               expires="2000-01-01T00:00:00+00:00"))
         acts = [x["action"] for x in self.board("next-actions")["actions"]]
-        self.assertNotIn("approval-pendiente", acts)
+        # caducada no salda la request: sigue pendiente
+        self.assertIn("approval-pendiente", acts)
         self.assertIn("approval-caducada", acts)
         self.board("publish", "ana", "incident", "caida", "--meta",
                    self.meta(state="open", incident_id="inc1"))
@@ -874,7 +885,7 @@ class BoardMaxTest(BoardBase, unittest.TestCase):
         self.board("task", "padre", "--title", "principal")
         self.board("task", "hija", "--title", "sub", "--parent", "padre",
                    "--meta", self.meta(zone="ui"))
-        self.board("task", "huerfana", "--title", "x", "--parent", "nope",
+        self.board("task", "huerfana", "--title", "tarea de prueba", "--parent", "nope",
                    expect_ok=False)
         self.board("claim", "hija", "ana")
         self.board("task-status", "hija", "review", "--evidence", "v1")
@@ -891,8 +902,8 @@ class BoardMaxTest(BoardBase, unittest.TestCase):
         self.assertEqual(json.loads(hija["meta"])["zone"], "ui")
 
     def test_reservations_task_ttl_release(self):
-        self.board("task", "t1", "--title", "x")
-        self.board("task", "t2", "--title", "y")
+        self.board("task", "t1", "--title", "tarea de prueba")
+        self.board("task", "t2", "--title", "tarea y")
         # reserve --task exige tarea viva del propio agente (c04)
         self.board("claim", "t1", "ana")
         self.board("claim", "t2", "ana")
@@ -914,13 +925,14 @@ class BoardMaxTest(BoardBase, unittest.TestCase):
         self.board("reserve", "beto", "--files", "src/db/api.kt")
 
     def test_usage_proveedores_y_coste_por_exito(self):
-        self.board("init", "--objective", "x", "--mode", "crear", "--force-new")
+        self.board("init", "--objective", "x", "--mode", "crear", "--force-new", "--agent", "lider",
+                   "--reason", "nuevo frente de prueba")
         self.board("agent", "gemini", "--role", "externo")
         self.board("publish", "lider", "phase0", "fase 0", "--meta",
                    self.meta(scope="crear cosa nueva", decision="propio",
                              kind="hibrido", options=["propio", "comprar"],
                              reuse=["base"]))
-        self.board("task", "t1", "--title", "x")
+        self.board("task", "t1", "--title", "tarea de prueba")
         self.board("claim", "t1", "ana")
         self.board("cost", "t1", "--input-tokens", "1000",
                    "--output-tokens", "200", "--provider", "claude",
@@ -928,7 +940,7 @@ class BoardMaxTest(BoardBase, unittest.TestCase):
         self.board("cost", "-", "--input-tokens", "5000",
                    "--output-tokens", "500", "--provider", "gemini",
                    "--agent", "gemini", "--phase", "mapa")
-        self.board("task-status", "t1", "done", "--evidence", "ok")
+        self.board("task-status", "t1", "done", "--evidence", "hecho verificado")
         self.board("close", "--outcome", "success")
         rep = self.board("report")
         self.assertEqual(rep["tokens_by_provider"]["claude"]["total_tokens"],
@@ -947,7 +959,7 @@ class BoardMaxTest(BoardBase, unittest.TestCase):
         self.assertIn("valor-meta", ctx)
 
     def test_impuesto_coordinacion(self):
-        self.board("task", "t1", "--title", "x")
+        self.board("task", "t1", "--title", "tarea de prueba")
         for i in range(10):
             self.board("publish", "lider", "note", f"aviso distinto {i}",
                        "--topics", "ui,db", "--severity", "important")
@@ -976,8 +988,8 @@ class BoardAtaqueTest(BoardHarness, unittest.TestCase):
         return json.dumps(kw)
 
     def finding(self, author="ana", summary="fallo grave", **extra):
-        m = dict(location="a.py:1", scenario="s", evidence="e", fix="f",
-                 check="c")
+        m = dict(location="a.py:1", scenario="escenario real del fallo", evidence="evidencia real del fallo", fix="arreglo real del fallo",
+                 check="comprobacion real del arreglo")
         m.update(extra)
         return self.board("publish", author, "finding", summary,
                           "--severity", "important", "--topics", "ui",
@@ -995,12 +1007,12 @@ class BoardAtaqueTest(BoardHarness, unittest.TestCase):
         self.board("publish", "ana", "note", "x", "--to", "fantasma",
                    expect_ok=False)
         self.board("claim", "nope", "ana", expect_ok=False)
-        self.board("task", "t1", "--title", "x")
+        self.board("task", "t1", "--title", "tarea de prueba")
         self.board("claim", "t1", "fantasma", expect_ok=False)
-        self.board("task", "t2", "--title", "x", "--depends", "futura",
+        self.board("task", "t2", "--title", "tarea de prueba", "--depends", "futura",
                    expect_ok=False)
-        self.board("task", "t2", "--title", "x", "--depends", "t1")
-        self.board("task", "t1", "--title", "x", "--depends", "t2",
+        self.board("task", "t2", "--title", "tarea de prueba", "--depends", "t1")
+        self.board("task", "t1", "--title", "tarea de prueba", "--depends", "t2",
                    expect_ok=False)  # ciclo
         self.board("reserve", "fantasma", "--files", "src/*",
                    expect_ok=False)
@@ -1066,8 +1078,8 @@ class BoardAtaqueTest(BoardHarness, unittest.TestCase):
     def test_verdict_registrado_meta_reservada_e_historial(self):
         ev = self.board("publish", "ana", "finding", "con meta trucada",
                         "--meta", self.meta(
-                            location="a.py:1", scenario="s", evidence="e",
-                            fix="f", check="c", verdict="confirmed",
+                            location="a.py:1", scenario="escenario real del fallo", evidence="evidencia real del fallo",
+                            fix="arreglo real del fallo", check="comprobacion real del arreglo", verdict="confirmed",
                             verifier="ana", final_severity="critica"))
         self.assertEqual(ev["status"], "proposed")
         self.assertNotIn("verdict", ev["meta"])
@@ -1101,7 +1113,7 @@ class BoardAtaqueTest(BoardHarness, unittest.TestCase):
 
     # #26/#28 done con dueno, token y test-result estructurado
     def test_done_exige_by_token_y_test_result(self):
-        self.board("task", "t1", "--title", "x")
+        self.board("task", "t1", "--title", "tarea de prueba")
         claim = self.board("claim", "t1", "ana")
         self.raw("task-status", "t1", "done", "--evidence", "tests ok",
                  expect_ok=False)  # sin --by
@@ -1141,7 +1153,7 @@ class BoardAtaqueTest(BoardHarness, unittest.TestCase):
     # #13 zombie tras reclaim, heartbeat caducada, reservas liberadas
     def test_zombie_no_cierra_tras_reclaim(self):
         import sqlite3
-        self.board("task", "t1", "--title", "x", "--files", "src/ui/*")
+        self.board("task", "t1", "--title", "tarea de prueba", "--files", "src/ui/*")
         claim = self.board("claim", "t1", "ana")
         self.board("reserve", "ana", "--files", "src/ui/*", "--task", "t1")
         con = sqlite3.connect(self.db)
@@ -1171,31 +1183,33 @@ class BoardAtaqueTest(BoardHarness, unittest.TestCase):
     # #6 paridad no evadible
     def test_paridad_refactorizar_no_evadible(self):
         self.board("init", "--objective", "refactor",
-                   "--mode", "refactorizar", "--force-new")
-        self.board("task", "sinzona", "--title", "x")
+                   "--mode", "refactorizar", "--force-new", "--agent", "lider",
+                   "--reason", "nuevo frente de prueba")
+        self.board("task", "sinzona", "--title", "tarea de prueba")
         self.board("claim", "sinzona", "ana")
-        self.board("task-status", "sinzona", "done", "--evidence", "ok",
+        self.board("task-status", "sinzona", "done", "--evidence", "hecho verificado",
                    expect_ok=False)
-        self.board("task", "z1", "--title", "x", "--meta",
+        self.board("task", "z1", "--title", "tarea de prueba", "--meta",
                    self.meta(zone="a"))
         self.board("claim", "z1", "ana")
-        self.board("task-status", "z1", "done", "--evidence", "ok",
+        self.board("task-status", "z1", "done", "--evidence", "hecho verificado",
                    expect_ok=False)  # sin parity-result
         self.board("publish", "ana", "parity-result", "roja", "--meta",
                    self.meta(zone="a", green=False, old_remaining=0))
-        self.board("task-status", "z1", "done", "--evidence", "ok",
+        self.board("task-status", "z1", "done", "--evidence", "hecho verificado",
                    expect_ok=False)  # en rojo aunque old=0
         self.board("publish", "ana", "parity-result", "verde", "--meta",
                    self.meta(zone="a", green=True, old_remaining=0,
                              command="pytest -q"))
-        self.board("task-status", "z1", "done", "--evidence", "ok")
+        self.board("task-status", "z1", "done", "--evidence", "hecho verificado")
         acts = [x["action"] for x in self.board("next-actions")["actions"]]
         self.assertIn("tarea-sin-zona-paridad", acts)
 
     # #9/#15/#22 tipos nuevos y puertas crear/auditar
     def test_phase0_contract_integration_y_puertas(self):
         self.board("init", "--objective", "nuevo", "--mode", "crear",
-                   "--force-new")
+                   "--force-new", "--agent", "lider",
+                   "--reason", "nuevo frente de prueba")
         self.board("task", "t1", "--title", "implementar")
         self.board("claim", "t1", "ana", expect_ok=False)  # sin phase0
         self.board("publish", "ana", "phase0", "mal", "--meta",
@@ -1219,18 +1233,19 @@ class BoardAtaqueTest(BoardHarness, unittest.TestCase):
 
     def test_close_auditar_con_pending_bloquea_success(self):
         self.board("init", "--objective", "auditar", "--mode", "auditar",
-                   "--force-new")
+                   "--force-new", "--agent", "lider",
+                   "--reason", "nuevo frente de prueba")
         self.finding()
         self.board("close", "--outcome", "success", expect_ok=False)
         out = self.board("close", "--outcome", "abandoned",
-                         "--reason", "sin tiempo")
+                         "--reason", "sin tiempo", "--agent", "lider")
         self.assertEqual(out["outcome"], "abandoned")
         self.board("close", "--outcome", "success",
                    expect_ok=False)  # re-cerrar sin --force
 
     # #19 reservas solape/TTL/renovacion/visibilidad
     def test_reservas_solape_ttl_y_heartbeat(self):
-        self.board("task", "t1", "--title", "x")
+        self.board("task", "t1", "--title", "tarea de prueba")
         claim = self.board("claim", "t1", "ana")
         r = self.board("reserve", "ana", "--files", "src/ui/*",
                        "--task", "t1")
@@ -1261,7 +1276,7 @@ class BoardAtaqueTest(BoardHarness, unittest.TestCase):
         self.assertIsNone(rep["tokens_by_provider"])
         self.assertIsNone(rep["cost_per_success"])
         a = self.finding(summary="confirmado")
-        self.finding(summary="pendiente", location="b.py:2")
+        self.finding(summary="pendiente de verdict", location="b.py:2")
         self.board("verdict", str(a["seq"]), "--by", "lider",
                    "--status", "confirmed", "--final-severity", "alta",
                    "--reason", "reproducido", "--evidence", "reproducido")
@@ -1279,7 +1294,8 @@ class BoardAtaqueTest(BoardHarness, unittest.TestCase):
     def test_init_exige_modo_y_registra_nivel(self):
         self.raw("init", "--objective", "sin modo", expect_ok=False)
         out = self.board("init", "--objective", "con modo",
-                         "--mode", "investigar", "--force-new")
+                         "--mode", "investigar", "--force-new", "--agent", "lider",
+                   "--reason", "nuevo frente de prueba")
         self.assertEqual(out["level"], "estandar")
         self.assertTrue(out["run_id"])
         self.board("close", "--outcome", "success",

@@ -34,6 +34,7 @@ para solapes reales (leccion triple: 191 -> 13 entregas).
 | `reserve/release` | dueno unico por zona |
 | `heartbeat` / `reclaim` / `next-actions` | alquiler, agentes caidos, que pide accion |
 | `snapshot` / `watch` / `report` / `cost` | estado, vigilancia, metricas y coste |
+| `cost <tarea\|-> --idempotency-key K [--force]` / `close --input-tokens ...` | `cost` registra un **incremento** (reintento seguro con la misma clave; `--force` para un gasto legitimo identico); `close` declara el **total** del run |
 | `serve --socket` / `--socket` / `batch` | muchos agentes sin arranque por comando |
 | `remember` | leccion a memoria del proyecto |
 | `scripts/board_mcp.py` (MCP stdio) | paridad casi completa con el CLI (`board_<comando>`); excluidos `serve`/`batch`/`watch` (daemon/streaming, no peticion-respuesta) |

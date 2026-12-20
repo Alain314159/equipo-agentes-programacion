@@ -71,14 +71,15 @@ class CosteIdempotenteTest(C04Base):
             self.totals()["gen_ai.usage.input_tokens"], 200)
 
     def test_close_total_delta_y_recierre_sustituye(self):
-        self.ok("task", "t1", "--title", "x")
+        self.ok("task", "t1", "--title", "tarea uno")
         self.ok("claim", "t1", "ana")
         self.ok("cost", "t1", "--agent", "ana", "--input-tokens", "60",
                 "--provider", "gemini")
         # total declarado 100: solo delta 40, provider claude no se
         # suprime por igualdad con el coste gemini previo
         self.ok("close", "--outcome", "failed", "--reason",
-                "fallo real comprobado", "--input-tokens", "100")
+                "fallo real comprobado", "--input-tokens", "100",
+                "--agent", "lider")
         self.assertEqual(
             self.totals()["gen_ai.usage.input_tokens"], 100)
         # re-cierre identico anonimo: no duplica
@@ -143,7 +144,7 @@ class CosteIdempotenteTest(C04Base):
             board.MAX_TOTAL_TOKENS)
 
     def test_dueno_done_no_atribuye(self):
-        self.ok("task", "t1", "--title", "x")
+        self.ok("task", "t1", "--title", "tarea uno")
         self.ok("claim", "t1", "ana")
         self.ok("agent-status", "ana", "done")
         r = self.ok("cost", "t1", "--input-tokens", "60")
@@ -153,8 +154,8 @@ class CosteIdempotenteTest(C04Base):
 
 class DoneFacilTest(C04Base):
     def test_task_done_marca_agente_y_alias(self):
-        self.ok("task", "t1", "--title", "x")
-        self.ok("task", "t2", "--title", "y")
+        self.ok("task", "t1", "--title", "tarea uno")
+        self.ok("task", "t2", "--title", "tarea dos")
         c1 = self.ok("claim", "t1", "ana")
         c2 = self.ok("claim", "t2", "ana")
         r = self.ok("task-status", "t1", "done", "--by", "ana",
@@ -173,7 +174,7 @@ class DoneFacilTest(C04Base):
                  "--status", "done")
 
     def test_ultima_tarea_done_sin_paso_manual(self):
-        self.ok("task", "t1", "--title", "x")
+        self.ok("task", "t1", "--title", "tarea uno")
         c = self.ok("claim", "t1", "ana")
         r = self.ok("task-status", "t1", "done", "--by", "ana",
                     "--lease-token", c["lease_token"],
@@ -186,8 +187,8 @@ class DoneFacilTest(C04Base):
 
 class ReservaTest(C04Base):
     def test_task_dueno_estado_y_no_mover(self):
-        self.ok("task", "t1", "--title", "x")
-        self.ok("task", "t2", "--title", "y")
+        self.ok("task", "t1", "--title", "tarea uno")
+        self.ok("task", "t2", "--title", "tarea dos")
         # sin claim / ajena: rechazado con pista
         self.bad("reserve", "ana", "--files", "src/a.py",
                  "--task", "t1")

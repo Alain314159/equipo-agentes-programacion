@@ -216,7 +216,7 @@ TOOLS = [
      "inputSchema": _schema({
          "objective": _REQ_STR, "repo": _STR, "acceptance": _STR,
          "memory": _STR, "mode": _enum(MODES), "level": _enum(LEVELS),
-         "force_new": _BOOL},
+         "force_new": _BOOL, "agent": _STR, "reason": _STR},
          ["objective", "mode"])},
     {"name": "board_agent",
      "description": "Registra/actualiza un agente y sus suscripciones "
@@ -224,14 +224,15 @@ TOOLS = [
      "inputSchema": _schema({
          "name": _REQ_STR, "role": _REQ_STR, "topics": _CSV, "files": _CSV,
          "status": _enum(AGENT_STATUSES),
-         "clear_topics": _BOOL, "clear_files": _BOOL},
+         "clear_topics": _BOOL, "clear_files": _BOOL, "by": _STR},
          ["name", "role"])},
     {"name": "board_agent_status",
      "description": "Cambia el estado de un agente (planned, active o "
                     "done); active le entrega los avisos previos que "
                     "le tocan.",
      "inputSchema": _schema({
-         "name": _REQ_STR, "status": _enum(AGENT_STATUSES_ALL)},
+         "name": _REQ_STR, "status": _enum(AGENT_STATUSES_ALL),
+         "by": _STR},
          ["name", "status"])},
     {"name": "board_publish",
      "description": "Publica un evento en la pizarra y lo entrega al "
@@ -285,7 +286,8 @@ TOOLS = [
     {"name": "board_claim",
      "description": "Un agente reclama una tarea (respeta dependencias "
                     "y lease del dueno actual).",
-     "inputSchema": _schema({"task": _REQ_STR, "agent": _REQ_STR},
+     "inputSchema": _schema({"task": _REQ_STR, "agent": _REQ_STR,
+                             "lease_token": _STR},
                             ["task", "agent"])},
     {"name": "board_task_status",
      "description": "Cambia el estado de una tarea; done exige evidencia "
@@ -334,7 +336,7 @@ TOOLS = [
     {"name": "board_reclaim",
      "description": "Lista tareas running con lease caducado y, si se "
                     "pasa by, las reclama para ese agente.",
-     "inputSchema": _schema({"by": _STR})},
+     "inputSchema": _schema({"by": _STR, "task": _STR})},
     {"name": "board_context",
      "description": "Paquete de contexto minimo para un agente "
                     "(objetivo, tarea, decisiones, buzon; delta=true "
@@ -358,7 +360,8 @@ TOOLS = [
     {"name": "board_remember",
      "description": "Anota una linea en la memoria persistente del run "
                     "(ruta de init --memory, o path si se pasa).",
-     "inputSchema": _schema({"text": _REQ_STR, "path": _STR}, ["text"])},
+     "inputSchema": _schema({"text": _REQ_STR, "path": _STR,
+                             "by": _STR}, ["text"])},
     {"name": "board_wait",
      "description": "Espera bloqueando hasta que el agente tenga avisos "
                     "sin confirmar (important/critical; include_info "
@@ -372,15 +375,18 @@ TOOLS = [
          "include_info": _BOOL},
          ["agent"])},
     {"name": "board_cost",
-     "description": "Registra coste (tokens/USD) de una tarea, o del run "
-                    "si task es '-' o 'none'. provider/agent/model/phase "
-                    "opcionales (por defecto: claude, dueno de la tarea, "
-                    "modo vigente).",
+     "description": "Registra un INCREMENTO de coste (tokens/USD) de "
+                    "una tarea, o del run si task es '-' o 'none' "
+                    "(close declara el total). idempotency_key hace el "
+                    "reintento seguro; force registra un gasto legitimo "
+                    "identico a otro reciente. provider/agent/model/"
+                    "phase opcionales (por defecto: claude, dueno de la "
+                    "tarea, modo vigente).",
      "inputSchema": _schema({
          "task": _REQ_STR, "input_tokens": _TOKENS,
          "output_tokens": _TOKENS, "usd": _USD,
          "provider": _STR, "agent": _STR, "model": _STR,
-         "phase": _STR},
+         "phase": _STR, "idempotency_key": _STR, "force": _BOOL},
          ["task"])},
     {"name": "board_report",
      "description": "Informe del run: tiempos, tokens/coste por "
@@ -852,7 +858,8 @@ def call_tool(db, name, args, inflight=None):
         return board_backup(db, t, args, inflight=inflight)
     if t == "board_init":
         _check_args(t, args, ("objective", "repo", "acceptance", "memory",
-                              "mode", "level", "force_new"))
+                              "mode", "level", "force_new", "agent",
+                              "reason"))
         argv = ["init"]
         _add(argv, "--objective", _req_str(t, args, "objective"))
         _add(argv, "--repo", _opt_str(t, args, "repo"))
@@ -862,9 +869,12 @@ def call_tool(db, name, args, inflight=None):
         if _opt_bool(t, args, "force_new"):
             argv.append("--force-new")
         _add(argv, "--mode", _req_enum(t, args, "mode", MODES))
+        _add(argv, "--agent", _opt_str(t, args, "agent"))
+        _add(argv, "--reason", _opt_str(t, args, "reason"))
     elif t == "board_agent":
         _check_args(t, args, ("name", "role", "topics", "files",
-                              "status", "clear_topics", "clear_files"))
+                              "status", "clear_topics", "clear_files",
+                              "by"))
         argv = ["agent"]
         _add(argv, "--role", _req_str(t, args, "role"))
         _add(argv, "--topics", _opt_csv(t, args, "topics"))
@@ -875,11 +885,14 @@ def call_tool(db, name, args, inflight=None):
             argv.append("--clear-topics")
         if _opt_bool(t, args, "clear_files"):
             argv.append("--clear-files")
+        _add(argv, "--by", _opt_str(t, args, "by"))
         _pos(argv, _req_str(t, args, "name"))
     elif t == "board_agent_status":
-        _check_args(t, args, ("name", "status"))
-        argv = _pos(["agent-status"], _req_str(t, args, "name"),
-                    _req_enum(t, args, "status", AGENT_STATUSES_ALL))
+        _check_args(t, args, ("name", "status", "by"))
+        argv = ["agent-status"]
+        _add(argv, "--by", _opt_str(t, args, "by"))
+        _pos(argv, _req_str(t, args, "name"),
+             _req_enum(t, args, "status", AGENT_STATUSES_ALL))
     elif t == "board_publish":
         _check_args(t, args, ("author", "type", "summary", "severity",
                               "confidence", "detail", "evidence", "topics",
@@ -940,9 +953,11 @@ def call_tool(db, name, args, inflight=None):
         _add(argv, "--lease-token", _opt_str(t, args, "lease_token"))
         _pos(argv, _req_str(t, args, "id"))
     elif t == "board_claim":
-        _check_args(t, args, ("task", "agent"))
-        argv = _pos(["claim"], _req_str(t, args, "task"),
-                    _req_str(t, args, "agent"))
+        _check_args(t, args, ("task", "agent", "lease_token"))
+        argv = ["claim"]
+        _add(argv, "--lease-token", _opt_str(t, args, "lease_token"))
+        _pos(argv, _req_str(t, args, "task"),
+             _req_str(t, args, "agent"))
     elif t == "board_task_status":
         _check_args(t, args, ("task", "status", "evidence", "result",
                               "by", "lease_token"))
@@ -1001,9 +1016,10 @@ def call_tool(db, name, args, inflight=None):
         _add(argv, "--task", _opt_str(t, args, "task"))
         _pos(argv, _req_str(t, args, "agent"))
     elif t == "board_reclaim":
-        _check_args(t, args, ("by",))
+        _check_args(t, args, ("by", "task"))
         argv = ["reclaim"]
         _add(argv, "--by", _opt_str(t, args, "by"))
+        _add(argv, "--task", _opt_str(t, args, "task"))
     elif t == "board_context":
         _check_args(t, args, ("agent", "task", "delta", "namespace"))
         argv = ["context"]
@@ -1025,9 +1041,10 @@ def call_tool(db, name, args, inflight=None):
         _check_args(t, args, ())
         argv = ["next-actions"]
     elif t == "board_remember":
-        _check_args(t, args, ("text", "path"))
+        _check_args(t, args, ("text", "path", "by"))
         argv = ["remember"]
         _add(argv, "--path", _opt_str(t, args, "path"))
+        _add(argv, "--by", _opt_str(t, args, "by"))
         _pos(argv, _req_str(t, args, "text"))
     elif t == "board_wait":
         _check_args(t, args, ("agent", "seconds", "since",
@@ -1045,7 +1062,7 @@ def call_tool(db, name, args, inflight=None):
     elif t == "board_cost":
         _check_args(t, args, ("task", "input_tokens", "output_tokens",
                               "usd", "provider", "agent", "model",
-                              "phase"))
+                              "phase", "idempotency_key", "force"))
         argv = ["cost"]
         _add(argv, "--input-tokens",
              _opt_int(t, args, "input_tokens", 0, MAX_TOKENS))
@@ -1056,6 +1073,10 @@ def call_tool(db, name, args, inflight=None):
         _add(argv, "--agent", _opt_str(t, args, "agent"))
         _add(argv, "--model", _opt_str(t, args, "model"))
         _add(argv, "--phase", _opt_str(t, args, "phase"))
+        _add(argv, "--idempotency-key",
+             _opt_str(t, args, "idempotency_key"))
+        if _opt_bool(t, args, "force"):
+            argv.append("--force")
         _pos(argv, _req_str(t, args, "task"))
     elif t == "board_report":
         _check_args(t, args, ())

@@ -54,9 +54,12 @@ class H(unittest.TestCase):
         self.ok("agent", "ana", "--role", "impl", "--topics", "ui")
         self.ok("agent", "beto", "--role", "impl", "--topics", "db")
 
-    def finding(self, author="ana", summary="fallo x", **extra):
-        m = dict(location="src/x.py:10", scenario="s", evidence="e",
-                 fix="f", check="c")
+    def finding(self, author="ana", summary="fallo real", **extra):
+        m = dict(location="src/x.py:10",
+                 scenario="escenario real del fallo",
+                 evidence="evidencia real del fallo",
+                 fix="arreglo real del fallo",
+                 check="comprobacion real del arreglo")
         m.update(extra)
         return self.ok("publish", author, "finding", summary,
                        "--meta", self.meta(**m))
@@ -176,8 +179,10 @@ class AckVerdictTest(H):
         ev = self.ok("publish", "ana", "finding", "fallo grave",
                      "--severity", "important", "--to", "beto",
                      "--meta", self.meta(
-                         location="src/x.py:10", scenario="s",
-                         evidence="e", fix="f", check="c"))
+                         location="src/x.py:10", scenario="escenario real del fallo",
+                         evidence="evidencia real del fallo",
+                         fix="arreglo real del fallo",
+                         check="comprobacion real del arreglo"))
         self.ok("ack", "beto", str(ev["seq"]), "bloqueado")
         self.ok("verdict", str(ev["seq"]), "--by", "vera",
                  "--status", "rejected", "--final-severity", "baja",
@@ -198,11 +203,14 @@ class AckVerdictTest(H):
         self.ok("verdict", str(ev["seq"]), "--by", "beto",
                  "--status", "rejected", "--final-severity", "baja",
                  "--reason", "no reproduce", "--evidence", "repro 0/3")
-        m = self.meta(location="src/x.py:10", scenario="s",
-                      evidence="e", fix="f", check="c")
+        m = self.meta(location="src/x.py:10",
+                      scenario="escenario real del fallo",
+                      evidence="evidencia real del fallo",
+                      fix="arreglo real del fallo",
+                      check="comprobacion real del arreglo")
         # tercero identico, autor y lider: ninguno por supersedes
         for autor in ("caro", "ana", "lider"):
-            self.bad("publish", autor, "finding", "fallo x",
+            self.bad("publish", autor, "finding", "fallo real",
                      "--supersedes", str(ev["seq"]), "--meta", m)
         # note rechazada tampoco
         nota = self.ok("publish", "ana", "note", "nota retirada")
@@ -217,20 +225,23 @@ class AckVerdictTest(H):
         ev = self.ok("publish", "ana", "finding", "fallo sí auth",
                      "--meta", self.meta(
                          location="src/niño.py:10",
-                         scenario="sí exploitable", evidence="e",
-                         fix="f", check="c"))
+                         scenario="sí exploitable", evidence="evidencia real",
+                         fix="arreglo real",
+                         check="comprobacion real"))
         self.bad("publish", "caro", "finding", "fallo si auth",
                  "--supersedes", str(ev["seq"]),
                  "--meta", self.meta(
                      location="src/nino.py:10",
-                     scenario="si exploitable", evidence="e",
-                     fix="f", check="c"))
+                     scenario="si exploitable",
+                     evidence="evidencia real", fix="arreglo real",
+                     check="comprobacion real"))
         self.ok("publish", "caro", "finding", "fallo sí auth",
                 "--supersedes", str(ev["seq"]),
                 "--meta", self.meta(
                     location="src/niño.py:10",
-                    scenario="sí exploitable", evidence="e",
-                    fix="f", check="c"))
+                    scenario="sí exploitable",
+                    evidence="evidencia real", fix="arreglo real",
+                    check="comprobacion real"))
 
 
 class FanoutToctouTest(H):
@@ -305,7 +316,7 @@ class FanoutToctouTest(H):
 class LeaseHeartbeatReclaimWatchTest(H):
     def test_lease_token_no_se_revela_por_nombre(self):
         self.init(); self.agents()
-        self.ok("task", "t1", "--title", "x")
+        self.ok("task", "t1", "--title", "tarea uno")
         claim = self.ok("claim", "t1", "ana")
         token = claim["lease_token"]
         # re-claim sin token: falla y no contiene el token
@@ -322,7 +333,7 @@ class LeaseHeartbeatReclaimWatchTest(H):
     def test_heartbeat_alcance_run_y_reservas(self):
         self.init(); self.agents()
         for tid in ("t1", "t2"):
-            self.ok("task", tid, "--title", tid)
+            self.ok("task", tid, "--title", "tarea " + tid)
         c1 = self.ok("claim", "t1", "ana")
         self.ok("claim", "t2", "ana")
         self.ok("reserve", "ana", "--files", "src/a.py",
@@ -350,7 +361,8 @@ class LeaseHeartbeatReclaimWatchTest(H):
         self.assertIn("warning", hb)
         # otro run: token de tarea del run anterior no renueva
         self.ok("init", "--objective", "nuevo", "--mode", "arreglar",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "run nuevo de prueba")
         self.bad("heartbeat", "ana", "--task", "t2",
                  "--token", c1["lease_token"])
 
@@ -398,7 +410,8 @@ class LeaseHeartbeatReclaimWatchTest(H):
         th.start()
         time.sleep(0.4)
         self.ok("init", "--objective", "nuevo", "--mode", "arreglar",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "run nuevo de prueba")
         self.ok("agent", "ana", "--role", "impl")
         self.ok("publish", "ana", "note", "run2")
         th.join(timeout=10)

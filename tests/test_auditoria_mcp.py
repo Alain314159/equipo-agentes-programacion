@@ -247,7 +247,8 @@ class AuditoriaMcpTest(unittest.TestCase):
             "author": "ana", "type": "integration",
             "summary": "integracion",
             "meta": {"branch": "main", "sha": "abc1234",
-                     "state": "pending"}}, db=db)
+                     "state": "merged", "merged_sha": "abc1234"}},
+            db=db)
         coste = self.structured("board_cost", {
             "task": "-", "input_tokens": 100, "output_tokens": 50,
             "usd": 0.25, "provider": "gemini", "agent": "ana",
@@ -284,8 +285,11 @@ class AuditoriaMcpTest(unittest.TestCase):
 
         f = self.structured("board_publish", {
             "author": "ana", "type": "finding", "summary": "fuga?",
-            "meta": {"location": "x.py:1", "scenario": "s",
-                     "evidence": "e", "fix": "f", "check": "c"}})
+            "meta": {"location": "x.py:1",
+                     "scenario": "escenario real del fallo",
+                     "evidence": "evidencia real del fallo",
+                     "fix": "arreglo real del fallo",
+                     "check": "comprobacion real del arreglo"}})
         rechazo = self.structured("board_reject", {
             "seq": f["seq"], "by": "bob", "reason": "no reproduce",
             "evidence": "corrido sin fallo"})
@@ -321,9 +325,12 @@ class AuditoriaMcpTest(unittest.TestCase):
         self.assertNotIn(aviso["seq"],
                          [i["event_seq"] for i in inbox["items"]])
 
+        self.structured("board_agent",
+                        {"name": "lider", "role": "lider"})
         nuevo = self.structured("board_init", {
             "objective": "otro run", "mode": "arreglar",
-            "force_new": True})
+            "force_new": True, "agent": "lider",
+            "reason": "siguiente run de prueba"})
         self.assertTrue(nuevo["ok"])
 
     def test_close_provider_usd_errors_force(self):
@@ -351,7 +358,8 @@ class AuditoriaMcpTest(unittest.TestCase):
                              {"outcome": "failed", "reason": "x"})
         self.assertTrue(otra["result"]["isError"])
         recierre = self.structured("board_close", {
-            "outcome": "failed", "reason": "correccion", "force": True})
+            "outcome": "failed", "reason": "correccion del cierre",
+            "force": True, "agent": "lider"})
         self.assertEqual(recierre["outcome"], "failed")
 
     # --- 133: inyeccion de argumentos y tipos --------------------------

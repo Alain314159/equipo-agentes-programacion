@@ -106,7 +106,8 @@ class CampanaTest(Harness):
         self.assertEqual([a["action"] for a in self.actions()],
                          ["campana-sin-placements"])
         self.board("init", "--objective", "otra", "--mode", "investigar",
-                   "--force-new")
+                   "--force-new", "--agent", "lider",
+                   "--reason", "nuevo frente de prueba")
         self.board("publish", "lider", "mode-change", "a campana", "--meta",
                    self.meta(**{"from": "investigar",
                                 "to": "campana/estandar",

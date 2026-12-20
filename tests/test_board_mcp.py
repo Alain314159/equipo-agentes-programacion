@@ -53,7 +53,7 @@ class McpTest(unittest.TestCase):
                       "--topics", "auth")):
             r = subprocess.run(
                 [sys.executable, BOARD, "--db", cls.template, *argv],
-                capture_output=True, text=True)
+                capture_output=True, text=True, timeout=60)
             assert r.returncode == 0, r.stdout + r.stderr
 
     def setUp(self):
@@ -63,7 +63,7 @@ class McpTest(unittest.TestCase):
 
     def board(self, *argv):
         r = subprocess.run([sys.executable, BOARD, "--db", self.db, *argv],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r.stdout
 

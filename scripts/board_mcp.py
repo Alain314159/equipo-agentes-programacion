@@ -2,36 +2,54 @@
 """Adaptador MCP (stdio, JSON-RPC 2.0) de la pizarra del equipo.
 
 Sin dependencias. Implementa initialize (con negociacion de version),
-ping, tools/list y tools/call delegando en board.py (mismo directorio)
-como subproceso, salvo board_backup, que usa la API de backup de sqlite3
-(board.py no tiene comando de backup).
+ping, tools/list y tools/call delegando SIEMPRE en board.py (mismo
+directorio) como subproceso, incluido board_backup (CLI backup: puerta
+de integridad, VACUUM INTO temporal atomico y sha256; el MCP no replica
+esa logica).
+
+Paridad CLI-MCP: cada subcomando de board.py tiene su herramienta
+board_<comando> con todos sus parametros, salvo exclusiones deliberadas
+(EXCLUDED_CLI_COMMANDS): serve/batch/watch son daemon/streaming, no
+peticion-respuesta, y no encajan en tools/call. Los enums (tipos de
+evento, modos, estados...) se derivan de board.py parseando su AST sin
+ejecutarlo; si eso falla se usa una copia completa de reserva.
 
 Uso: board_mcp.py --db <ruta-board.db>
 Transporte: mensajes JSON-RPC 2.0 delimitados por salto de linea en
 stdin/stdout (transporte stdio de MCP). Los logs van a stderr.
 
 Validacion de protocolo (ningun mensaje tumba el servidor):
-- linea que no es JSON -> error -32700 (id null).
+- linea que no es JSON, no es UTF-8, o trae NaN/Infinity (literales o
+  por desbordamiento tipo 1e999) -> error -32700 (id null).
 - mensaje que no es un objeto (numero, texto, lista, null, bool),
   jsonrpc != "2.0", method ausente/no-texto o id de tipo invalido
+  (bool, lista, objeto, float no finito, texto con surrogates/NUL)
   -> error -32600.
 - id ausente = notificacion: se procesa (si aplica) y NUNCA se responde,
   tampoco ante metodo desconocido o error de la herramienta.
   id presente con valor null si es peticion y se responde con id null.
 - params presente y no-objeto, tools/call sin name texto, arguments
   no-objeto, herramienta desconocida, argumento desconocido/ausente/
-  de tipo o valor invalido -> error -32602 con data estructurada.
+  de tipo o valor invalido (incluidos numeros no finitos o fuera de
+  rango y textos con surrogates solitarios o NUL) -> -32602 con data
+  estructurada. Nada invalido llega a board.py.
 - metodo desconocido con id -> error -32601.
 - fallo al ejecutar la herramienta (board.py sale != 0) -> resultado
   MCP con isError=true y structuredContent {ok:false, error:{...}},
   no un error JSON-RPC: el cliente puede leerlo y reaccionar.
 - exito: content de texto y, si board.py imprimio JSON, el mismo objeto
   en structuredContent para no tener que re-parsear texto.
+
+Seguridad de argv: las opciones van como --flag=valor y los posicionales
+tras un separador --, asi un valor como "--help" es un dato literal
+(nombre de agente, resumen, ruta) y nunca una opcion de argparse que
+devuelva un falso exito sin hacer nada.
 """
 import argparse
+import ast
 import json
+import math
 import os
-import sqlite3
 import subprocess
 import sys
 from datetime import datetime, timezone
@@ -43,15 +61,98 @@ BOARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "board.py")
 # decide si le sirve (negociacion estandar MCP).
 SUPPORTED_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 PROTOCOL_VERSION = SUPPORTED_VERSIONS[0]
-SERVER_INFO = {"name": "equipo-programacion-board", "version": "2.0.0"}
+SERVER_INFO = {"name": "equipo-programacion-board", "version": "2.1.0"}
 
-EVENT_TYPES = ["approval", "approval-request", "attempt", "blocker",
-               "claim", "decision", "delivery", "discovery", "experiment",
-               "final-report", "finding", "hypothesis", "incident", "interface-change",
-               "measurement", "mode-change", "note", "parity-result",
-               "placement", "protocol", "question", "redemption",
-               "reproduction", "security-scope", "poc", "disclosure",
-               "source", "test-result"]
+# Subcomandos CLI sin herramienta MCP, a proposito: son procesos
+# largos/streaming (daemon, lote por stdin, vigilancia continua), no
+# peticion-respuesta. Todo lo demas debe tener herramienta (lo vigila
+# el test de paridad CLI-MCP).
+EXCLUDED_CLI_COMMANDS = {
+    "serve": "daemon por socket Unix, proceso largo",
+    "batch": "lote de comandos por stdin, proceso largo",
+    "watch": "streaming de eventos sin fin",
+}
+
+# Copia de reserva de los enums de board.py, solo si no se pueden
+# derivar de su fuente (ver _board_enums). Debe estar completa: un
+# enum corto aqui dejaria tipos legitimos fuera del MCP.
+_FALLBACK_ENUMS = {
+    "EVENT_TYPES": {"discovery", "blocker", "question", "decision",
+                    "interface-change", "test-result", "delivery", "note",
+                    "finding", "claim", "source", "hypothesis",
+                    "experiment", "reproduction", "measurement", "attempt",
+                    "parity-result", "approval", "approval-request",
+                    "incident", "mode-change", "integration", "contract",
+                    "phase0", "placement", "redemption", "protocol",
+                    "final-report", "security-scope", "poc", "disclosure"},
+    "SEVERITIES": {"info", "important", "critical"},
+    "CONFIDENCES": {"suspected", "verified"},
+    "TASK_STATUSES": {"pending", "running", "blocked", "review",
+                      "done", "failed"},
+    "MODES": {"arreglar", "crear", "auditar", "refactorizar",
+              "optimizar", "investigar", "desplegar", "seguridad",
+              "datos", "campana"},
+    "LEVELS": {"expres", "estandar", "profundo"},
+    "OUTCOMES": {"success", "failed", "dissolved", "abandoned"},
+    "VERDICT_STATUSES": {"confirmed", "uncertain", "rejected"},
+    "FINAL_SEVERITIES": {"critica", "alta", "media", "baja"},
+}
+
+
+def _board_enums():
+    """Enums de board.py derivados de su AST, sin importarlo ni
+    ejecutarlo (importar seria fragil: board.py cambia en paralelo y
+    un error suyo no debe tumbar el MCP). Solo se aceptan asignaciones
+    literales de conjuntos/listas de textos; cualquier otra cosa, o
+    cualquier fallo de lectura/parseo, cae a la copia de reserva."""
+    enums = {k: set(v) for k, v in _FALLBACK_ENUMS.items()}
+    try:
+        with open(BOARD, encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename=BOARD)
+    except (OSError, SyntaxError, ValueError):
+        return enums
+    for node in tree.body:
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+            continue
+        target = node.targets[0]
+        if not isinstance(target, ast.Name) \
+                or target.id not in _FALLBACK_ENUMS:
+            continue
+        value = node.value
+        if not isinstance(value, (ast.Set, ast.List, ast.Tuple)) \
+                or not value.elts:
+            continue
+        items = [elt.value for elt in value.elts
+                 if isinstance(elt, ast.Constant)
+                 and isinstance(elt.value, str)]
+        if len(items) == len(value.elts):
+            enums[target.id] = set(items)
+    return enums
+
+
+_ENUMS = _board_enums()
+EVENT_TYPES = sorted(_ENUMS["EVENT_TYPES"])
+SEVERITIES = sorted(_ENUMS["SEVERITIES"])
+CONFIDENCES = sorted(_ENUMS["CONFIDENCES"])
+TASK_STATUSES = sorted(_ENUMS["TASK_STATUSES"])
+MODES = sorted(_ENUMS["MODES"])
+LEVELS = sorted(_ENUMS["LEVELS"])
+OUTCOMES = sorted(_ENUMS["OUTCOMES"])
+VERDICT_STATUSES = sorted(_ENUMS["VERDICT_STATUSES"])
+FINAL_SEVERITIES = sorted(_ENUMS["FINAL_SEVERITIES"])
+# Estos no son constantes en board.py (viven en cmd_agent/cmd_ack):
+AGENT_STATUSES = ["planned", "active"]
+AGENT_STATUSES_ALL = ["planned", "active", "done"]
+ACK_IMPACTS = ["no-afecta", "ajusto", "bloqueado"]
+
+# Techos de validacion: sin ellos un numero finito pero absurdo
+# (ttl_min=1e308, tokens=10**400) llega a board.py y revienta alli con
+# traceback en vez de rechazarse aqui con -32602.
+MAX_SEQ = 2 ** 63 - 1          # entero SQLite
+MAX_TOKENS = 10 ** 15
+MAX_USD = 10 ** 9
+MAX_TTL_MIN = 60 * 24 * 365    # un ano de reserva
+MAX_WAIT_SECONDS = 3600
 
 
 def _schema(props, required=()):
@@ -60,31 +161,43 @@ def _schema(props, required=()):
 
 
 _STR = {"type": "string"}
-_INT = {"type": "integer"}
 _BOOL = {"type": "boolean"}
 _CSV = {"type": ["string", "array"], "items": {"type": "string"},
         "description": "texto separado por comas o lista de textos"}
+_SEQ = {"type": "integer", "minimum": 1, "maximum": MAX_SEQ}
+_TOKENS = {"type": "integer", "minimum": 0, "maximum": MAX_TOKENS}
+_USD = {"type": "number", "minimum": 0, "maximum": MAX_USD}
+_COUNT = {"type": "integer", "minimum": 0, "maximum": MAX_TOKENS}
+
+
+def _enum(values):
+    return {"type": "string", "enum": list(values)}
+
 
 TOOLS = [
     {"name": "board_init",
      "description": "Inicializa (o reinicializa) el run: objetivo, repo, "
-                    "aceptacion, modo y nivel.",
+                    "aceptacion, modo y nivel. force_new crea un run "
+                    "nuevo aunque ya exista uno.",
      "inputSchema": _schema({
          "objective": _STR, "repo": _STR, "acceptance": _STR,
-         "memory": _STR,
-         "mode": {"type": "string", "enum": ["arreglar", "crear",
-                  "auditar", "refactorizar", "optimizar", "investigar",
-                  "desplegar", "seguridad", "datos", "campana"]},
-         "level": {"type": "string",
-                   "enum": ["expres", "estandar", "profundo"]}},
+         "memory": _STR, "mode": _enum(MODES), "level": _enum(LEVELS),
+         "force_new": _BOOL},
          ["objective"])},
     {"name": "board_agent",
      "description": "Registra/actualiza un agente y sus suscripciones "
                     "(topics y files; admiten glob).",
      "inputSchema": _schema({
          "name": _STR, "role": _STR, "topics": _CSV, "files": _CSV,
-         "status": {"type": "string", "enum": ["planned", "active"]}},
+         "status": _enum(AGENT_STATUSES)},
          ["name", "role"])},
+    {"name": "board_agent_status",
+     "description": "Cambia el estado de un agente (planned, active o "
+                    "done); active le entrega los avisos previos que "
+                    "le tocan.",
+     "inputSchema": _schema({
+         "name": _STR, "status": _enum(AGENT_STATUSES_ALL)},
+         ["name", "status"])},
     {"name": "board_publish",
      "description": "Publica un evento en la pizarra y lo entrega al "
                     "instante a los agentes suscritos. meta es el objeto "
@@ -93,16 +206,17 @@ TOOLS = [
                     "padre; namespace aisla frentes paralelos.",
      "inputSchema": _schema({
          "author": _STR,
-         "type": {"type": "string", "enum": EVENT_TYPES},
+         "type": _enum(EVENT_TYPES),
          "summary": _STR,
-         "severity": {"type": "string",
-                      "enum": ["info", "important", "critical"]},
-         "confidence": {"type": "string",
-                        "enum": ["suspected", "verified"]},
+         "severity": _enum(SEVERITIES),
+         "confidence": _enum(CONFIDENCES),
          "detail": _STR, "evidence": _STR,
          "topics": _CSV, "files": _CSV, "task": _STR, "to": _CSV,
          "namespace": _STR,
-         "supersedes": _INT, "expect_version": _INT, "reply_to": _INT,
+         "supersedes": _SEQ,
+         "expect_version": {"type": "integer", "minimum": 0,
+                            "maximum": MAX_SEQ},
+         "reply_to": _SEQ,
          "meta": {"type": "object",
                   "description": "objeto JSON con los campos del tipo"}},
          ["author", "type", "summary"])},
@@ -113,24 +227,25 @@ TOOLS = [
     {"name": "board_ack",
      "description": "Confirma un aviso con su impacto.",
      "inputSchema": _schema({
-         "agent": _STR, "seq": _INT,
-         "impact": {"type": "string",
-                    "enum": ["no-afecta", "ajusto", "bloqueado"]}},
+         "agent": _STR, "seq": _SEQ, "impact": _enum(ACK_IMPACTS)},
          ["agent", "seq", "impact"])},
     {"name": "board_ack_all",
-     "description": "Confirma todos los avisos pendientes de un agente.",
+     "description": "Confirma en masa los avisos pendientes de un "
+                    "agente: solo info por defecto; include_important "
+                    "incluye tambien important/critical.",
      "inputSchema": _schema({
-         "agent": _STR,
-         "impact": {"type": "string",
-                    "enum": ["no-afecta", "ajusto", "bloqueado"]}},
+         "agent": _STR, "impact": _enum(ACK_IMPACTS),
+         "include_important": _BOOL},
          ["agent", "impact"])},
     {"name": "board_task",
      "description": "Crea/actualiza una tarea (depends, files, namespace, "
-                    "parent y meta opcionales).",
+                    "parent y meta opcionales; redefinir una tarea viva "
+                    "exige by/lease_token del dueno).",
      "inputSchema": _schema({
          "id": _STR, "title": _STR, "detail": _STR,
          "depends": _CSV, "files": _CSV, "namespace": _STR,
-         "parent": _STR, "meta": {"type": "object"}},
+         "parent": _STR, "meta": {"type": "object"},
+         "by": _STR, "lease_token": _STR},
          ["id", "title"])},
     {"name": "board_claim",
      "description": "Un agente reclama una tarea (respeta dependencias "
@@ -141,10 +256,7 @@ TOOLS = [
      "description": "Cambia el estado de una tarea; done exige evidencia "
                     "y no tener avisos importantes sin confirmar.",
      "inputSchema": _schema({
-         "task": _STR,
-         "status": {"type": "string",
-                    "enum": ["pending", "running", "blocked", "review",
-                             "done", "failed"]},
+         "task": _STR, "status": _enum(TASK_STATUSES),
          "evidence": _STR, "result": _STR, "by": _STR,
          "lease_token": _STR},
          ["task", "status"])},
@@ -153,7 +265,8 @@ TOOLS = [
                     "si otro agente ya los tiene reservados.",
      "inputSchema": _schema({
          "agent": _STR, "files": _CSV, "task": _STR,
-         "ttl_min": {"type": "number",
+         "ttl_min": {"type": "number", "exclusiveMinimum": 0,
+                     "maximum": MAX_TTL_MIN,
                      "description": "caducidad de la reserva, minutos"}},
          ["agent", "files"])},
     {"name": "board_release",
@@ -164,16 +277,19 @@ TOOLS = [
      "description": "Veredicto independiente sobre un finding/claim "
                     "(el autor no puede verificarse a si mismo).",
      "inputSchema": _schema({
-         "seq": _INT, "by": _STR,
-         "status": {"type": "string",
-                    "enum": ["confirmed", "uncertain", "rejected"]},
-         "final_severity": {"type": "string",
-                            "enum": ["critica", "alta", "media", "baja"]},
+         "seq": _SEQ, "by": _STR, "status": _enum(VERDICT_STATUSES),
+         "final_severity": _enum(FINAL_SEVERITIES),
          "reason": _STR, "evidence": _STR},
          ["seq", "by", "status", "final_severity", "reason"])},
+    {"name": "board_reject",
+     "description": "Rechaza un finding/claim (veredicto rejected sin "
+                    "severidad final).",
+     "inputSchema": _schema({
+         "seq": _SEQ, "by": _STR, "reason": _STR, "evidence": _STR},
+         ["seq", "by"])},
     {"name": "board_answer",
      "description": "Responde una pregunta (evento question) al autor.",
-     "inputSchema": _schema({"seq": _INT, "author": _STR, "text": _STR},
+     "inputSchema": _schema({"seq": _SEQ, "author": _STR, "text": _STR},
                             ["seq", "author", "text"])},
     {"name": "board_heartbeat",
      "description": "Latido de un agente: renueva su presencia y el "
@@ -193,10 +309,10 @@ TOOLS = [
          ["agent"])},
     {"name": "board_snapshot",
      "description": "Estado de la pizarra (markdown, o JSON con "
-                    "json=true). Vistas: findings, research, attempts, "
-                    "zones, campaign, security.",
+                    "json=true). Vistas: findings, audit, research, "
+                    "attempts, zones, campaign, security.",
      "inputSchema": _schema({
-         "json": _BOOL, "full": _BOOL, "findings": _BOOL,
+         "json": _BOOL, "full": _BOOL, "findings": _BOOL, "audit": _BOOL,
          "research": _BOOL, "attempts": _BOOL, "zones": _BOOL,
          "campaign": _BOOL, "security": _BOOL})},
     {"name": "board_next_actions",
@@ -204,17 +320,46 @@ TOOLS = [
                     "la pizarra (revisiones, caducadas, preguntas, "
                     "bloqueos, acks viejos, objetos sin cerrar).",
      "inputSchema": _schema({})},
+    {"name": "board_remember",
+     "description": "Anota una linea en la memoria persistente del run "
+                    "(ruta de init --memory, o path si se pasa).",
+     "inputSchema": _schema({"text": _STR, "path": _STR}, ["text"])},
+    {"name": "board_wait",
+     "description": "Espera bloqueando hasta que el agente tenga avisos "
+                    "sin confirmar (important/critical; include_info "
+                    "incluye info) o pase seconds (defecto CLI 60).",
+     "inputSchema": _schema({
+         "agent": _STR,
+         "seconds": {"type": "number", "minimum": 0,
+                     "maximum": MAX_WAIT_SECONDS},
+         "since": {"type": "integer", "minimum": 0,
+                   "maximum": MAX_SEQ},
+         "include_info": _BOOL},
+         ["agent"])},
+    {"name": "board_cost",
+     "description": "Registra coste (tokens/USD) de una tarea, o del run "
+                    "si task es '-' o 'none'. provider/agent/model/phase "
+                    "opcionales (por defecto: claude, dueno de la tarea, "
+                    "modo vigente).",
+     "inputSchema": _schema({
+         "task": _STR, "input_tokens": _TOKENS,
+         "output_tokens": _TOKENS, "usd": _USD,
+         "provider": _STR, "agent": _STR, "model": _STR,
+         "phase": _STR},
+         ["task"])},
     {"name": "board_report",
      "description": "Informe del run: tiempos, tokens/coste por "
                     "proveedor, coordinacion, precision de auditoria, "
                     "cobertura de investigacion.",
      "inputSchema": _schema({})},
     {"name": "board_backup",
-     "description": "Copia consistente de la pizarra (API de backup de "
-                    "SQLite, segura con WAL y escritores activos). Sin "
-                    "path crea <db>.bak-<fecha-hora UTC>; no sobrescribe "
-                    "salvo overwrite=true.",
-     "inputSchema": _schema({"path": _STR, "overwrite": _BOOL})},
+     "description": "Copia consistente de la pizarra delegando en el CLI "
+                    "backup (puerta de integridad previa, temporal "
+                    "atomico, sha256 en la salida). Sin path crea "
+                    "<db>.bak-<fecha-hora UTC>; no sobrescribe salvo "
+                    "overwrite=true (alias force).",
+     "inputSchema": _schema({"path": _STR, "overwrite": _BOOL,
+                               "force": _BOOL})},
     {"name": "board_restore",
      "description": "Restaura la pizarra desde un backup validado "
                     "(integridad/version/tablas); exige yes=true.",
@@ -226,16 +371,18 @@ TOOLS = [
      "inputSchema": _schema({})},
     {"name": "board_close",
      "description": "Cierra el run. Success exige ack de important/"
-                    "critical y coste registrado o cost_unknown_reason.",
+                    "critical y coste registrado o cost_unknown_reason. "
+                    "provider/cost_usd/errors_* registran el coste y "
+                    "errores al cerrar; force re-cierra un run cerrado.",
      "inputSchema": _schema({
-         "outcome": {"type": "string",
-                     "enum": ["success", "failed", "dissolved",
-                              "abandoned"]},
-         "reason": _STR, "cost_unknown_reason": _STR,
+         "outcome": _enum(OUTCOMES),
+         "reason": _STR, "force": _BOOL,
+         "cost_unknown_reason": _STR,
+         "errors_before": _COUNT, "errors_after": _COUNT,
+         "input_tokens": _TOKENS, "output_tokens": _TOKENS,
+         "cost_usd": _USD, "provider": _STR, "agent": _STR,
          "report_resultado": _STR, "report_evidencia": _STR,
-         "report_pendiente": _STR, "agent": _STR,
-         "input_tokens": {"type": "integer"},
-         "output_tokens": {"type": "integer"}}, ["outcome"])},
+         "report_pendiente": _STR}, ["outcome"])},
 ]
 TOOL_NAMES = {t["name"] for t in TOOLS}
 
@@ -249,6 +396,27 @@ class InvalidParams(Exception):
 
 
 # --- validacion de argumentos -------------------------------------------
+
+def _is_clean_text(v):
+    """Texto que puede viajar en argv y en JSON UTF-8: sin NUL y sin
+    surrogates solitarios (esos no se pueden codificar ni pasar a un
+    subproceso; antes caian a -32603 interno)."""
+    if "\x00" in v:
+        return False
+    try:
+        v.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _check_text(tool, key, v):
+    if not _is_clean_text(v):
+        raise InvalidParams(
+            f"{tool}: '{key}' contiene NUL o surrogates solitarios",
+            {"tool": tool, "argument": key})
+    return v
+
 
 def _check_args(tool, args, allowed):
     unknown = sorted(set(args) - set(allowed))
@@ -264,7 +432,7 @@ def _req_str(tool, args, key):
     if not isinstance(v, str) or not v.strip():
         raise InvalidParams(f"{tool}: '{key}' obligatorio (texto no vacio)",
                             {"tool": tool, "argument": key})
-    return v
+    return _check_text(tool, key, v)
 
 
 def _opt_str(tool, args, key):
@@ -274,7 +442,7 @@ def _opt_str(tool, args, key):
     if not isinstance(v, str):
         raise InvalidParams(f"{tool}: '{key}' debe ser texto",
                             {"tool": tool, "argument": key})
-    return v or None
+    return _check_text(tool, key, v) or None
 
 
 def _opt_enum(tool, args, key, values):
@@ -286,7 +454,17 @@ def _opt_enum(tool, args, key, values):
     return v
 
 
-def _opt_int(tool, args, key, minimum=None):
+def _req_enum(tool, args, key, values):
+    v = _opt_enum(tool, args, key, values)
+    if v is None:
+        raise InvalidParams(f"{tool}: '{key}' obligatorio "
+                            f"(validos: {list(values)})",
+                            {"tool": tool, "argument": key,
+                             "valid": list(values)})
+    return v
+
+
+def _opt_int(tool, args, key, minimum=None, maximum=MAX_SEQ):
     v = args.get(key)
     if v is None:
         return None
@@ -295,6 +473,38 @@ def _opt_int(tool, args, key, minimum=None):
                             {"tool": tool, "argument": key})
     if minimum is not None and v < minimum:
         raise InvalidParams(f"{tool}: '{key}' debe ser >= {minimum}",
+                            {"tool": tool, "argument": key})
+    if maximum is not None and v > maximum:
+        raise InvalidParams(f"{tool}: '{key}' debe ser <= {maximum}",
+                            {"tool": tool, "argument": key})
+    return v
+
+
+def _req_int(tool, args, key, minimum=None, maximum=MAX_SEQ):
+    v = _opt_int(tool, args, key, minimum, maximum)
+    if v is None:
+        raise InvalidParams(f"{tool}: '{key}' obligatorio",
+                            {"tool": tool, "argument": key})
+    return v
+
+
+def _opt_number(tool, args, key, minimum=None, maximum=None,
+                exclusive_minimum=False):
+    """Numero finito en rango; bool/texto/NaN/Infinity/huge -> -32602."""
+    v = args.get(key)
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, (int, float)) \
+            or not math.isfinite(v):
+        raise InvalidParams(f"{tool}: '{key}' debe ser un numero finito",
+                            {"tool": tool, "argument": key})
+    if minimum is not None and (v <= minimum if exclusive_minimum
+                                else v < minimum):
+        op = ">" if exclusive_minimum else ">="
+        raise InvalidParams(f"{tool}: '{key}' debe ser {op} {minimum}",
+                            {"tool": tool, "argument": key})
+    if maximum is not None and v > maximum:
+        raise InvalidParams(f"{tool}: '{key}' debe ser <= {maximum}",
                             {"tool": tool, "argument": key})
     return v
 
@@ -315,13 +525,33 @@ def _opt_csv(tool, args, key):
     if v is None or v == "" or v == []:
         return None
     if isinstance(v, str):
-        return v
+        return _check_text(tool, key, v)
     if isinstance(v, list) and all(isinstance(x, str) and x.strip()
                                    for x in v):
-        return ",".join(x.strip() for x in v)
+        return ",".join(_check_text(tool, key, x.strip()) for x in v)
     raise InvalidParams(
         f"{tool}: '{key}' debe ser texto con comas o lista de textos",
         {"tool": tool, "argument": key})
+
+
+def _check_json_value(tool, key, v):
+    """meta viaja como JSON a board.py: textos limpios y numeros
+    finitos en todo el arbol, o -32602 aqui en vez de error alli."""
+    stack = [v]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            _check_text(tool, key, cur)
+        elif isinstance(cur, float) and not math.isfinite(cur):
+            raise InvalidParams(
+                f"{tool}: '{key}' contiene un numero no finito",
+                {"tool": tool, "argument": key})
+        elif isinstance(cur, dict):
+            for k, val in cur.items():
+                _check_text(tool, key, k)
+                stack.append(val)
+        elif isinstance(cur, list):
+            stack.extend(cur)
 
 
 def _opt_meta(tool, args, key="meta"):
@@ -333,12 +563,22 @@ def _opt_meta(tool, args, key="meta"):
             f"{tool}: '{key}' debe ser un objeto JSON, no "
             f"{type(v).__name__}",
             {"tool": tool, "argument": key})
-    return json.dumps(v, ensure_ascii=False)
+    _check_json_value(tool, key, v)
+    return json.dumps(v, ensure_ascii=False, allow_nan=False)
 
 
 def _add(argv, flag, value):
+    """Opcion como --flag=valor: el valor es literal aunque empiece
+    por '-' (con '--flag valor' argparse lo tomaria por opcion)."""
     if value is not None:
-        argv += [flag, str(value)]
+        argv.append(f"{flag}={value}")
+
+
+def _pos(argv, *values):
+    """Posicionales tras '--': literales aunque sean '--help'."""
+    argv.append("--")
+    argv.extend(str(v) for v in values)
+    return argv
 
 
 # --- ejecucion -----------------------------------------------------------
@@ -359,13 +599,39 @@ def _tool_error(tool, message, code=None):
                         structured={"ok": False, "error": err})
 
 
-def run_board(db, tool, argv):
+def _reject_constant(name):
+    raise ValueError(f"constante JSON no permitida: {name}")
+
+
+def _parse_float(text):
+    v = float(text)
+    if not math.isfinite(v):  # 1e999 desborda a inf sin ser literal
+        raise ValueError(f"numero fuera de rango: {text}")
+    return v
+
+
+def _loads_strict(text):
+    return json.loads(text, parse_constant=_reject_constant,
+                      parse_float=_parse_float)
+
+
+def run_board(db, tool, argv, timeout=60):
+    # Red final: ningun argv con NUL/surrogates llega al subproceso
+    # (subprocess lanzaria ValueError y caeria a -32603).
+    for part in argv:
+        if not _is_clean_text(part):
+            raise InvalidParams(
+                f"{tool}: argumento con NUL o surrogates solitarios",
+                {"tool": tool})
     try:
-        r = subprocess.run([sys.executable, BOARD, "--db", db, *argv],
-                           capture_output=True, text=True, timeout=60)
+        r = subprocess.run([sys.executable, BOARD, f"--db={db}", *argv],
+                           capture_output=True, text=True,
+                           encoding="utf-8", errors="replace",
+                           timeout=timeout)
     except subprocess.TimeoutExpired:
-        return _tool_error(tool, f"{tool}: board.py no respondio en 60 s")
-    except OSError as e:
+        return _tool_error(tool, f"{tool}: board.py no respondio en "
+                                 f"{timeout:g} s")
+    except (OSError, ValueError) as e:
         return _tool_error(tool, f"{tool}: no se pudo ejecutar board.py: {e}")
     text = (r.stdout or "").strip()
     if r.returncode != 0:
@@ -373,7 +639,7 @@ def run_board(db, tool, argv):
         return _tool_error(tool, err, code=r.returncode)
     structured = None
     try:
-        parsed = json.loads(text)
+        parsed = _loads_strict(text)
         if isinstance(parsed, dict):
             structured = parsed
         elif isinstance(parsed, list):
@@ -384,39 +650,34 @@ def run_board(db, tool, argv):
 
 
 def board_backup(db, tool, args):
-    _check_args(tool, args, ("path", "overwrite"))
-    overwrite = _opt_bool(tool, args, "overwrite")
+    """Delega en el CLI backup (integridad previa, temporal atomico,
+    sha256). Aqui solo se resuelve el destino por defecto y se rechaza
+    que el destino sea la propia pizarra, tambien via symlink/hardlink
+    (el CLI con --force reemplazaria el enlace sin avisar)."""
+    _check_args(tool, args, ("path", "overwrite", "force"))
+    overwrite = _opt_bool(tool, args, "overwrite") \
+        or _opt_bool(tool, args, "force")
     dest = _opt_str(tool, args, "path")
-    if not os.path.isfile(db):
-        return _tool_error(tool, f"{tool}: la pizarra no existe: {db}")
     if dest is None:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         dest = f"{db}.bak-{stamp}"
     dest = os.path.expanduser(dest)
-    if os.path.abspath(dest) == os.path.abspath(db):
+    if os.path.realpath(dest) == os.path.realpath(db) or (
+            os.path.exists(dest) and os.path.exists(db)
+            and os.path.samefile(dest, db)):
         return _tool_error(tool, f"{tool}: el destino es la propia "
                                  f"pizarra: {dest}")
-    if os.path.exists(dest) and not overwrite:
-        return _tool_error(tool, f"{tool}: el destino ya existe (pasa "
-                                 f"overwrite=true): {dest}")
-    try:
-        parent = os.path.dirname(os.path.abspath(dest))
-        os.makedirs(parent, exist_ok=True)
-        src = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=30)
-        try:
-            dst = sqlite3.connect(dest)
-            try:
-                src.backup(dst)
-            finally:
-                dst.close()
-        finally:
-            src.close()
-    except (OSError, sqlite3.Error) as e:
-        return _tool_error(tool, f"{tool}: backup fallido: {e}")
-    info = {"ok": True, "db": db, "path": dest,
-            "bytes": os.path.getsize(dest)}
-    return _tool_result(json.dumps(info, ensure_ascii=False),
-                        structured=info)
+    argv = ["backup"]
+    if overwrite:
+        argv.append("--force")
+    _pos(argv, dest)
+    result = run_board(db, tool, argv)
+    structured = result.get("structuredContent")
+    if not result["isError"] and isinstance(structured, dict):
+        structured["path"] = dest  # alias del 'backup' del CLI
+        result["content"][0]["text"] = json.dumps(
+            structured, ensure_ascii=False, allow_nan=False)
+    return result
 
 
 def call_tool(db, name, args):
@@ -429,44 +690,45 @@ def call_tool(db, name, args):
         raise InvalidParams(f"{name}: arguments debe ser un objeto",
                             {"tool": name})
     t = name
+    timeout = 60
     if t == "board_backup":
         return board_backup(db, t, args)
     if t == "board_init":
         _check_args(t, args, ("objective", "repo", "acceptance", "memory",
-                              "mode", "level"))
-        argv = ["init", "--objective", _req_str(t, args, "objective")]
+                              "mode", "level", "force_new"))
+        argv = ["init"]
+        _add(argv, "--objective", _req_str(t, args, "objective"))
         _add(argv, "--repo", _opt_str(t, args, "repo"))
         _add(argv, "--acceptance", _opt_str(t, args, "acceptance"))
         _add(argv, "--memory", _opt_str(t, args, "memory"))
-        _add(argv, "--mode", _opt_enum(
-            t, args, "mode", ("arreglar", "crear", "auditar",
-                              "refactorizar", "optimizar", "investigar",
-                              "desplegar", "seguridad", "datos",
-                              "campana")))
-        _add(argv, "--level", _opt_enum(
-            t, args, "level", ("expres", "estandar", "profundo")))
+        _add(argv, "--mode", _opt_enum(t, args, "mode", MODES))
+        _add(argv, "--level", _opt_enum(t, args, "level", LEVELS))
+        if _opt_bool(t, args, "force_new"):
+            argv.append("--force-new")
     elif t == "board_agent":
         _check_args(t, args, ("name", "role", "topics", "files", "status"))
-        argv = ["agent", _req_str(t, args, "name"),
-                "--role", _req_str(t, args, "role")]
+        argv = ["agent"]
+        _add(argv, "--role", _req_str(t, args, "role"))
         _add(argv, "--topics", _opt_csv(t, args, "topics"))
         _add(argv, "--files", _opt_csv(t, args, "files"))
         _add(argv, "--status",
-             _opt_enum(t, args, "status", ("planned", "active")))
+             _opt_enum(t, args, "status", AGENT_STATUSES))
+        _pos(argv, _req_str(t, args, "name"))
+    elif t == "board_agent_status":
+        _check_args(t, args, ("name", "status"))
+        argv = _pos(["agent-status"], _req_str(t, args, "name"),
+                    _req_enum(t, args, "status", AGENT_STATUSES_ALL))
     elif t == "board_publish":
         _check_args(t, args, ("author", "type", "summary", "severity",
                               "confidence", "detail", "evidence", "topics",
                               "files", "task", "to", "namespace",
                               "supersedes", "expect_version", "reply_to",
                               "meta"))
-        argv = ["publish", _req_str(t, args, "author"),
-                _opt_enum(t, args, "type", EVENT_TYPES)
-                or _req_str(t, args, "type"),
-                _req_str(t, args, "summary")]
-        _add(argv, "--severity", _opt_enum(
-            t, args, "severity", ("info", "important", "critical")))
-        _add(argv, "--confidence", _opt_enum(
-            t, args, "confidence", ("suspected", "verified")))
+        argv = ["publish"]
+        _add(argv, "--severity", _opt_enum(t, args, "severity",
+                                           SEVERITIES))
+        _add(argv, "--confidence", _opt_enum(t, args, "confidence",
+                                             CONFIDENCES))
         _add(argv, "--detail", _opt_str(t, args, "detail"))
         _add(argv, "--evidence", _opt_str(t, args, "evidence"))
         _add(argv, "--topics", _opt_csv(t, args, "topics"))
@@ -479,127 +741,160 @@ def call_tool(db, name, args):
              _opt_int(t, args, "expect_version", 0))
         _add(argv, "--reply-to", _opt_int(t, args, "reply_to", 1))
         _add(argv, "--meta", _opt_meta(t, args))
+        _pos(argv, _req_str(t, args, "author"),
+             _req_enum(t, args, "type", EVENT_TYPES),
+             _req_str(t, args, "summary"))
     elif t == "board_inbox":
         _check_args(t, args, ("agent", "digest"))
-        argv = ["inbox", _req_str(t, args, "agent")]
+        argv = ["inbox"]
         if _opt_bool(t, args, "digest"):
             argv.append("--digest")
+        _pos(argv, _req_str(t, args, "agent"))
     elif t == "board_ack":
         _check_args(t, args, ("agent", "seq", "impact"))
-        seq = _opt_int(t, args, "seq", 1)
-        if seq is None:
-            raise InvalidParams(f"{t}: 'seq' obligatorio",
-                                {"tool": t, "argument": "seq"})
-        argv = ["ack", _req_str(t, args, "agent"), str(seq),
-                _opt_enum(t, args, "impact",
-                          ("no-afecta", "ajusto", "bloqueado"))
-                or _req_str(t, args, "impact")]
+        argv = _pos(["ack"], _req_str(t, args, "agent"),
+                    _req_int(t, args, "seq", 1),
+                    _req_enum(t, args, "impact", ACK_IMPACTS))
     elif t == "board_ack_all":
-        _check_args(t, args, ("agent", "impact"))
-        argv = ["ack-all", _req_str(t, args, "agent"),
-                _opt_enum(t, args, "impact",
-                          ("no-afecta", "ajusto", "bloqueado"))
-                or _req_str(t, args, "impact")]
+        _check_args(t, args, ("agent", "impact", "include_important"))
+        argv = ["ack-all"]
+        if _opt_bool(t, args, "include_important"):
+            argv.append("--include-important")
+        _pos(argv, _req_str(t, args, "agent"),
+             _req_enum(t, args, "impact", ACK_IMPACTS))
     elif t == "board_task":
         _check_args(t, args, ("id", "title", "detail", "depends", "files",
-                              "namespace", "parent", "meta"))
-        argv = ["task", _req_str(t, args, "id"),
-                "--title", _req_str(t, args, "title")]
+                              "namespace", "parent", "meta", "by",
+                              "lease_token"))
+        argv = ["task"]
+        _add(argv, "--title", _req_str(t, args, "title"))
         _add(argv, "--detail", _opt_str(t, args, "detail"))
         _add(argv, "--depends", _opt_csv(t, args, "depends"))
         _add(argv, "--files", _opt_csv(t, args, "files"))
         _add(argv, "--namespace", _opt_str(t, args, "namespace"))
         _add(argv, "--parent", _opt_str(t, args, "parent"))
         _add(argv, "--meta", _opt_meta(t, args))
+        _add(argv, "--by", _opt_str(t, args, "by"))
+        _add(argv, "--lease-token", _opt_str(t, args, "lease_token"))
+        _pos(argv, _req_str(t, args, "id"))
     elif t == "board_claim":
         _check_args(t, args, ("task", "agent"))
-        argv = ["claim", _req_str(t, args, "task"),
-                _req_str(t, args, "agent")]
+        argv = _pos(["claim"], _req_str(t, args, "task"),
+                    _req_str(t, args, "agent"))
     elif t == "board_task_status":
         _check_args(t, args, ("task", "status", "evidence", "result",
                               "by", "lease_token"))
-        argv = ["task-status", _req_str(t, args, "task"),
-                _opt_enum(t, args, "status",
-                          ("pending", "running", "blocked", "review",
-                           "done", "failed"))
-                or _req_str(t, args, "status")]
+        argv = ["task-status"]
         _add(argv, "--evidence", _opt_str(t, args, "evidence"))
         _add(argv, "--result", _opt_str(t, args, "result"))
         _add(argv, "--by", _opt_str(t, args, "by"))
         _add(argv, "--lease-token", _opt_str(t, args, "lease_token"))
+        _pos(argv, _req_str(t, args, "task"),
+             _req_enum(t, args, "status", TASK_STATUSES))
     elif t == "board_reserve":
         _check_args(t, args, ("agent", "files", "task", "ttl_min"))
         files = _opt_csv(t, args, "files")
         if files is None:
             raise InvalidParams(f"{t}: 'files' obligatorio",
                                 {"tool": t, "argument": "files"})
-        argv = ["reserve", _req_str(t, args, "agent"), "--files", files]
+        argv = ["reserve"]
+        _add(argv, "--files", files)
         _add(argv, "--task", _opt_str(t, args, "task"))
-        ttl = args.get("ttl_min")
-        if ttl is not None:
-            if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) \
-                    or ttl <= 0:
-                raise InvalidParams(f"{t}: 'ttl_min' debe ser un numero "
-                                    f"> 0", {"tool": t,
-                                             "argument": "ttl_min"})
-            _add(argv, "--ttl-min", ttl)
+        _add(argv, "--ttl-min", _opt_number(
+            t, args, "ttl_min", 0, MAX_TTL_MIN, exclusive_minimum=True))
+        _pos(argv, _req_str(t, args, "agent"))
     elif t == "board_release":
         _check_args(t, args, ("agent", "task"))
-        argv = ["release", _req_str(t, args, "agent")]
+        argv = ["release"]
         _add(argv, "--task", _opt_str(t, args, "task"))
+        _pos(argv, _req_str(t, args, "agent"))
     elif t == "board_verdict":
         _check_args(t, args, ("seq", "by", "status", "final_severity",
                               "reason", "evidence"))
-        seq = _opt_int(t, args, "seq", 1)
-        if seq is None:
-            raise InvalidParams(f"{t}: 'seq' obligatorio",
-                                {"tool": t, "argument": "seq"})
-        argv = ["verdict", str(seq), "--by", _req_str(t, args, "by"),
-                "--status",
-                _opt_enum(t, args, "status",
-                          ("confirmed", "uncertain", "rejected"))
-                or _req_str(t, args, "status"),
-                "--final-severity",
-                _opt_enum(t, args, "final_severity",
-                          ("critica", "alta", "media", "baja"))
-                or _req_str(t, args, "final_severity"),
-                "--reason", _req_str(t, args, "reason")]
+        argv = ["verdict"]
+        _add(argv, "--by", _req_str(t, args, "by"))
+        _add(argv, "--status",
+             _req_enum(t, args, "status", VERDICT_STATUSES))
+        _add(argv, "--final-severity",
+             _req_enum(t, args, "final_severity", FINAL_SEVERITIES))
+        _add(argv, "--reason", _req_str(t, args, "reason"))
         _add(argv, "--evidence", _opt_str(t, args, "evidence"))
+        _pos(argv, _req_int(t, args, "seq", 1))
+    elif t == "board_reject":
+        _check_args(t, args, ("seq", "by", "reason", "evidence"))
+        argv = ["reject"]
+        _add(argv, "--by", _req_str(t, args, "by"))
+        _add(argv, "--reason", _opt_str(t, args, "reason"))
+        _add(argv, "--evidence", _opt_str(t, args, "evidence"))
+        _pos(argv, _req_int(t, args, "seq", 1))
     elif t == "board_answer":
         _check_args(t, args, ("seq", "author", "text"))
-        seq = _opt_int(t, args, "seq", 1)
-        if seq is None:
-            raise InvalidParams(f"{t}: 'seq' obligatorio",
-                                {"tool": t, "argument": "seq"})
-        argv = ["answer", str(seq), _req_str(t, args, "author"),
-                _req_str(t, args, "text")]
+        argv = _pos(["answer"], _req_int(t, args, "seq", 1),
+                    _req_str(t, args, "author"),
+                    _req_str(t, args, "text"))
     elif t == "board_heartbeat":
         _check_args(t, args, ("agent", "token", "task"))
-        argv = ["heartbeat", _req_str(t, args, "agent")]
+        argv = ["heartbeat"]
         _add(argv, "--token", _opt_str(t, args, "token"))
         _add(argv, "--task", _opt_str(t, args, "task"))
+        _pos(argv, _req_str(t, args, "agent"))
     elif t == "board_reclaim":
         _check_args(t, args, ("by",))
         argv = ["reclaim"]
         _add(argv, "--by", _opt_str(t, args, "by"))
     elif t == "board_context":
         _check_args(t, args, ("agent", "task", "delta", "namespace"))
-        argv = ["context", _req_str(t, args, "agent")]
+        argv = ["context"]
         _add(argv, "--task", _opt_str(t, args, "task"))
         _add(argv, "--namespace", _opt_str(t, args, "namespace"))
         if _opt_bool(t, args, "delta"):
             argv.append("--delta")
+        _pos(argv, _req_str(t, args, "agent"))
     elif t == "board_snapshot":
-        _check_args(t, args, ("json", "full", "findings", "research",
-                              "attempts", "zones", "campaign", "security"))
+        _check_args(t, args, ("json", "full", "findings", "audit",
+                              "research", "attempts", "zones", "campaign",
+                              "security"))
         argv = ["snapshot"]
-        for key in ("json", "full", "findings", "research", "attempts",
-                    "zones", "campaign", "security"):
+        for key in ("json", "full", "findings", "audit", "research",
+                    "attempts", "zones", "campaign", "security"):
             if _opt_bool(t, args, key):
                 argv.append(f"--{key}")
     elif t == "board_next_actions":
         _check_args(t, args, ())
         argv = ["next-actions"]
+    elif t == "board_remember":
+        _check_args(t, args, ("text", "path"))
+        argv = ["remember"]
+        _add(argv, "--path", _opt_str(t, args, "path"))
+        _pos(argv, _req_str(t, args, "text"))
+    elif t == "board_wait":
+        _check_args(t, args, ("agent", "seconds", "since",
+                              "include_info"))
+        seconds = _opt_number(t, args, "seconds", 0, MAX_WAIT_SECONDS)
+        argv = ["wait"]
+        _add(argv, "--seconds", seconds)
+        _add(argv, "--since", _opt_int(t, args, "since", 0))
+        if _opt_bool(t, args, "include_info"):
+            argv.append("--include-info")
+        _pos(argv, _req_str(t, args, "agent"))
+        # El CLI espera seconds (60 por defecto): el subproceso debe
+        # vivir mas que la espera, no morir a los 60 s fijos.
+        timeout = (seconds if seconds is not None else 60) + 15
+    elif t == "board_cost":
+        _check_args(t, args, ("task", "input_tokens", "output_tokens",
+                              "usd", "provider", "agent", "model",
+                              "phase"))
+        argv = ["cost"]
+        _add(argv, "--input-tokens",
+             _opt_int(t, args, "input_tokens", 0, MAX_TOKENS))
+        _add(argv, "--output-tokens",
+             _opt_int(t, args, "output_tokens", 0, MAX_TOKENS))
+        _add(argv, "--usd", _opt_number(t, args, "usd", 0, MAX_USD))
+        _add(argv, "--provider", _opt_str(t, args, "provider"))
+        _add(argv, "--agent", _opt_str(t, args, "agent"))
+        _add(argv, "--model", _opt_str(t, args, "model"))
+        _add(argv, "--phase", _opt_str(t, args, "phase"))
+        _pos(argv, _req_str(t, args, "task"))
     elif t == "board_report":
         _check_args(t, args, ())
         argv = ["report"]
@@ -608,38 +903,47 @@ def call_tool(db, name, args):
         if not _opt_bool(t, args, "yes"):
             raise InvalidParams(f"{t}: 'yes' debe ser true",
                                 {"tool": t, "argument": "yes"})
-        argv = ["restore", _req_str(t, args, "path"), "--yes"]
+        argv = _pos(["restore", "--yes"], _req_str(t, args, "path"))
     elif t == "board_integrity":
         _check_args(t, args, ())
         argv = ["integrity"]
     elif t == "board_close":
-        _check_args(t, args, ("outcome", "reason",
-                              "cost_unknown_reason", "input_tokens",
-                              "output_tokens", "report_resultado",
-                              "report_evidencia", "report_pendiente",
-                              "agent"))
-        argv = ["close", "--outcome",
-                _opt_enum(t, args, "outcome",
-                          ("success", "failed", "dissolved",
-                           "abandoned"))
-                or _req_str(t, args, "outcome")]
+        _check_args(t, args, ("outcome", "reason", "force",
+                              "cost_unknown_reason", "errors_before",
+                              "errors_after", "input_tokens",
+                              "output_tokens", "cost_usd", "provider",
+                              "agent", "report_resultado",
+                              "report_evidencia", "report_pendiente"))
+        argv = ["close"]
+        _add(argv, "--outcome", _req_enum(t, args, "outcome", OUTCOMES))
         _add(argv, "--reason", _opt_str(t, args, "reason"))
+        if _opt_bool(t, args, "force"):
+            argv.append("--force")
         _add(argv, "--cost-unknown-reason",
              _opt_str(t, args, "cost_unknown_reason"))
-        for key, flag in (("report_resultado", "--report-resultado"),
-                          ("report_evidencia", "--report-evidencia"),
-                          ("report_pendiente", "--report-pendiente"),
-                          ("agent", "--agent")):
-            _add(argv, flag, _opt_str(t, args, key))
-        for key, flag in (("input_tokens", "--input-tokens"),
-                          ("output_tokens", "--output-tokens")):
-            if args.get(key) is not None:
-                argv += [flag, str(args[key])]
+        _add(argv, "--errors-before",
+             _opt_int(t, args, "errors_before", 0, MAX_TOKENS))
+        _add(argv, "--errors-after",
+             _opt_int(t, args, "errors_after", 0, MAX_TOKENS))
+        _add(argv, "--input-tokens",
+             _opt_int(t, args, "input_tokens", 0, MAX_TOKENS))
+        _add(argv, "--output-tokens",
+             _opt_int(t, args, "output_tokens", 0, MAX_TOKENS))
+        _add(argv, "--cost-usd",
+             _opt_number(t, args, "cost_usd", 0, MAX_USD))
+        _add(argv, "--provider", _opt_str(t, args, "provider"))
+        _add(argv, "--agent", _opt_str(t, args, "agent"))
+        _add(argv, "--report-resultado",
+             _opt_str(t, args, "report_resultado"))
+        _add(argv, "--report-evidencia",
+             _opt_str(t, args, "report_evidencia"))
+        _add(argv, "--report-pendiente",
+             _opt_str(t, args, "report_pendiente"))
     else:
         raise InvalidParams(f"herramienta desconocida: {name}",
                             {"tool": name,
                              "available_tools": sorted(TOOL_NAMES)})
-    return run_board(db, t, argv)
+    return run_board(db, t, argv, timeout=timeout)
 
 
 # --- protocolo JSON-RPC / MCP --------------------------------------------
@@ -652,8 +956,32 @@ def _error(mid, code, message, data=None):
 
 
 def _valid_id(v):
-    return v is None or isinstance(v, str) or (
-        isinstance(v, (int, float)) and not isinstance(v, bool))
+    if v is None:
+        return True
+    if isinstance(v, str):
+        return _is_clean_text(v)
+    return isinstance(v, (int, float)) and not isinstance(v, bool) \
+        and (not isinstance(v, float) or math.isfinite(v))
+
+
+def _find_dirty(value):
+    """Primer texto con NUL/surrogates o float no finito del mensaje,
+    o None. Iterativo: un JSON muy anidado no debe tumbar por recursion
+    (json.loads ya pone su propio limite antes)."""
+    stack = [value]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            if not _is_clean_text(cur):
+                return "texto con NUL o surrogates solitarios"
+        elif isinstance(cur, float) and not math.isfinite(cur):
+            return "numero no finito"
+        elif isinstance(cur, dict):
+            stack.extend(cur.keys())
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return None
 
 
 def handle(db, msg):
@@ -667,12 +995,24 @@ def handle(db, msg):
     has_id = "id" in msg
     if has_id and not _valid_id(mid):
         return _error(None, -32600,
-                      "peticion invalida: id debe ser texto, numero o null",
+                      "peticion invalida: id debe ser texto limpio, "
+                      "numero finito o null",
                       {"received_type": type(mid).__name__})
+    dirty = _find_dirty(msg)
+    if dirty is not None:
+        if not has_id:
+            return None
+        return _error(mid, -32602,
+                      f"parametros invalidos: {dirty}",
+                      {"reason": dirty})
     if msg.get("jsonrpc") != "2.0":
         return _error(mid if has_id else None, -32600,
                       'peticion invalida: jsonrpc debe ser "2.0"',
-                      {"received": msg.get("jsonrpc")})
+                      {"received": msg.get("jsonrpc")
+                       if isinstance(msg.get("jsonrpc"),
+                                     (str, int, float, bool))
+                       or msg.get("jsonrpc") is None else
+                       type(msg.get("jsonrpc")).__name__})
     method = msg.get("method")
     if not isinstance(method, str) or not method:
         return _error(mid if has_id else None, -32600,
@@ -745,15 +1085,21 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--db", required=True, help="ruta de board.db")
     a = ap.parse_args()
-    for line in sys.stdin:
-        line = line.strip()
+    for raw in sys.stdin.buffer:
+        try:
+            line = raw.decode("utf-8").strip()
+        except UnicodeDecodeError as e:
+            resp = _error(None, -32700, f"linea no es UTF-8 valido: {e}")
+            _emit(resp)
+            continue
         if not line:
             continue
         try:
-            msg = json.loads(line)
-        except json.JSONDecodeError as e:
-            resp = _error(None, -32700, f"JSON invalido: {e.msg}",
-                          {"position": e.pos})
+            msg = _loads_strict(line)
+        except (ValueError, RecursionError) as e:
+            # JSON roto, NaN/Infinity literales o por desbordamiento,
+            # anidamiento excesivo: -32700 y el servidor sigue vivo.
+            resp = _error(None, -32700, f"JSON invalido: {e}")
         else:
             try:
                 resp = handle(a.db, msg)
@@ -762,11 +1108,26 @@ def main():
                 resp = _error(mid if _valid_id(mid) else None, -32603,
                               f"error interno: {e}",
                               {"exception_type": type(e).__name__})
-        if resp is not None:
-            try:
-                print(json.dumps(resp, ensure_ascii=False), flush=True)
-            except BrokenPipeError:
-                return
+        if resp is not None and not _emit(resp):
+            return
+
+
+def _emit(resp):
+    """Escribe una respuesta JSON valida (allow_nan=False: jamas sale
+    NaN/Infinity por stdout). False si el cliente cerro el tubo."""
+    try:
+        line = json.dumps(resp, ensure_ascii=False, allow_nan=False)
+    except (ValueError, UnicodeEncodeError) as e:
+        mid = resp.get("id") if isinstance(resp, dict) else None
+        line = json.dumps(
+            _error(mid if _valid_id(mid) else None, -32603,
+                   f"respuesta no serializable: {e}"),
+            ensure_ascii=False, allow_nan=False)
+    try:
+        print(line, flush=True)
+    except BrokenPipeError:
+        return False
+    return True
 
 
 if __name__ == "__main__":

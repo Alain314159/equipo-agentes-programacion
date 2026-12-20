@@ -28,6 +28,19 @@ Validacion de protocolo (ningun mensaje tumba el servidor):
 - id ausente = notificacion: se procesa (si aplica) y NUNCA se responde,
   tampoco ante metodo desconocido o error de la herramienta.
   id presente con valor null si es peticion y se responde con id null.
+  Un metodo notifications/* CON id no es una notificacion: responde
+  -32601 (antes el cliente esperaba para siempre). La excepcion a
+  "sin id no se responde" son los mensajes que ni siquiera son una
+  peticion valida (no-objeto, jsonrpc/method invalidos): responden
+  -32600 con id null para que el cliente sepa que su linea se rechazo.
+- board_wait corre en un hilo: ping, otras herramientas y
+  notifications/cancelled (params.requestId) se atienden durante la
+  espera; cancelar mata el subproceso board.py de esa peticion y su
+  respuesta se suprime. El resto de herramientas va en linea, en orden.
+- Techos de transporte: linea de entrada <= MAX_LINE_BYTES (1 MiB,
+  como el batch de board.py; mas -> -32600 y se descarta hasta el
+  siguiente salto) y salida de board.py <= MAX_OUTPUT_BYTES (mas ->
+  isError declarado con vista previa, nunca truncado silencioso).
 - params presente y no-objeto, tools/call sin name texto, arguments
   no-objeto, herramienta desconocida, argumento desconocido/ausente/
   de tipo o valor invalido (incluidos numeros no finitos o fuera de
@@ -52,6 +65,7 @@ import math
 import os
 import subprocess
 import sys
+import threading
 from datetime import datetime, timezone
 
 BOARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "board.py")
@@ -153,6 +167,15 @@ MAX_TOKENS = 10 ** 15
 MAX_USD = 10 ** 9
 MAX_TTL_MIN = 60 * 24 * 365    # un ano de reserva
 MAX_WAIT_SECONDS = 3600
+# Techos de transporte (ver docstring): sin ellos una linea de 30 MB o
+# un snapshot --full enorme se cargaban enteros en memoria varias veces.
+MAX_LINE_BYTES = 1024 * 1024
+MAX_OUTPUT_BYTES = 2 * 1024 * 1024
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+MAX_CONCURRENT_WAITS = 64
+# Sidecars vivos de la pizarra: sobrescribirlos es tan destructivo como
+# sobrescribir la propia db (WAL sin checkpoint, marker del run).
+_DB_SIDECARS = ("", "-wal", "-shm", "-journal", ".board-marker.json")
 
 
 def _schema(props, required=()):
@@ -161,9 +184,20 @@ def _schema(props, required=()):
 
 
 _STR = {"type": "string"}
+# _req_str exige texto no vacio tras strip: el schema lo refleja.
+_REQ_STR = {"type": "string", "minLength": 1, "pattern": r"\S"}
 _BOOL = {"type": "boolean"}
-_CSV = {"type": ["string", "array"], "items": {"type": "string"},
-        "description": "texto separado por comas o lista de textos"}
+# En forma lista cada item es UN valor: sin comas (board.py parte el CSV
+# por comas y un glob "src/*.{py,js}" se partiria en dos patrones
+# inutiles con ok:true; _opt_csv lo rechaza con -32602) y no vacio.
+_CSV_ITEMS = {"type": "string", "minLength": 1,
+              "pattern": r"^[^,]*\S[^,]*$"}
+_CSV = {"type": ["string", "array"], "items": _CSV_ITEMS,
+        "description": "texto separado por comas o lista de textos "
+                       "(en lista, ningun item puede llevar comas)"}
+# files de board_reserve es obligatorio y no vacio en ambas formas:
+# minLength rige para el texto, minItems para la lista.
+_CSV_REQUIRED = dict(_CSV, minLength=1, minItems=1, pattern=r"\S")
 _SEQ = {"type": "integer", "minimum": 1, "maximum": MAX_SEQ}
 _TOKENS = {"type": "integer", "minimum": 0, "maximum": MAX_TOKENS}
 _USD = {"type": "number", "minimum": 0, "maximum": MAX_USD}
@@ -180,15 +214,15 @@ TOOLS = [
                     "aceptacion, modo y nivel. force_new crea un run "
                     "nuevo aunque ya exista uno.",
      "inputSchema": _schema({
-         "objective": _STR, "repo": _STR, "acceptance": _STR,
+         "objective": _REQ_STR, "repo": _STR, "acceptance": _STR,
          "memory": _STR, "mode": _enum(MODES), "level": _enum(LEVELS),
          "force_new": _BOOL},
-         ["objective"])},
+         ["objective", "mode"])},
     {"name": "board_agent",
      "description": "Registra/actualiza un agente y sus suscripciones "
                     "(topics y files; admiten glob).",
      "inputSchema": _schema({
-         "name": _STR, "role": _STR, "topics": _CSV, "files": _CSV,
+         "name": _REQ_STR, "role": _REQ_STR, "topics": _CSV, "files": _CSV,
          "status": _enum(AGENT_STATUSES),
          "clear_topics": _BOOL, "clear_files": _BOOL},
          ["name", "role"])},
@@ -197,7 +231,7 @@ TOOLS = [
                     "done); active le entrega los avisos previos que "
                     "le tocan.",
      "inputSchema": _schema({
-         "name": _STR, "status": _enum(AGENT_STATUSES_ALL)},
+         "name": _REQ_STR, "status": _enum(AGENT_STATUSES_ALL)},
          ["name", "status"])},
     {"name": "board_publish",
      "description": "Publica un evento en la pizarra y lo entrega al "
@@ -206,9 +240,9 @@ TOOLS = [
                     "source/measurement; reply_to enlaza con el evento "
                     "padre; namespace aisla frentes paralelos.",
      "inputSchema": _schema({
-         "author": _STR,
+         "author": _REQ_STR,
          "type": _enum(EVENT_TYPES),
-         "summary": _STR,
+         "summary": _REQ_STR,
          "severity": _enum(SEVERITIES),
          "confidence": _enum(CONFIDENCES),
          "detail": _STR, "evidence": _STR,
@@ -224,18 +258,18 @@ TOOLS = [
     {"name": "board_inbox",
      "description": "Avisos sin confirmar de un agente (digest=true "
                     "resume por severidad).",
-     "inputSchema": _schema({"agent": _STR, "digest": _BOOL}, ["agent"])},
+     "inputSchema": _schema({"agent": _REQ_STR, "digest": _BOOL}, ["agent"])},
     {"name": "board_ack",
      "description": "Confirma un aviso con su impacto.",
      "inputSchema": _schema({
-         "agent": _STR, "seq": _SEQ, "impact": _enum(ACK_IMPACTS)},
+         "agent": _REQ_STR, "seq": _SEQ, "impact": _enum(ACK_IMPACTS)},
          ["agent", "seq", "impact"])},
     {"name": "board_ack_all",
      "description": "Confirma en masa los avisos pendientes de un "
                     "agente: solo info por defecto; include_important "
                     "incluye tambien important/critical.",
      "inputSchema": _schema({
-         "agent": _STR, "impact": _enum(ACK_IMPACTS),
+         "agent": _REQ_STR, "impact": _enum(ACK_IMPACTS),
          "include_important": _BOOL},
          ["agent", "impact"])},
     {"name": "board_task",
@@ -243,7 +277,7 @@ TOOLS = [
                     "parent y meta opcionales; redefinir una tarea viva "
                     "exige by/lease_token del dueno).",
      "inputSchema": _schema({
-         "id": _STR, "title": _STR, "detail": _STR,
+         "id": _REQ_STR, "title": _REQ_STR, "detail": _STR,
          "depends": _CSV, "files": _CSV, "namespace": _STR,
          "parent": _STR, "meta": {"type": "object"},
          "by": _STR, "lease_token": _STR},
@@ -251,13 +285,13 @@ TOOLS = [
     {"name": "board_claim",
      "description": "Un agente reclama una tarea (respeta dependencias "
                     "y lease del dueno actual).",
-     "inputSchema": _schema({"task": _STR, "agent": _STR},
+     "inputSchema": _schema({"task": _REQ_STR, "agent": _REQ_STR},
                             ["task", "agent"])},
     {"name": "board_task_status",
      "description": "Cambia el estado de una tarea; done exige evidencia "
                     "y no tener avisos importantes sin confirmar.",
      "inputSchema": _schema({
-         "task": _STR, "status": _enum(TASK_STATUSES),
+         "task": _REQ_STR, "status": _enum(TASK_STATUSES),
          "evidence": _STR, "result": _STR, "by": _STR,
          "lease_token": _STR},
          ["task", "status"])},
@@ -265,7 +299,7 @@ TOOLS = [
      "description": "Reserva patrones de archivo para un agente; falla "
                     "si otro agente ya los tiene reservados.",
      "inputSchema": _schema({
-         "agent": _STR, "files": _CSV, "task": _STR,
+         "agent": _REQ_STR, "files": _CSV_REQUIRED, "task": _STR,
          "ttl_min": {"type": "number", "exclusiveMinimum": 0,
                      "maximum": MAX_TTL_MIN,
                      "description": "caducidad de la reserva, minutos"}},
@@ -273,29 +307,29 @@ TOOLS = [
     {"name": "board_release",
      "description": "Libera las reservas de un agente (solo las de una "
                     "tarea si se pasa task).",
-     "inputSchema": _schema({"agent": _STR, "task": _STR}, ["agent"])},
+     "inputSchema": _schema({"agent": _REQ_STR, "task": _STR}, ["agent"])},
     {"name": "board_verdict",
      "description": "Veredicto independiente sobre un finding/claim "
                     "(el autor no puede verificarse a si mismo).",
      "inputSchema": _schema({
-         "seq": _SEQ, "by": _STR, "status": _enum(VERDICT_STATUSES),
+         "seq": _SEQ, "by": _REQ_STR, "status": _enum(VERDICT_STATUSES),
          "final_severity": _enum(FINAL_SEVERITIES),
-         "reason": _STR, "evidence": _STR},
+         "reason": _REQ_STR, "evidence": _STR},
          ["seq", "by", "status", "final_severity", "reason"])},
     {"name": "board_reject",
      "description": "Rechaza un finding/claim (veredicto rejected sin "
                     "severidad final).",
      "inputSchema": _schema({
-         "seq": _SEQ, "by": _STR, "reason": _STR, "evidence": _STR},
+         "seq": _SEQ, "by": _REQ_STR, "reason": _STR, "evidence": _STR},
          ["seq", "by"])},
     {"name": "board_answer",
      "description": "Responde una pregunta (evento question) al autor.",
-     "inputSchema": _schema({"seq": _SEQ, "author": _STR, "text": _STR},
+     "inputSchema": _schema({"seq": _SEQ, "author": _REQ_STR, "text": _REQ_STR},
                             ["seq", "author", "text"])},
     {"name": "board_heartbeat",
      "description": "Latido de un agente: renueva su presencia y el "
                     "lease de sus tareas running.",
-     "inputSchema": _schema({"agent": _STR, "token": _STR,
+     "inputSchema": _schema({"agent": _REQ_STR, "token": _STR,
                                "task": _STR}, ["agent"])},
     {"name": "board_reclaim",
      "description": "Lista tareas running con lease caducado y, si se "
@@ -306,7 +340,7 @@ TOOLS = [
                     "(objetivo, tarea, decisiones, buzon; delta=true "
                     "solo lo nuevo desde la ultima vez).",
      "inputSchema": _schema({
-         "agent": _STR, "task": _STR, "delta": _BOOL, "namespace": _STR},
+         "agent": _REQ_STR, "task": _STR, "delta": _BOOL, "namespace": _STR},
          ["agent"])},
     {"name": "board_snapshot",
      "description": "Estado de la pizarra (markdown, o JSON con "
@@ -324,13 +358,13 @@ TOOLS = [
     {"name": "board_remember",
      "description": "Anota una linea en la memoria persistente del run "
                     "(ruta de init --memory, o path si se pasa).",
-     "inputSchema": _schema({"text": _STR, "path": _STR}, ["text"])},
+     "inputSchema": _schema({"text": _REQ_STR, "path": _STR}, ["text"])},
     {"name": "board_wait",
      "description": "Espera bloqueando hasta que el agente tenga avisos "
                     "sin confirmar (important/critical; include_info "
                     "incluye info) o pase seconds (defecto CLI 60).",
      "inputSchema": _schema({
-         "agent": _STR,
+         "agent": _REQ_STR,
          "seconds": {"type": "number", "minimum": 0,
                      "maximum": MAX_WAIT_SECONDS},
          "since": {"type": "integer", "minimum": 0,
@@ -343,7 +377,7 @@ TOOLS = [
                     "opcionales (por defecto: claude, dueno de la tarea, "
                     "modo vigente).",
      "inputSchema": _schema({
-         "task": _STR, "input_tokens": _TOKENS,
+         "task": _REQ_STR, "input_tokens": _TOKENS,
          "output_tokens": _TOKENS, "usd": _USD,
          "provider": _STR, "agent": _STR, "model": _STR,
          "phase": _STR},
@@ -364,8 +398,10 @@ TOOLS = [
     {"name": "board_restore",
      "description": "Restaura la pizarra desde un backup validado "
                     "(integridad/version/tablas); exige yes=true.",
-     "inputSchema": _schema({"path": _STR, "yes": _BOOL},
-                            ["path", "yes"])},
+     "inputSchema": _schema(
+         {"path": _REQ_STR,
+          "yes": {"type": "boolean", "const": True}},
+         ["path", "yes"])},
     {"name": "board_integrity",
      "description": "Comprueba integridad de la pizarra "
                     "(integrity_check, claves foraneas, conteos).",
@@ -521,7 +557,14 @@ def _opt_bool(tool, args, key):
 
 
 def _opt_csv(tool, args, key):
-    """Texto con comas o lista de textos -> texto con comas (o None)."""
+    """Texto con comas o lista de textos -> texto con comas (o None).
+
+    En forma lista cada item es UN valor y no puede llevar comas:
+    board.py vuelve a partir el CSV por comas, asi que un glob como
+    "src/*.{py,js}" se reservaba como dos patrones inutiles con
+    ok:true (falsa proteccion). Se rechaza con -32602 en vez de
+    partirlo en silencio; la forma texto sigue siendo el CSV.
+    """
     v = args.get(key)
     if v is None or v == "" or v == []:
         return None
@@ -529,7 +572,16 @@ def _opt_csv(tool, args, key):
         return _check_text(tool, key, v)
     if isinstance(v, list) and all(isinstance(x, str) and x.strip()
                                    for x in v):
-        return ",".join(_check_text(tool, key, x.strip()) for x in v)
+        items = [x.strip() for x in v]
+        con_coma = [x for x in items if "," in x]
+        if con_coma:
+            raise InvalidParams(
+                f"{tool}: '{key}' en forma lista no admite comas en "
+                f"un item ({con_coma[0]!r}): board.py partiria el "
+                f"valor por la coma; pasa cada valor como item "
+                f"separado o usa la forma texto CSV",
+                {"tool": tool, "argument": key, "item": con_coma[0]})
+        return ",".join(_check_text(tool, key, x) for x in items)
     raise InvalidParams(
         f"{tool}: '{key}' debe ser texto con comas o lista de textos",
         {"tool": tool, "argument": key})
@@ -616,7 +668,39 @@ def _loads_strict(text):
                       parse_float=_parse_float)
 
 
-def run_board(db, tool, argv, timeout=60):
+class _Inflight:
+    """Peticion board_wait en curso en su hilo: permite que
+    notifications/cancelled mate su subproceso board.py."""
+
+    def __init__(self):
+        self.cancelled = threading.Event()
+        self._lock = threading.Lock()
+        self._proc = None
+
+    def register(self, proc):
+        with self._lock:
+            self._proc = proc
+            cancelado = self.cancelled.is_set()
+        if cancelado:  # cancelaron antes de arrancar el subproceso
+            _terminate(proc)
+
+    def cancel(self):
+        self.cancelled.set()
+        with self._lock:
+            proc = self._proc
+        if proc is not None:
+            _terminate(proc)
+
+
+def _terminate(proc):
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+    except OSError:
+        pass
+
+
+def run_board(db, tool, argv, timeout=60, inflight=None):
     # Red final: ningun argv con NUL/surrogates llega al subproceso
     # (subprocess lanzaria ValueError y caeria a -32603).
     for part in argv:
@@ -625,19 +709,86 @@ def run_board(db, tool, argv, timeout=60):
                 f"{tool}: argumento con NUL o surrogates solitarios",
                 {"tool": tool})
     try:
-        r = subprocess.run([sys.executable, BOARD, f"--db={db}", *argv],
-                           capture_output=True, text=True,
-                           encoding="utf-8", errors="replace",
-                           timeout=timeout)
-    except subprocess.TimeoutExpired:
-        return _tool_error(tool, f"{tool}: board.py no respondio en "
-                                 f"{timeout:g} s")
+        proc = subprocess.Popen(
+            [sys.executable, BOARD, f"--db={db}", *argv],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     except (OSError, ValueError) as e:
         return _tool_error(tool, f"{tool}: no se pudo ejecutar board.py: {e}")
-    text = (r.stdout or "").strip()
-    if r.returncode != 0:
-        err = (r.stderr or "").strip() or text or f"exit {r.returncode}"
-        return _tool_error(tool, err, code=r.returncode)
+    if inflight is not None:
+        inflight.register(proc)
+    out_buf, err_buf = bytearray(), bytearray()
+    totals = {}
+
+    def lector(nombre, stream, buf):
+        total = 0
+        try:
+            while True:
+                chunk = stream.read1(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                room = MAX_OUTPUT_BYTES - len(buf)
+                if room > 0:
+                    buf.extend(chunk[:room])
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+        totals[nombre] = total
+
+    hilos = [threading.Thread(target=lector, args=("out", proc.stdout,
+                                                    out_buf),
+                               daemon=True),
+             threading.Thread(target=lector, args=("err", proc.stderr,
+                                                    err_buf),
+                               daemon=True)]
+    for h in hilos:
+        h.start()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _terminate(proc)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        for h in hilos:
+            h.join(timeout=5)
+        return _tool_error(tool, f"{tool}: board.py no respondio en "
+                                 f"{timeout:g} s")
+    for h in hilos:
+        h.join(timeout=5)
+    if inflight is not None and inflight.cancelled.is_set():
+        return _tool_error(tool, f"{tool}: cancelado por el cliente")
+    out_total = totals.get("out", len(out_buf))
+    err_total = totals.get("err", len(err_buf))
+    text = bytes(out_buf).decode("utf-8", "replace").strip()
+    if proc.returncode != 0:
+        err = bytes(err_buf).decode("utf-8", "replace").strip() \
+            or text or f"exit {proc.returncode}"
+        if err_total > MAX_OUTPUT_BYTES:
+            err += (f"\n[stderr truncado: {err_total} bytes, "
+                    f"limite {MAX_OUTPUT_BYTES}]")
+        return _tool_error(tool, err, code=proc.returncode)
+    if out_total > MAX_OUTPUT_BYTES:
+        # Truncado declarado, nunca silencioso ni JSON partido: el
+        # cliente sabe que la salida no cabe y puede pedir una vista
+        # menor (snapshot sin --full, inbox, etc.).
+        preview = text[:8192]
+        result = _tool_error(
+            tool,
+            f"{tool}: salida de board.py de {out_total} bytes supera "
+            f"el limite de {MAX_OUTPUT_BYTES}; no se entrega "
+            f"truncada como si fuera completa. Vista previa:\n"
+            f"{preview}")
+        result["structuredContent"]["error"].update(
+            {"truncated": True, "output_bytes": out_total,
+             "output_limit": MAX_OUTPUT_BYTES})
+        return result
     structured = None
     try:
         parsed = _loads_strict(text)
@@ -649,12 +800,13 @@ def run_board(db, tool, argv, timeout=60):
         pass  # snapshot/context en markdown: solo texto
     return _tool_result(text, structured=structured)
 
-
-def board_backup(db, tool, args):
+def board_backup(db, tool, args, inflight=None):
     """Delega en el CLI backup (integridad previa, temporal atomico,
     sha256). Aqui solo se resuelve el destino por defecto y se rechaza
-    que el destino sea la propia pizarra, tambien via symlink/hardlink
-    (el CLI con --force reemplazaria el enlace sin avisar)."""
+    que el destino sea la propia pizarra O uno de sus sidecars vivos
+    (-wal/-shm/-journal/.board-marker.json), tambien via
+    symlink/hardlink: sobrescribir el WAL perderia transacciones sin
+    checkpoint igual que sobrescribir la db."""
     _check_args(tool, args, ("path", "overwrite", "force"))
     overwrite = _opt_bool(tool, args, "overwrite") \
         or _opt_bool(tool, args, "force")
@@ -663,16 +815,20 @@ def board_backup(db, tool, args):
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         dest = f"{db}.bak-{stamp}"
     dest = os.path.expanduser(dest)
-    if os.path.realpath(dest) == os.path.realpath(db) or (
-            os.path.exists(dest) and os.path.exists(db)
-            and os.path.samefile(dest, db)):
+    protegidos = [db + sufijo for sufijo in _DB_SIDECARS]
+    if os.path.realpath(dest) in {os.path.realpath(x)
+                                   for x in protegidos} or (
+            os.path.exists(dest) and any(
+                os.path.exists(x) and os.path.samefile(dest, x)
+                for x in protegidos)):
         return _tool_error(tool, f"{tool}: el destino es la propia "
-                                 f"pizarra: {dest}")
+                                 f"pizarra o uno de sus sidecars "
+                                 f"(-wal/-shm/-journal/marker): {dest}")
     argv = ["backup"]
     if overwrite:
         argv.append("--force")
     _pos(argv, dest)
-    result = run_board(db, tool, argv)
+    result = run_board(db, tool, argv, inflight=inflight)
     structured = result.get("structuredContent")
     if not result["isError"] and isinstance(structured, dict):
         structured["path"] = dest  # alias del 'backup' del CLI
@@ -681,7 +837,7 @@ def board_backup(db, tool, args):
     return result
 
 
-def call_tool(db, name, args):
+def call_tool(db, name, args, inflight=None):
     """Devuelve el resultado MCP de la herramienta.
 
     Lanza InvalidParams si los argumentos no validan; el llamador lo
@@ -693,7 +849,7 @@ def call_tool(db, name, args):
     t = name
     timeout = 60
     if t == "board_backup":
-        return board_backup(db, t, args)
+        return board_backup(db, t, args, inflight=inflight)
     if t == "board_init":
         _check_args(t, args, ("objective", "repo", "acceptance", "memory",
                               "mode", "level", "force_new"))
@@ -702,10 +858,10 @@ def call_tool(db, name, args):
         _add(argv, "--repo", _opt_str(t, args, "repo"))
         _add(argv, "--acceptance", _opt_str(t, args, "acceptance"))
         _add(argv, "--memory", _opt_str(t, args, "memory"))
-        _add(argv, "--mode", _opt_enum(t, args, "mode", MODES))
         _add(argv, "--level", _opt_enum(t, args, "level", LEVELS))
         if _opt_bool(t, args, "force_new"):
             argv.append("--force-new")
+        _add(argv, "--mode", _req_enum(t, args, "mode", MODES))
     elif t == "board_agent":
         _check_args(t, args, ("name", "role", "topics", "files",
                               "status", "clear_topics", "clear_files"))
@@ -949,7 +1105,7 @@ def call_tool(db, name, args):
         raise InvalidParams(f"herramienta desconocida: {name}",
                             {"tool": name,
                              "available_tools": sorted(TOOL_NAMES)})
-    return run_board(db, t, argv, timeout=timeout)
+    return run_board(db, t, argv, timeout=timeout, inflight=inflight)
 
 
 # --- protocolo JSON-RPC / MCP --------------------------------------------
@@ -990,9 +1146,18 @@ def _find_dirty(value):
     return None
 
 
-def handle(db, msg):
+def _id_key(mid):
+    """Clave de registro de una peticion en curso: distingue 1, 1.0 y
+    "1" (ids distintos en JSON-RPC aunque Python los iguale)."""
+    return json.dumps(mid, ensure_ascii=False, sort_keys=True)
+
+
+def handle(db, msg, registry=None, inflight=None):
     """Procesa un mensaje ya parseado. Devuelve la respuesta o None si
-    es una notificacion (sin id) y no hay nada que responder."""
+    es una notificacion (sin id) y no hay nada que responder.
+    registry: dict _id_key -> _Inflight de los board_wait en curso,
+    para atender notifications/cancelled. inflight: el _Inflight de
+    ESTA peticion si corre en su hilo (board_wait)."""
     if not isinstance(msg, dict):
         return _error(None, -32600,
                       "peticion invalida: el mensaje debe ser un objeto "
@@ -1060,8 +1225,19 @@ def handle(db, msg):
             arguments = params.get("arguments", {})
             if arguments is None:
                 arguments = {}
-            result = call_tool(db, name, arguments)
+            result = call_tool(db, name, arguments, inflight=inflight)
         elif method.startswith("notifications/"):
+            if method == "notifications/cancelled" and registry:
+                destino = registry.get(_id_key(params.get("requestId")))
+                if destino is not None:
+                    destino.cancel()
+            if has_id:
+                # Con id no es notificacion: responder, o el cliente
+                # espera para siempre una respuesta que nunca llega.
+                return _error(mid, -32601,
+                              f"metodo no soportado como peticion: "
+                              f"{method} (las notificaciones van sin id)",
+                              {"method": method})
             return None
         else:
             if not has_id:
@@ -1087,16 +1263,57 @@ def handle(db, msg):
     return {"jsonrpc": "2.0", "id": mid, "result": result}
 
 
+def _read_lines(stream):
+    """Lineas de stdin con techo MAX_LINE_BYTES: una linea mayor se
+    descarta entera (hasta el siguiente salto) y se entrega como
+    (None, True) para responder -32600 sin cargarla en memoria."""
+    while True:
+        raw = stream.readline(MAX_LINE_BYTES + 2)
+        if not raw:
+            return
+        contenido = len(raw) - (1 if raw.endswith(b"\n") else 0)
+        if contenido > MAX_LINE_BYTES:
+            while not raw.endswith(b"\n"):
+                raw = stream.readline(65536)
+                if not raw:
+                    break
+            yield None, True
+            continue
+        yield raw, False
+
+
+def _is_wait_call(msg):
+    if not isinstance(msg, dict) or msg.get("method") != "tools/call":
+        return False
+    params = msg.get("params")
+    return isinstance(params, dict) and params.get("name") == "board_wait"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--db", required=True, help="ruta de board.db")
     a = ap.parse_args()
-    for raw in sys.stdin.buffer:
+    # board_wait en su hilo (ping/otras tools/cancelacion no esperan
+    # hasta 3600 s); el resto en linea y en orden, para que una sesion
+    # publish->inbox siga viendo el publish. Al EOF se espera a los
+    # wait en curso: cerrar stdin tras mandar las peticiones (sesion
+    # por lote) no debe perder su respuesta.
+    registry = {}
+    hilos = []
+    for raw, too_long in _read_lines(sys.stdin.buffer):
+        if too_long:
+            resp = _error(None, -32600,
+                          f"linea supera el limite de "
+                          f"{MAX_LINE_BYTES} bytes; descartada")
+            if not _emit(resp):
+                break
+            continue
         try:
             line = raw.decode("utf-8").strip()
         except UnicodeDecodeError as e:
             resp = _error(None, -32700, f"linea no es UTF-8 valido: {e}")
-            _emit(resp)
+            if not _emit(resp):
+                break
             continue
         if not line:
             continue
@@ -1106,21 +1323,67 @@ def main():
             # JSON roto, NaN/Infinity literales o por desbordamiento,
             # anidamiento excesivo: -32700 y el servidor sigue vivo.
             resp = _error(None, -32700, f"JSON invalido: {e}")
-        else:
-            try:
-                resp = handle(a.db, msg)
-            except Exception as e:  # red de seguridad final
-                mid = msg.get("id") if isinstance(msg, dict) else None
-                resp = _error(mid if _valid_id(mid) else None, -32603,
-                              f"error interno: {e}",
-                              {"exception_type": type(e).__name__})
+            if not _emit(resp):
+                break
+            continue
+        if _is_wait_call(msg):
+            vivos = [h for h in hilos if h.is_alive()]
+            if len(vivos) >= MAX_CONCURRENT_WAITS:
+                mid = msg.get("id")
+                if "id" in msg and _valid_id(mid):
+                    if not _emit(_error(
+                            mid, -32603,
+                            f"demasiados board_wait concurrentes "
+                            f"(max {MAX_CONCURRENT_WAITS})")):
+                        break
+                continue
+            inflight = _Inflight()
+            clave = _id_key(msg.get("id")) if "id" in msg else None
+            if clave is not None:
+                registry[clave] = inflight
+
+            def espera(msg=msg, inflight=inflight, clave=clave):
+                try:
+                    resp = handle(a.db, msg, registry=registry,
+                                  inflight=inflight)
+                except Exception as e:  # red de seguridad final
+                    mid = msg.get("id")
+                    resp = _error(mid if _valid_id(mid) else None,
+                                  -32603, f"error interno: {e}",
+                                  {"exception_type": type(e).__name__})
+                finally:
+                    if clave is not None:
+                        registry.pop(clave, None)
+                # Cancelada: el cliente ya no espera respuesta.
+                if resp is not None and not inflight.cancelled.is_set():
+                    _emit(resp)
+
+            hilo = threading.Thread(target=espera, daemon=True)
+            hilos.append(hilo)
+            hilo.start()
+            continue
+        try:
+            resp = handle(a.db, msg, registry=registry)
+        except Exception as e:  # red de seguridad final
+            mid = msg.get("id") if isinstance(msg, dict) else None
+            resp = _error(mid if _valid_id(mid) else None, -32603,
+                          f"error interno: {e}",
+                          {"exception_type": type(e).__name__})
         if resp is not None and not _emit(resp):
-            return
+            for inflight in list(registry.values()):
+                inflight.cancel()
+            break
+    for hilo in hilos:
+        hilo.join()
+
+
+_EMIT_LOCK = threading.Lock()
 
 
 def _emit(resp):
     """Escribe una respuesta JSON valida (allow_nan=False: jamas sale
-    NaN/Infinity por stdout). False si el cliente cerro el tubo."""
+    NaN/Infinity por stdout), atomica entre hilos y con techo de
+    tamano. False si el cliente cerro el tubo."""
     try:
         line = json.dumps(resp, ensure_ascii=False, allow_nan=False)
     except (ValueError, UnicodeEncodeError) as e:
@@ -1129,10 +1392,18 @@ def _emit(resp):
             _error(mid if _valid_id(mid) else None, -32603,
                    f"respuesta no serializable: {e}"),
             ensure_ascii=False, allow_nan=False)
-    try:
-        print(line, flush=True)
-    except BrokenPipeError:
-        return False
+    if len(line.encode("utf-8", "replace")) > MAX_RESPONSE_BYTES:
+        mid = resp.get("id") if isinstance(resp, dict) else None
+        line = json.dumps(
+            _error(mid if _valid_id(mid) else None, -32603,
+                   f"respuesta supera el limite de "
+                   f"{MAX_RESPONSE_BYTES} bytes; pide una vista menor"),
+            ensure_ascii=False, allow_nan=False)
+    with _EMIT_LOCK:
+        try:
+            print(line, flush=True)
+        except BrokenPipeError:
+            return False
     return True
 
 

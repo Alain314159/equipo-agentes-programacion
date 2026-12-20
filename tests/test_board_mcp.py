@@ -5,6 +5,7 @@ Cada sesion manda todas las lineas de una vez y recoge las respuestas:
 asi se comprueba tambien que una notificacion no genera respuesta (si
 generara, sobraria una linea y los ids no cuadrarian).
 """
+import importlib.util
 import json
 import os
 import shutil
@@ -12,6 +13,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -370,6 +372,133 @@ class McpTest(unittest.TestCase):
                          "2025-03-26")
         self.assertEqual(resps[3]["result"]["structuredContent"]
                          ["items"][0]["summary"], "hola equipo")
+
+
+    # --- regresion c10-mcp (z27 F1-F6 + z40 linea MCP) ------------------
+
+    def test_wait_no_bloquea_ping(self):
+        inicio = time.monotonic()
+        resps = self.session([
+            call(1, "board_wait", {"agent": "ana", "seconds": 3}),
+            req(2, "ping"),
+        ])
+        # ping responde antes de que acabe la espera de 3 s
+        self.assertEqual([r["id"] for r in resps], [2, 1], resps)
+        self.assertEqual(resps[0]["result"], {})
+        self.assertFalse(resps[1]["result"]["isError"], resps[1])
+        self.assertLess(time.monotonic() - inicio, 30)
+
+    def test_wait_cancelado_no_bloquea_ni_responde(self):
+        inicio = time.monotonic()
+        resps = self.session([
+            call(1, "board_wait", {"agent": "ana", "seconds": 60}),
+            req(2, "ping"),
+            {"jsonrpc": "2.0", "method": "notifications/cancelled",
+             "params": {"requestId": 1}},
+        ])
+        self.assertEqual([r["id"] for r in resps], [2], resps)
+        # sin cancelacion la sesion tardaria 60 s de espera
+        self.assertLess(time.monotonic() - inicio, 30)
+
+    def test_csv_lista_con_coma_rechazado(self):
+        resps = self.session([
+            call(1, "board_reserve",
+                 {"agent": "ana", "files": ["src/*.{py,js}"]}),
+            call(2, "board_publish",
+                 {"author": "ana", "type": "note", "summary": "x",
+                  "topics": ["uno,dos"]}),
+            call(3, "board_reserve",
+                 {"agent": "ana", "files": ["src/a.py", "src/b.py"]}),
+        ])
+        for resp, arg in ((resps[0], "files"), (resps[1], "topics")):
+            self.assertEqual(resp["error"]["code"], -32602, resp)
+            self.assertEqual(resp["error"]["data"]["argument"], arg)
+        self.assertFalse(resps[2]["result"]["isError"], resps[2])
+        self.assertEqual(
+            sorted(resps[2]["result"]["structuredContent"]["reserved"]),
+            ["src/a.py", "src/b.py"])
+
+    def test_backup_no_sobrescribe_sidecars(self):
+        centinelas = {}
+        for sufijo in ("-wal", "-shm", "-journal",
+                       ".board-marker.json"):
+            ruta = self.db + sufijo
+            with open(ruta, "w", encoding="utf-8") as f:
+                f.write("centinela" + sufijo)
+            centinelas[ruta] = "centinela" + sufijo
+        enlace = os.path.join(self.dir, "enlace-wal")
+        os.symlink(self.db + "-wal", enlace)
+        destinos = list(centinelas) + [enlace]
+        resps = self.session([
+            call(i, "board_backup", {"path": d, "overwrite": True})
+            for i, d in enumerate(destinos)])
+        for resp in resps:
+            self.assertTrue(resp["result"]["isError"], resp)
+        for ruta, contenido in centinelas.items():
+            with open(ruta, encoding="utf-8") as f:
+                self.assertEqual(f.read(), contenido)
+
+    def test_notifications_con_id_responden_32601(self):
+        resps = self.session([
+            req(6, "notifications/cancelled", {"requestId": 99}),
+            req(7, "notifications/initialized"),
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            req(8, "ping"),
+        ])
+        self.assertEqual([r["id"] for r in resps], [6, 7, 8])
+        self.assertEqual([r["error"]["code"] for r in resps[:2]],
+                         [-32601, -32601])
+        self.assertEqual(resps[2]["result"], {})
+
+    def test_linea_enorme_rechazada_y_servidor_vivo(self):
+        enorme = json.dumps(req(1, "ping", {"x": "A" * 1_100_000}))
+        resps = self.session([enorme, req(2, "ping")])
+        self.assertEqual(resps[0]["error"]["code"], -32600, resps[0])
+        self.assertIsNone(resps[0]["id"])
+        self.assertEqual(resps[1]["result"], {})
+
+    def test_salida_enorme_truncado_declarado(self):
+        spec = importlib.util.spec_from_file_location("board_mcp_c10",
+                                                      MCP)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod.MAX_OUTPUT_BYTES = 64  # snapshot real supera 64 bytes
+        result = mod.run_board(self.db, "board_snapshot",
+                               ["snapshot", "--json", "--full"])
+        self.assertTrue(result["isError"], result)
+        error = result["structuredContent"]["error"]
+        self.assertTrue(error["truncated"])
+        self.assertGreater(error["output_bytes"], 64)
+        self.assertEqual(error["output_limit"], 64)
+        self.assertIn("supera el limite",
+                      result["content"][0]["text"])
+
+    def test_schema_refleja_requisitos(self):
+        (resp,) = self.session([req(1, "tools/list")])
+        tools = {t["name"]: t["inputSchema"]
+                 for t in resp["result"]["tools"]}
+        self.assertIn("mode", tools["board_init"]["required"])
+        files = tools["board_reserve"]["properties"]["files"]
+        self.assertEqual(files["minItems"], 1)
+        self.assertEqual(files["minLength"], 1)
+        self.assertIn("[^,]", files["items"]["pattern"])
+        self.assertEqual(
+            tools["board_restore"]["properties"]["yes"]["const"], True)
+        self.assertEqual(
+            tools["board_inbox"]["properties"]["agent"]["minLength"], 1)
+        # y la validacion coincide con el schema anunciado
+        resps = self.session([
+            call(1, "board_init", {"objective": "x"}),
+            call(2, "board_reserve", {"agent": "ana", "files": []}),
+            call(3, "board_restore",
+                 {"path": self.db, "yes": False}),
+        ])
+        self.assertEqual([r["error"]["code"] for r in resps],
+                         [-32602, -32602, -32602], resps)
+        self.assertEqual(
+            [r["error"]["data"]["argument"] for r in resps],
+            ["mode", "files", "yes"])
+
 
 
 if __name__ == "__main__":

@@ -189,7 +189,8 @@ TOOLS = [
                     "(topics y files; admiten glob).",
      "inputSchema": _schema({
          "name": _STR, "role": _STR, "topics": _CSV, "files": _CSV,
-         "status": _enum(AGENT_STATUSES)},
+         "status": _enum(AGENT_STATUSES),
+         "clear_topics": _BOOL, "clear_files": _BOOL},
          ["name", "role"])},
     {"name": "board_agent_status",
      "description": "Cambia el estado de un agente (planned, active o "
@@ -706,13 +707,18 @@ def call_tool(db, name, args):
         if _opt_bool(t, args, "force_new"):
             argv.append("--force-new")
     elif t == "board_agent":
-        _check_args(t, args, ("name", "role", "topics", "files", "status"))
+        _check_args(t, args, ("name", "role", "topics", "files",
+                              "status", "clear_topics", "clear_files"))
         argv = ["agent"]
         _add(argv, "--role", _req_str(t, args, "role"))
         _add(argv, "--topics", _opt_csv(t, args, "topics"))
         _add(argv, "--files", _opt_csv(t, args, "files"))
         _add(argv, "--status",
              _opt_enum(t, args, "status", AGENT_STATUSES))
+        if _opt_bool(t, args, "clear_topics"):
+            argv.append("--clear-topics")
+        if _opt_bool(t, args, "clear_files"):
+            argv.append("--clear-files")
         _pos(argv, _req_str(t, args, "name"))
     elif t == "board_agent_status":
         _check_args(t, args, ("name", "status"))

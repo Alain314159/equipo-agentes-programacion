@@ -191,7 +191,19 @@ FINAL_SEVERITIES = {"critica", "alta", "media", "baja"}
 RESERVED_META = {"verdict", "verifier", "verdict_at", "verdict_reason",
                  "verdict_evidence", "verdict_history", "final_severity",
                  "status", "verified_by", "confirmed_by", "rejected_by",
-                 "_board", "lease_token", "run_id"}
+                 "_board", "lease_token", "run_id", "verdict_after_seq"}
+# Cotas CLI (las mismas que board_mcp): enteros SQLite y coste sano.
+MAX_SEQ = 2 ** 63 - 1
+MAX_TOKENS = 10 ** 15
+MAX_USD = 10 ** 9
+MAX_META_BYTES = 65536
+MAX_META_DEPTH = 32
+MAX_META_NODES = 10000
+LEAD_ROLES = {"lider", "leader", "lead", "coordinador", "coordinator",
+              "jefe"}
+# Tipos de gobierno: supersederlos exige autor o lider.
+GOVERNANCE_TYPES = {"final-report", "protocol", "security-scope",
+                    "mode-change", "phase0", "approval"}
 SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 FAILURE_EVIDENCE = ("fallaron", "fallo", "failed", "failure", "en rojo",
                     "tests rojos", "no pasa", "no pasan", "sin probar",
@@ -348,25 +360,86 @@ def csv(s):
     return [x.strip() for x in (s or "").split(",") if x.strip()]
 
 
+def _strip_format(s):
+    """Quita caracteres de formato invisibles (Cf: ZWSP/ZWNJ/ZWJ,
+    FEFF, soft-hyphen, bidi) y selectores de variacion."""
+    return "".join(c for c in str(s or "")
+                   if unicodedata.category(c) != "Cf"
+                   and not (0xFE00 <= ord(c) <= 0xFE0F))
+
+
 def _norm_word(s):
-    t = unicodedata.normalize("NFKD", (s or "").strip().lower())
-    return "".join(c for c in t if not unicodedata.combining(c))
+    t = unicodedata.normalize(
+        "NFKD", _strip_format(s).strip().casefold())
+    t = "".join(c for c in t if not unicodedata.combining(c))
+    return t.replace("ı", "i")
+
+
+# Confundeables conocidos (cirilico/griego que se lee como latino):
+# el esqueleto de identidad los pliega, asi un homogrifo no crea un
+# agente visualmente identico ni permite autoverdict. Nombres en
+# esos alfabetos siguen funcionando: el pliegue es consistente en
+# registro y busqueda.
+_CONFUSABLES = {
+    "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "у": "y",
+    "х": "x", "і": "i", "ј": "j", "ѕ": "s", "һ": "h", "ԁ": "d",
+    "к": "k", "м": "m", "н": "h", "т": "t", "в": "b", "А": "a",
+    "В": "b", "Е": "e", "К": "k", "М": "m", "Н": "h", "О": "o",
+    "Р": "p", "С": "c", "Т": "t", "Х": "x", "І": "i", "Ј": "j",
+    "Ѕ": "s", "α": "a", "ε": "e", "ι": "i", "κ": "k", "ν": "v",
+    "ο": "o", "ρ": "p", "τ": "t", "υ": "u", "χ": "x", "Α": "a",
+    "Β": "b", "Ε": "e", "Η": "h", "Ι": "i", "Κ": "k", "Μ": "m",
+    "Ν": "n", "Ο": "o", "Ρ": "p", "Τ": "t", "Χ": "x", "Ζ": "z",
+}
 
 
 def norm_agent(name):
-    """Identidad de agente: strip + casefold (y espacios internos
-    colapsados). ' ANA ', 'Ana' y 'ana' son el mismo agente."""
-    return " ".join(str(name or "").strip().casefold().split())
+    """Identidad de agente: NFKC (fullwidth/NFD colapsan), sin
+    caracteres de formato, casefold, esqueleto de confundeables y
+    espacios colapsados. ' ANA ', 'аna' (cirilica) y 'ana' con
+    zero-width son el mismo agente."""
+    t = unicodedata.normalize("NFKC", _strip_format(name))
+    t = "".join(_CONFUSABLES.get(c, c) for c in t)
+    t = t.casefold().replace("ı", "i")
+    # casefold de İ deja i + punto combinante: fuera, irem == İrem.
+    t = t.replace("̇", "")
+    return " ".join(t.split())
+
+
+def _visible_text(s):
+    return _strip_format(s).strip()
 
 
 def _finite_number(v):
-    return (isinstance(v, (int, float)) and not isinstance(v, bool)
-            and math.isfinite(v))
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    if isinstance(v, int):
+        return abs(v) <= MAX_SEQ
+    return math.isfinite(v)
 
 
 def _clean_text(v, minimum=2):
-    return (isinstance(v, str) and len(v.strip()) >= minimum
-            and v.strip().casefold() not in PLACEHOLDERS)
+    """Texto real, no placeholder: sin invisibles, con letras o
+    digitos, longitud visible >= minimum, y no compuesto solo de
+    placeholders/puntuacion/repeticiones ('ok.', 'xx', 'ok ok',
+    '..........', 'xxxxxxxxxx' no valen)."""
+    if not isinstance(v, str):
+        return False
+    t = _visible_text(v)
+    if len(t) < minimum:
+        return False
+    core = [c for c in t.casefold() if c.isalnum()]
+    if not core:
+        return False
+    tokens = [tok.strip(".,;:!?¡¿()[]{}<>\"'«»-_/\\|")
+              for tok in t.casefold().split()]
+    tokens = [tok for tok in tokens if tok]
+    if tokens and all(tok in PLACEHOLDERS or len(set(tok)) == 1
+                      for tok in tokens):
+        return False
+    if len(core) >= 2 and len(set(core)) == 1:
+        return False
+    return True
 
 
 def norm_url(url):
@@ -420,7 +493,8 @@ def norm_topic(t):
 def norm_path(p):
     """Ruta normalizada: sin ./, barras unificadas, sin barra final,
     segmentos . resueltos, minusculas (matching insensible a caso)."""
-    p = (p or "").strip().replace("\\", "/")
+    p = unicodedata.normalize(
+        "NFC", _strip_format(p)).strip().replace("\\", "/")
     parts = []
     for seg in p.split("/"):
         if seg in ("", "."):
@@ -457,7 +531,11 @@ def _glob_regex(pattern, kind):
                     out.append("(?:.*/)?")
                     i += 3
                 elif i > 0 and pattern[i - 1] == "/" and i + 2 == n:
-                    out.append(".*")
+                    # /** final casa el directorio y todo debajo;
+                    # el '/' ya emitido se retira y va opcional.
+                    if out and out[-1] == "/":
+                        out.pop()
+                    out.append("(?:/.*)?")
                     i += 2
                 else:
                     out.append(".*")
@@ -470,7 +548,7 @@ def _glob_regex(pattern, kind):
             i += 1
         elif c == "[":
             j = i + 1
-            if j < n and pattern[j] in "!^":
+            if j < n and pattern[j] == "!":
                 j += 1
             if j < n and pattern[j] == "]":
                 j += 1
@@ -480,10 +558,21 @@ def _glob_regex(pattern, kind):
                 out.append(re.escape(c))
                 i += 1
             else:
+                # [!..] niega; [^..] es clase positiva con '^'
+                # literal (glob, no regex). Clase invalida legada
+                # ([z-a] ya guardada) degrada a literal: nunca
+                # re.error suelto en operaciones de otros.
                 stuff = pattern[i + 1:j].replace("\\", "\\\\")
                 if stuff.startswith("!"):
-                    stuff = "^" + stuff[1:]
-                out.append("[" + stuff + "]")
+                    stuff = "^" + stuff[1:].replace("^", "\\^")
+                elif stuff.startswith("^"):
+                    stuff = "\\" + stuff
+                try:
+                    re.compile("[" + stuff + "]")
+                except re.error:
+                    out.append(re.escape(pattern[i:j + 1]))
+                else:
+                    out.append("[" + stuff + "]")
                 i = j + 1
         else:
             out.append(re.escape(c))
@@ -493,6 +582,50 @@ def _glob_regex(pattern, kind):
 
 def _has_glob(p):
     return any(c in p for c in "*?[")
+
+
+def validate_pattern(pattern, kind="file"):
+    """Patron aceptable al registrarlo (reserva/suscripcion/evento):
+    clase invalida tipo [z-a] se rechaza aqui, no envenena la
+    pizarra para operaciones posteriores de otros agentes."""
+    p = norm_path(pattern) if kind == "file" else norm_topic(pattern)
+    i, n = 0, len(p)
+    while i < n:
+        if p[i] != "[":
+            i += 1
+            continue
+        j = i + 1
+        if j < n and p[j] == "!":
+            j += 1
+        if j < n and p[j] == "]":
+            j += 1
+        start = j
+        while j < n and p[j] != "]":
+            j += 1
+        if j >= n:
+            break  # '[' sin cerrar: literal, como en _glob_regex
+        body = p[start:j]
+        k = 0
+        while k < len(body):
+            if k + 2 < len(body) and body[k + 1] == "-":
+                if ord(body[k]) > ord(body[k + 2]):
+                    raise SystemExit(
+                        f"patron invalido: {pattern!r} (rango de clase"
+                        f" invertido [{body}])")
+                k += 3
+            else:
+                k += 1
+        i = j + 1
+    try:
+        _glob_regex(p, kind)
+    except re.error as e:
+        raise SystemExit(f"patron invalido: {pattern!r} ({e})")
+    return p
+
+
+def validate_patterns(patterns, kind="file"):
+    for p in patterns:
+        validate_pattern(p, kind)
 
 
 def pattern_match(pattern, value, kind="file"):
@@ -512,13 +645,9 @@ def pattern_match(pattern, value, kind="file"):
     if _glob_regex(pattern, kind).match(value):
         return True
     if kind == "file" and not _has_glob(value):
-        # El evento habla de un directorio: afecta a suscritos bajo el.
-        static = re.split(r"[*?\[]", pattern, maxsplit=1)[0]
-        static_dir = static.rsplit("/", 1)[0] if "/" in static else ""
-        if static_dir == value or static_dir.startswith(value + "/"):
-            return True
-        if static.startswith(value + "/"):
-            return True
+        # El evento habla de un directorio: afecta a suscritos cuyo
+        # patron casa algo bajo el (*/a.py afecta a src).
+        return patterns_overlap(pattern, value)
     return False
 
 
@@ -526,81 +655,123 @@ def match_any(patterns, values, kind="file"):
     return any(pattern_match(p, v, kind) for p in patterns for v in values)
 
 
-def _class_chars(seg):
-    """Conjunto de caracteres de un segmento que es solo una clase
-    [ab]/[a-c]/[!a], o None si no es expandible de forma segura."""
-    m = re.fullmatch(r"\[(!|\^)?([^\]]+)\]", seg)
-    if not m:
-        return None
-    neg, body = bool(m.group(1)), m.group(2)
-    chars, i = set(), 0
-    while i < len(body):
-        if i + 2 < len(body) and body[i + 1] == "-":
-            lo, hi = ord(body[i]), ord(body[i + 2])
-            if hi - lo > 128:
-                return None
-            chars.update(chr(c) for c in range(lo, hi + 1))
-            i += 3
+def _segment_tokens(seg):
+    """Tokens de un segmento glob: ('lit',c) ('any',) ('star',)
+    ('class', neg, frozenset). [!..] niega, [^..] es positiva con
+    '^' literal. Clase invalida legada = literales."""
+    toks, i, n = [], 0, len(seg)
+    while i < n:
+        c = seg[i]
+        if c == "*":
+            toks.append(("star",)); i += 1
+        elif c == "?":
+            toks.append(("any",)); i += 1
+        elif c == "[":
+            j = i + 1
+            neg = j < n and seg[j] == "!"
+            if neg:
+                j += 1
+            if j < n and seg[j] == "]":
+                j += 1
+            start = j
+            while j < n and seg[j] != "]":
+                j += 1
+            if j >= n:
+                toks.append(("lit", c)); i += 1
+                continue
+            body, chars, k, valid = seg[start:j], set(), 0, True
+            while k < len(body):
+                if k + 2 < len(body) and body[k + 1] == "-":
+                    lo, hi = ord(body[k]), ord(body[k + 2])
+                    if hi < lo or hi - lo > 512:
+                        valid = False
+                        break
+                    chars.update(chr(x) for x in range(lo, hi + 1))
+                    k += 3
+                else:
+                    chars.add(body[k]); k += 1
+            if valid and chars:
+                toks.append(("class", neg, frozenset(chars)))
+            else:
+                toks.extend(("lit", ch) for ch in seg[i:j + 1])
+            i = j + 1
         else:
-            chars.add(body[i]); i += 1
-    if neg:
-        return ("neg", frozenset(chars))
-    return ("pos", frozenset(chars))
+            toks.append(("lit", c)); i += 1
+    return toks
+
+
+def _token_matches(tok, ch):
+    if tok[0] == "lit":
+        return tok[1] == ch
+    if tok[0] in ("any", "star"):
+        return ch != "/"
+    return (ch in tok[2]) != tok[1] and ch != "/"
 
 
 def _segment_overlap(a, b):
-    if a == b or a == "*" or b == "*":
+    """Interseccion exacta de dos segmentos glob (NFA producto):
+    existe una cadena que casa ambos. Sin falsos positivos de
+    clases negadas/prefijos ni falsos negativos."""
+    if a == b:
         return True
-    ca, cb = _class_chars(a), _class_chars(b)
-    if ca and cb:
-        if ca[0] == cb[0] == "pos":
-            return bool(ca[1] & cb[1])
-        if ca[0] == cb[0] == "neg":
-            return True  # dos complementos siempre comparten algo
-        pos, neg = (ca, cb) if ca[0] == "pos" else (cb, ca)
-        return bool(pos[1] - neg[1])
-    if not _has_glob(a):
-        return bool(_glob_regex(b, "file").match(a))
-    if not _has_glob(b):
-        return bool(_glob_regex(a, "file").match(b))
-    # Ambos glob: prefijos/sufijos literales compatibles y, si el
-    # segmento es clase+literal, la clase debe poder casar.
-    def parts(p):
-        pre = re.split(r"[*?\[]", p, maxsplit=1)[0]
-        suf = re.split(r"[*?\]]", p)[-1] if not p.endswith(("]", "*")) else ""
-        return pre, suf
-    pa, sa = parts(a)
-    pb, sb = parts(b)
-    if pa and pb and not (pa.startswith(pb) or pb.startswith(pa)):
-        return False
-    if sa and sb and not (sa.endswith(sb) or sb.endswith(sa)):
-        return False
-    # Sufijo literal tras clase: [ab].py vs [cd].py ya cubierto arriba;
-    # [ab]x vs [cd]x: clases disjuntas con mismo resto no solapan.
-    ma = re.match(r"(\[[^\]]+\])(.*)$", a)
-    mb = re.match(r"(\[[^\]]+\])(.*)$", b)
-    if ma and mb and ma.group(2) == mb.group(2):
-        ka, kb = _class_chars(ma.group(1)), _class_chars(mb.group(1))
-        if ka and kb and ka[0] == kb[0] == "pos" and not (ka[1] & kb[1]):
-            return False
-    return True
+    ta, tb = _segment_tokens(a), _segment_tokens(b)
+    reps = set()
+    for tok in ta + tb:
+        if tok[0] == "lit":
+            reps.add(tok[1])
+        elif tok[0] == "class":
+            reps.update(tok[2])
+    reps.discard("/")
+    other = "\ue000"
+    while other in reps:
+        other = chr(ord(other) + 1)
+    reps.add(other)
+
+    def closure(states, toks):
+        out = set(states)
+        stack = list(states)
+        while stack:
+            i = stack.pop()
+            if i < len(toks) and toks[i][0] == "star" \
+                    and i + 1 not in out:
+                out.add(i + 1); stack.append(i + 1)
+        return frozenset(out)
+
+    start = (closure({0}, ta), closure({0}, tb))
+    seen, stack = {start}, [start]
+    while stack:
+        sa, sb = stack.pop()
+        if len(ta) in sa and len(tb) in sb:
+            return True
+        for ch in reps:
+            na = {i if ta[i][0] == "star" else i + 1
+                  for i in sa if i < len(ta)
+                  and _token_matches(ta[i], ch)}
+            if not na:
+                continue
+            nb = {j if tb[j][0] == "star" else j + 1
+                  for j in sb if j < len(tb)
+                  and _token_matches(tb[j], ch)}
+            if not nb:
+                continue
+            state = (closure(na, ta), closure(nb, tb))
+            if state not in seen:
+                seen.add(state); stack.append(state)
+    return False
 
 
 def patterns_overlap(p1, p2):
-    """Solape entre dos patrones de ruta (reservas/suscripciones):
-    glob-glob, directorio y rutas equivalentes incluidos. DP con
-    memoizacion: ** consume cero segmentos de su lado o uno del otro,
-    nunca se llama a si mismo con el mismo (i,j)."""
+    """Solape entre dos patrones de ruta: existe una ruta que casa
+    ambos, contando que un literal es tambien directorio (casa lo
+    que cuelga de el: 'src' solapa con '*/a.py'). DP por segmentos
+    con **; el lado literal se expande a literal/**."""
     a, b = norm_path(p1), norm_path(p2)
     if not a or not b:
         return False
     if a == b:
         return True
-    if not _has_glob(a):
-        return pattern_match(b, a) or pattern_match(a, _static_prefix(b))
-    if not _has_glob(b):
-        return pattern_match(a, b) or pattern_match(b, _static_prefix(a))
-    sa, sb = a.split("/"), b.split("/")
+    sa = a.split("/") + ([] if _has_glob(a) else ["**"])
+    sb = b.split("/") + ([] if _has_glob(b) else ["**"])
     from functools import lru_cache
 
     @lru_cache(maxsize=None)
@@ -839,6 +1010,37 @@ def _migration_needed(db):
     return _reconcile_needed(db)
 
 
+_FULL_SCHEMA = None
+
+
+def _full_schema():
+    """Tablas/columnas del esquema actual, derivadas de SCHEMA."""
+    global _FULL_SCHEMA
+    if _FULL_SCHEMA is None:
+        mem = sqlite3.connect(":memory:")
+        try:
+            mem.executescript(SCHEMA)
+            _FULL_SCHEMA = {t: set(_cols(mem, t)) for t in _tables(mem)}
+        finally:
+            mem.close()
+    return _FULL_SCHEMA
+
+
+def _schema_gaps(db):
+    """(tablas que faltan, {tabla: columnas que faltan}) frente al
+    esquema completo actual."""
+    full = _full_schema()
+    tables = _tables(db)
+    missing_tables = sorted(set(full) - tables)
+    missing_cols = {}
+    for table, cols in full.items():
+        if table in tables:
+            miss = sorted(cols - set(_cols(db, table)))
+            if miss:
+                missing_cols[table] = miss
+    return missing_tables, missing_cols
+
+
 def _is_board_schema(db):
     """True si es pizarra (legada o actual) o db vacia; False si es
     una db ajena con tablas que no son de pizarra."""
@@ -854,13 +1056,36 @@ def _is_board_schema(db):
 
 
 def norm_location(loc):
-    """Ubicacion de finding normalizada para dedup: ruta normalizada
-    + linea, o dependencia@version en minusculas sin espacios."""
-    t = str(loc or "").strip()
-    m = re.match(r"^(.*?)\s*:\s*(\d+)(?:\s*[-:]\s*\d+)?$", t)
-    if m and ("/" in m.group(1) or "." in m.group(1)):
-        return f"{norm_path(m.group(1))}:{m.group(2)}"
-    return re.sub(r"\s+", "", t).casefold()
+    """Ubicacion de finding normalizada para dedup: ruta NFC
+    normalizada + linea como entero (010 == 10), o
+    dependencia@version en minusculas sin espacios."""
+    t = _visible_text(loc)
+    m = re.match(r"^(.*?)\s*:\s*(\d+)(?:\s*[-:]\s*(\d+))?$", t)
+    if m and m.group(1).strip() and "://" not in t:
+        line = int(m.group(2))
+        end = f"-{int(m.group(3))}" if m.group(3) else ""
+        return f"{norm_path(m.group(1))}:{line}{end}"
+    return unicodedata.normalize(
+        "NFC", re.sub(r"\s+", "", t)).casefold()
+
+
+def valid_location(loc):
+    """ruta:linea con nombre y linea 1..10^7, o dependencia@version
+    con version que contiene digito (a@1, pkg@1.2; no a@b ni URL)."""
+    t = _visible_text(loc)
+    if not t or "://" in t:
+        return False
+    m = re.fullmatch(r"(.+?)\s*:\s*(\d+)(?:\s*[-:]\s*(\d+))?", t)
+    if m:
+        path = m.group(1)
+        line = int(m.group(2))
+        return (bool(re.search(r"[\w]", path, re.UNICODE))
+                and not path.startswith(":")
+                and 1 <= line <= 10 ** 7
+                and (m.group(3) is None
+                     or line <= int(m.group(3)) <= 10 ** 7))
+    m = re.fullmatch(r"([\w.\-+]+)@([\w.\-+]+)", t, re.UNICODE)
+    return bool(m and any(c.isdigit() for c in m.group(2)))
 
 
 def _migrate(db):
@@ -1011,7 +1236,7 @@ def connect(path, allow_create=False, read_only=False):
         if not read_only:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA synchronous=NORMAL")
-        db.execute("PRAGMA busy_timeout=1000")
+        db.execute("PRAGMA busy_timeout=5000")
         db.execute("PRAGMA foreign_keys=ON")
         version = db.execute("PRAGMA user_version").fetchone()[0]
         if version > SCHEMA_VERSION:
@@ -1024,6 +1249,17 @@ def connect(path, allow_create=False, read_only=False):
             raise SystemExit(
                 f"no es una pizarra: {path} (faltan tablas/columnas del"
                 " esquema); no se migra ni se adopta una db ajena")
+        if version == SCHEMA_VERSION and _tables(db) and not read_only:
+            # uv actual pero esquema incompleto = datos borrados
+            # (tabla/columna caida): migrar recrearia vacio en
+            # silencio. Legado uv<actual si migra.
+            miss_t, miss_c = _schema_gaps(db)
+            if miss_t or miss_c:
+                db.close()
+                raise SystemExit(
+                    f"pizarra actual incompleta: faltan tablas {miss_t}"
+                    f" columnas {miss_c}; no se recrea vacio en"
+                    " silencio: restaura un backup integro")
         if not read_only and _migration_needed(db):
             with write_txn(db):
                 if _migration_needed(db):
@@ -1055,22 +1291,36 @@ def out(obj):
 
 
 def _check_clean(value, what):
-    """Meta sin NaN/Infinity ni surrogates: eso envenena la pizarra
-    (JSON invalido / UnicodeEncodeError tras el commit)."""
-    if isinstance(value, float) and not math.isfinite(value):
-        raise SystemExit(f"{what}: numero no finito no permitido")
-    if isinstance(value, str):
-        try:
-            value.encode("utf-8")
-        except UnicodeEncodeError:
-            raise SystemExit(f"{what}: texto con surrogates no permitido")
-    elif isinstance(value, dict):
-        for k, v in value.items():
-            _check_clean(k, what)
-            _check_clean(v, what)
-    elif isinstance(value, (list, tuple)):
-        for v in value:
-            _check_clean(v, what)
+    """Meta sana y acotada, iterativo: sin NaN/Infinity/surrogates,
+    enteros dentro de SQLite, profundidad <=32 y nodos <=10000.
+    Eso envenena o revienta la pizarra si entra."""
+    stack = [(value, 0)]
+    nodes = 0
+    while stack:
+        v, depth = stack.pop()
+        nodes += 1
+        if nodes > MAX_META_NODES or depth > MAX_META_DEPTH:
+            raise SystemExit(
+                f"{what}: meta demasiado grande/profunda"
+                f" (max {MAX_META_NODES} nodos, profundidad"
+                f" {MAX_META_DEPTH})")
+        if isinstance(v, float) and not math.isfinite(v):
+            raise SystemExit(f"{what}: numero no finito no permitido")
+        if isinstance(v, int) and not isinstance(v, bool) \
+                and abs(v) > MAX_SEQ:
+            raise SystemExit(f"{what}: entero fuera de rango")
+        if isinstance(v, str):
+            try:
+                v.encode("utf-8")
+            except UnicodeEncodeError:
+                raise SystemExit(
+                    f"{what}: texto con surrogates no permitido")
+        elif isinstance(v, dict):
+            for k, val in v.items():
+                stack.append((k, depth + 1))
+                stack.append((val, depth + 1))
+        elif isinstance(v, (list, tuple)):
+            stack.extend((x, depth + 1) for x in v)
     return value
 
 
@@ -1078,11 +1328,21 @@ def parse_meta(raw, what="--meta"):
     if raw is None or raw == "":
         return {}
     if isinstance(raw, dict):
-        return _check_clean(dict(raw), what)
+        meta = _check_clean(dict(raw), what)
+        if len(json.dumps(meta, allow_nan=False)) > MAX_META_BYTES:
+            raise SystemExit(f"{what}: meta demasiado grande"
+                             f" (max {MAX_META_BYTES} bytes)")
+        return meta
+    if isinstance(raw, str) and len(raw) > MAX_META_BYTES:
+        raise SystemExit(f"{what}: meta demasiado grande"
+                         f" (max {MAX_META_BYTES} bytes)")
     def _reject_const(c):
         raise ValueError(f"constante no JSON: {c}")
     try:
         meta = json.loads(raw, parse_constant=_reject_const)
+    except RecursionError:
+        raise SystemExit(f"{what}: meta demasiado profunda"
+                         f" (max {MAX_META_DEPTH})")
     except (ValueError, TypeError):
         raise SystemExit(f"{what} no es JSON valido: {raw!r}")
     if not isinstance(meta, dict):
@@ -1098,7 +1358,7 @@ def meta_of(row):
     try:
         m = json.loads(row["meta"] or "{}")
         return m if isinstance(m, dict) else {}
-    except (ValueError, TypeError, KeyError, IndexError):
+    except (ValueError, TypeError, KeyError, IndexError, RecursionError):
         return {}
 
 
@@ -1153,20 +1413,53 @@ def canon_agent(db, name, what="agente"):
 
 
 def is_lead(row):
+    """Lider solo por rol exacto normalizado del conjunto cerrado
+    o nombre lider/coordinador. Nada de substring: 'no-lider',
+    'sin liderazgo' o 'principalmente verificador' no lideran."""
     if row is None:
         return False
-    role = _norm_word(row["role"] or "")
-    return (norm_agent(row["name"]) in ("lider", "coordinador",
-                                        "coordinator", "lead")
-            or any(w in role for w in
-                   ("lead", "lider", "coordin", "jefe", "principal")))
+    return (norm_agent(row["name"]) in ("lider", "coordinador")
+            or _norm_word(row["role"] or "") in LEAD_ROLES)
+
+
+def require_active_agent(db, name, what="agente"):
+    """Actuar exige status active: planned/done no publican, no
+    verifican, no reservan ni registran coste como actor. Claim y
+    agent-status/agent reactivan explicitamente."""
+    row = require_agent(db, name, what)
+    if row["status"] != "active":
+        raise SystemExit(
+            f"{what} {row['name']} esta {row['status']}: no puede"
+            " actuar; reactivalo con agent-status active, agent o claim")
+    return row
 
 
 def require_task(db, task_id):
-    row = db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+    tid = _visible_text(task_id)
+    row = db.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
+    if not row and tid != task_id:
+        row = db.execute("SELECT * FROM tasks WHERE id=?",
+                         (task_id,)).fetchone()
     if not row:
         raise SystemExit(f"tarea no existe: {task_id}")
     return row
+
+
+def require_task_run(db, task_id, run=None):
+    """Tarea del run vigente: referencias a tareas de otro run
+    (parent/reserve/context/...) se bloquean igual que depends."""
+    task = require_task(db, task_id)
+    run = run or current_run(db)
+    if run and task["run_id"] and task["run_id"] != run["run_id"]:
+        raise SystemExit(f"tarea {task['id']} es de otro run")
+    return task
+
+
+def _valid_seq(value, what="seq"):
+    if isinstance(value, bool) or not isinstance(value, int) \
+            or not (1 <= value <= MAX_SEQ):
+        raise SystemExit(f"{what} debe ser un seq entero >=1")
+    return value
 
 
 def require_event(db, seq, what="evento"):
@@ -1195,10 +1488,11 @@ def _req_str(meta, type_, *keys):
 
 def _req_list(meta, type_, key, minimum=1):
     v = meta.get(key)
-    if not isinstance(v, list) or len([x for x in v
-                                       if isinstance(x, str) and x.strip()]) < minimum:
+    if not isinstance(v, list) or len(v) < minimum or not all(
+            isinstance(x, str) and _visible_text(x) for x in v):
         raise SystemExit(
-            f"evento {type_}: meta.{key} lista de >={minimum} textos obligatoria")
+            f"evento {type_}: meta.{key} lista de >={minimum} textos"
+            " obligatoria (todos los elementos texto no vacio)")
 
 
 def _valid_sha(meta, type_, key="sha"):
@@ -1258,11 +1552,10 @@ def validate_event(type_, meta, reply_to):
         _req_str(meta, type_, "location", "scenario", "evidence", "fix",
                  "check")
         loc = meta["location"].strip()
-        if not (re.search(r":\s*\d+\s*$", loc)
-                or re.match(r"^[\w.\-]+@[\w.\-+]+$", loc)):
+        if not valid_location(loc):
             raise SystemExit(
-                "evento finding: meta.location debe ser ruta:linea o"
-                " dependencia@version")
+                "evento finding: meta.location debe ser ruta:linea"
+                " (linea >=1) o dependencia@version con digito")
         if "bucket" in meta and meta["bucket"] is not None:
             bucket = _norm_word(str(meta["bucket"])).replace(" ", "-")
             if bucket not in BUCKETS:
@@ -1521,9 +1814,7 @@ def validate_event(type_, meta, reply_to):
             raise SystemExit("evento protocol: meta.cutoff fecha ISO"
                              " valida obligatoria")
         th = meta.get("threshold")
-        if not ((isinstance(th, str) and th.strip()
-                 and th.strip().casefold() not in PLACEHOLDERS)
-                or _finite_number(th)):
+        if not (_clean_text(th, 2) or _finite_number(th)):
             raise SystemExit("evento protocol: meta.threshold obligatorio"
                              " (texto no vacio o numero finito)")
         for key in ("queries", "inclusion", "exclusion"):
@@ -1531,7 +1822,7 @@ def validate_event(type_, meta, reply_to):
 
 
 def _norm_summary(text):
-    t = unicodedata.normalize("NFKD", text or "")
+    t = unicodedata.normalize("NFKD", _strip_format(text))
     t = "".join(c for c in t if not unicodedata.combining(c)).lower()
     t = re.sub(r"\d+", "#", t)
     t = re.sub(r"[^a-z# ]+", " ", t)
@@ -1557,29 +1848,39 @@ def publish(db, author, type_, summary, severity="info",
     lock. _internal: solo close (final-report dentro de su txn no
     pasa por aqui; ver cmd_close)."""
     run = require_open_run(db, "publicar")
-    author = canon_agent(db, author, "autor")
+    author_row = require_active_agent(db, author, "autor")
+    author = author_row["name"]
     if type_ not in EVENT_TYPES:
         raise SystemExit(f"tipo invalido: {type_} (validos: {sorted(EVENT_TYPES)})")
     if severity not in SEVERITIES:
         raise SystemExit(f"severidad invalida: {severity}")
     if confidence not in CONFIDENCES:
         raise SystemExit(f"confianza invalida: {confidence}")
-    if not summary or not summary.strip():
-        raise SystemExit("summary vacio")
+    if not _visible_text(summary):
+        raise SystemExit("summary vacio (sin caracteres visibles)")
     _check_clean(summary, "summary")
     _check_clean(detail or "", "detail")
     _check_clean(evidence or "", "evidence")
     topics = norm_topics(topics or [])
     files = norm_files(files or [])
+    validate_patterns(topics, "topic")
+    validate_patterns(files, "file")
+    if supersedes is not None:
+        _valid_seq(supersedes, "--supersedes")
+    if reply_to is not None:
+        _valid_seq(reply_to, "--reply-to")
+    if expect_version is not None and (
+            isinstance(expect_version, bool)
+            or not isinstance(expect_version, int)
+            or not (0 <= expect_version <= MAX_SEQ)):
+        raise SystemExit("--expect-version fuera de rango")
     namespace = norm_topic(namespace) if namespace else None
     recipients = sorted({canon_agent(db, r, "destinatario")
                          for r in (recipients or []) if str(r).strip()})
     if task_id:
-        task = require_task(db, task_id)
-        if task["run_id"] and task["run_id"] != run["run_id"]:
-            raise SystemExit(f"tarea {task_id} es de otro run")
+        task_id = require_task_run(db, task_id, run)["id"]
     reply_event = None
-    if reply_to:
+    if reply_to is not None:
         reply_event = require_event(db, reply_to, "reply-to")
         if reply_event["run_id"] and reply_event["run_id"] != run["run_id"]:
             raise SystemExit("reply-to es de otro run")
@@ -1589,8 +1890,11 @@ def publish(db, author, type_, summary, severity="info",
                 f"evento {type_}: --reply-to debe ser"
                 f" {'/'.join(sorted(allowed))}, no"
                 f" {reply_event['type']} #{reply_to}")
-        if type_ == "poc" and reply_event["status"] == "rejected":
-            raise SystemExit("poc sobre finding rechazado no cuenta")
+        if reply_event["status"] == "rejected" \
+                or reply_event["seq"] in _superseded_seqs(db):
+            raise SystemExit(
+                f"reply-to #{reply_to} rechazado/superado: no esta"
+                " vigente, responde al evento vigente")
     raw_meta = parse_meta(meta)
     meta = strip_reserved(raw_meta)
     if type_ == "attempt" and "verdict" in raw_meta:
@@ -1600,7 +1904,7 @@ def publish(db, author, type_, summary, severity="info",
     validate_event(type_, meta, reply_to)
 
     old = None
-    if supersedes:
+    if supersedes is not None:
         old = require_event(db, supersedes, "supersedes")
         if reply_to and supersedes == reply_to:
             raise SystemExit("supersedes y reply-to no pueden ser el mismo evento")
@@ -1612,6 +1916,14 @@ def publish(db, author, type_, summary, severity="info",
                 f" superseder {old['type']} #{supersedes}")
         if norm_topic(old["namespace"] or "") != (namespace or ""):
             raise SystemExit("supersedes exige mismo namespace")
+        if norm_agent(author) != norm_agent(old["author"]) \
+                and not is_lead(author_row) and (
+                    type_ in GOVERNANCE_TYPES
+                    or (type_ in VERDICT_TYPES
+                        and old["status"] == "verified")):
+            raise SystemExit(
+                f"supersedes de {type_} #{supersedes} ajeno: solo su"
+                f" autor ({old['author']}) o lider/coordinador")
         if SEVERITY_ORDER[severity] < SEVERITY_ORDER[old["severity"]]:
             raise SystemExit(
                 "supersedes no puede bajar la severidad del original"
@@ -1720,10 +2032,14 @@ def publish(db, author, type_, summary, severity="info",
         location_norm = norm_location(meta.get("location"))
         huella = _norm_summary(summary)
         for e in db.execute(
-                "SELECT seq,summary FROM events WHERE type='finding'"
-                " AND status<>'rejected' AND location_norm=?"
+                "SELECT seq,summary,meta,location_norm FROM events"
+                " WHERE type='finding' AND status<>'rejected'"
                 " AND (run_id IS NULL OR run_id=?)",
-                (location_norm, run["run_id"])):
+                (run["run_id"],)):
+            # Norm calculada, no solo la guardada: pizarras legadas
+            # con location_norm viejo (010/NFD) tambien dedupican.
+            if norm_location(meta_of(e).get("location")) != location_norm:
+                continue
             if _norm_summary(e["summary"]) == huella:
                 duplicates.append(e["seq"])
     # Fanout: destinatarios explicitos solo activos (done/planned no
@@ -1875,11 +2191,22 @@ def cmd_init(db, a):
     with write_txn(db):
         existing = current_run(db)
         if existing and not a.force_new:
+            # repo/acceptance/memory: si vienen y difieren de lo
+            # registrado, no es idempotente (no se ignoran en
+            # silencio); omitirlos conserva lo registrado.
             same = (not existing["finished_at"]
                     and existing["objective"] == a.objective.strip()
                     and existing["mode"] == mode
                     and existing["level"] == level
-                    and existing["run_id"])
+                    and existing["run_id"]
+                    and (not (a.repo or "").strip()
+                         or (existing["repo"] or "") == a.repo.strip())
+                    and (not (a.acceptance or "").strip()
+                         or (existing["acceptance"] or "")
+                         == a.acceptance.strip())
+                    and (not (a.memory or "").strip()
+                         or (existing["memory_path"] or "")
+                         == a.memory.strip()))
             if not same:
                 state = (f"cerrado ({existing['outcome']})"
                          if existing["finished_at"] else "activo")
@@ -1992,6 +2319,28 @@ def _visited_modes(run):
     return seen
 
 
+def _approval_for(db, scope, exclude_author=None, lead_or=None):
+    """Approval vigente (scope exacto, sin caducar) de otro agente.
+    lead_or: conjunto de autores tambien validos ademas de lider
+    (p.ej. el verificador). Sin lead_or vale cualquier otro."""
+    for e in _vigente_events(db, "approval"):
+        m = meta_of(e)
+        if m.get("scope") != scope:
+            continue
+        exp = _expiry_dt(m.get("expires"))
+        if exp is None or exp <= datetime.now(timezone.utc):
+            continue
+        if exclude_author and norm_agent(e["author"]) == \
+                norm_agent(exclude_author):
+            continue
+        if lead_or is not None and not is_lead(find_agent(db, e["author"])) \
+                and norm_agent(e["author"]) not in {
+                    norm_agent(x) for x in lead_or if x}:
+            continue
+        return e
+    return None
+
+
 def _mode_criteria(db, run, mode, level, errors_after, errors_before,
                    hard_only=False):
     """Criterios de un modo. hard_only: solo puertas con pendientes
@@ -2009,31 +2358,52 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
                 or fv["uncertain"]:
             checks["findings_con_verdict"] = \
                 not fv["pending"] and not fv["uncertain"]
-            # Confirmado exige retest verde enlazado o excepcion
-            # declarada con caducidad en el propio finding/verdict.
-            retests = {meta_of(e).get("retest_of")
-                       for e in _vigente_events(db, "test-result")
-                       if meta_of(e).get("exit_code") == 0}
+            # Confirmado exige retest verde de OTRO agente (no el
+            # autor) posterior al verdict, o excepcion aprobada por
+            # lider/verificador (approval scope
+            # retest_exception:<seq>); autodeclarada no basta.
+            retest_events = [e for e in _vigente_events(db, "test-result")
+                             if meta_of(e).get("exit_code") == 0]
             missing = []
             for d in fv["confirmed"]:
                 m = d["meta"]
+                def _retest_ok(e, d=d, m=m):
+                    if meta_of(e).get("retest_of") != d["seq"]:
+                        return False
+                    if norm_agent(e["author"]) == norm_agent(d["author"]):
+                        return False
+                    after = m.get("verdict_after_seq")
+                    if isinstance(after, int):
+                        return e["seq"] > after
+                    return bool(m.get("verdict_at")
+                                and e["ts"] > m["verdict_at"])
                 exc = m.get("retest_exception")
                 exc_ok = _clean_text(exc, 10) and _expiry_dt(
                     m.get("retest_exception_expires")) is not None and \
                     _expiry_dt(m["retest_exception_expires"]) > \
-                    datetime.now(timezone.utc)
-                if d["seq"] not in retests and not exc_ok:
+                    datetime.now(timezone.utc) and _approval_for(
+                        db, f"retest_exception:{d['seq']}",
+                        exclude_author=d["author"],
+                        lead_or={m.get("verifier")}) is not None
+                if not any(_retest_ok(e) for e in retest_events) \
+                        and not exc_ok:
                     missing.append(d["seq"])
             checks["confirmados_con_retest"] = not missing
     elif mode == "refactorizar":
         zv = zones_view(db)
-        exempt = [t for t in db.execute(
+        exempt_tasks = [t for t in db.execute(
             "SELECT * FROM tasks WHERE run_id=?", (run["run_id"],))
             if _parity_exempt_reason(t)]
-        if not hard_only or zv["total"] or exempt:
+        # Exenta solo cuenta aprobada por otro agente (approval
+        # scope parity_exempt:<task>); autodeclarada sola no cierra.
+        exempt = [t for t in exempt_tasks if _approval_for(
+            db, f"parity_exempt:{t['id']}",
+            exclude_author=t["owner"]) is not None]
+        if not hard_only or zv["total"] or exempt_tasks:
             checks["paridad_completa"] = \
                 (zv["total"] + len(exempt)) >= 1 and \
-                zv["migrated"] == zv["total"]
+                zv["migrated"] == zv["total"] and \
+                len(exempt) == len(exempt_tasks)
     elif mode == "optimizar":
         pair = _measurement_pair(db, None)
         if not hard_only or _vigente_events(db, "measurement"):
@@ -2110,26 +2480,33 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
         if not hard_only or _vigente_events(db, "measurement"):
             checks["baseline_y_after"] = pair is not None
             checks["split_declarado"] = split
-    # Integracion profunda: dos done sobre el mismo archivo exigen
-    # integration merged cuyo merged_sha casa un test-result verde.
+    # Integracion profunda: dos done con solape de archivos (glob
+    # incluido: src/*.py vs src/x.py) exigen integration merged
+    # cuyo merged_sha casa un test-result verde Y cuyo autor no es
+    # ninguno de los duenos solapados (revision independiente).
     if level == "profundo" and mode in ("arreglar", "crear",
                                         "refactorizar"):
         done = [dict(t) for t in db.execute(
             "SELECT * FROM tasks WHERE run_id=? AND status='done'",
             (run["run_id"],))]
-        overlap = False
+        overlap_owners = set()
         for i, t1 in enumerate(done):
             for t2 in done[i + 1:]:
-                if set(jlist(t1["files"])) & set(jlist(t2["files"])):
-                    overlap = True
-        if overlap:
+                if any(patterns_overlap(f1, f2)
+                       for f1 in jlist(t1["files"])
+                       for f2 in jlist(t2["files"])):
+                    overlap_owners.update(
+                        norm_agent(t["owner"] or "")
+                        for t in (t1, t2) if t["owner"])
+        if overlap_owners:
             test_shas = {str(meta_of(e).get("sha", "")).casefold()
                          for e in _vigente_events(db, "test-result")
                          if meta_of(e).get("exit_code") == 0}
             merged = [e for e in _vigente_events(db, "integration")
                       if meta_of(e).get("state") == "merged"
                       and str(meta_of(e).get("merged_sha", ""))
-                      .casefold() in test_shas]
+                      .casefold() in test_shas
+                      and norm_agent(e["author"]) not in overlap_owners]
             checks["integracion_profunda"] = bool(merged)
     return checks
 
@@ -2234,12 +2611,20 @@ def cmd_close(db, a):
                       ("errors-after", a.errors_after),
                       ("input-tokens", a.input_tokens),
                       ("output-tokens", a.output_tokens)):
-        if val is not None and val < 0:
-            raise SystemExit(f"--{name} no puede ser negativo")
+        if val is not None and not (0 <= val <= MAX_TOKENS):
+            raise SystemExit(f"--{name} fuera de rango 0..{MAX_TOKENS}")
     if a.cost_usd is not None and not _finite_number(a.cost_usd):
         raise SystemExit("--cost-usd debe ser finito (no nan/inf)")
-    if a.cost_usd is not None and a.cost_usd < 0:
-        raise SystemExit("--cost-usd no puede ser negativo")
+    if a.cost_usd is not None and not (0 <= a.cost_usd <= MAX_USD):
+        raise SystemExit(f"--cost-usd fuera de rango 0..{MAX_USD}")
+    if (a.cost_unknown_reason or "").strip() and not _clean_text(
+            a.cost_unknown_reason, 2):
+        raise SystemExit(
+            "--cost-unknown-reason debe ser texto real, no placeholder")
+    if a.outcome != "success" and (a.reason or "").strip() \
+            and not _clean_text(a.reason, 2):
+        raise SystemExit("close --reason debe ser texto real,"
+                         " no placeholder")
     cost_reason = (a.cost_unknown_reason or "").strip()
     agent = getattr(a, "agent", None)
     with write_txn(db):
@@ -2481,23 +2866,31 @@ def cmd_agent(db, a):
     require_open_run(db, "registrar agentes")
     if a.status not in {"planned", "active"}:
         raise SystemExit("estado de agente invalido: planned | active")
-    if not a.name.strip() or not a.role.strip():
-        raise SystemExit("agente y rol no vacios")
+    if not norm_agent(a.name) or not _visible_text(a.role):
+        raise SystemExit(
+            "agente y rol con caracteres visibles obligatorios")
+    validate_patterns(norm_topics(csv(a.topics)), "topic")
+    validate_patterns(norm_files(csv(a.files)), "file")
     with write_txn(db):
         existing = find_agent(db, a.name)
         name = existing["name"] if existing else a.name.strip()
         # Sin --topics/--files en re-registro: conservar, no borrar
-        # en silencio. Para limpiar: --topics "" explicito no basta;
-        # se conserva y se avisa (ver warning).
-        if existing and not a.topics and not a.files:
+        # en silencio. Limpiar es explicito: --clear-topics /
+        # --clear-files (con --topics/--files nuevos manda lo nuevo).
+        clear_topics = getattr(a, "clear_topics", False)
+        clear_files = getattr(a, "clear_files", False)
+        if existing and not a.topics and not a.files \
+                and not clear_topics and not clear_files:
             topics = jlist(existing["topics"])
             files = jlist(existing["files"])
             kept = bool(topics or files)
         else:
             topics = norm_topics(csv(a.topics)) if a.topics else \
-                (jlist(existing["topics"]) if existing else [])
+                ([] if clear_topics or not existing
+                 else jlist(existing["topics"]))
             files = norm_files(csv(a.files)) if a.files else \
-                (jlist(existing["files"]) if existing else [])
+                ([] if clear_files or not existing
+                 else jlist(existing["files"]))
             kept = False
         db.execute(
             "INSERT INTO agents(name,role,topics,files,status,"
@@ -2624,14 +3017,18 @@ def cmd_task(db, a):
     tiene dueno o esta done/running, ser dueno con token o lider.
     Cambiar depends/meta de una viva no se hace en silencio."""
     run = require_open_run(db, "crear/redefinir tareas")
-    if not a.id.strip() or not a.title.strip():
-        raise SystemExit("tarea y titulo no vacios")
+    a.id = _visible_text(a.id)
+    if a.parent:
+        a.parent = _visible_text(a.parent)
+    if not a.id or not _visible_text(a.title):
+        raise SystemExit("tarea y titulo con caracteres visibles")
     meta = strip_reserved(parse_meta(a.meta))
     _check_clean(meta, "meta")
     depends = sorted(set(csv(a.depends)))
     if a.id in depends:
         raise SystemExit("tarea no puede depender de si misma")
     files = norm_files(csv(a.files))
+    validate_patterns(files, "file")
     with write_txn(db):
         existing = db.execute("SELECT * FROM tasks WHERE id=?",
                               (a.id,)).fetchone()
@@ -2647,6 +3044,14 @@ def cmd_task(db, a):
             by_row = require_agent(db, by)
             by = by_row["name"]
             owner = existing["owner"]
+            if not owner and not is_lead(by_row):
+                # Pending sin dueno: quitar depends/meta desbloquea
+                # claim; solo lider redefine (no hay creador
+                # registrado fiable en la tarea).
+                raise SystemExit(
+                    f"redefinir {a.id} sin dueno: solo lider/"
+                    "coordinador (depends/meta no las cambia un"
+                    " worker cualquiera)")
             if owner and norm_agent(owner) != norm_agent(by) \
                     and not is_lead(by_row):
                 raise SystemExit(
@@ -2672,7 +3077,7 @@ def cmd_task(db, a):
         if a.parent:
             if a.parent == a.id:
                 raise SystemExit("tarea no puede ser su propio padre")
-            require_task(db, a.parent)
+            a.parent = require_task_run(db, a.parent, run)["id"]
             cur, seen = a.parent, set()
             while cur:
                 if cur == a.id or cur in seen:
@@ -2725,7 +3130,7 @@ def cmd_claim(db, a):
         task = require_task(db, a.task)
         if task["run_id"] and task["run_id"] != run["run_id"]:
             raise SystemExit(f"tarea {a.task} es de otro run")
-        if run["mode"] == "crear" and not meta_of(task).get("phase0"):
+        if run["mode"] == "crear" and meta_of(task).get("phase0") is not True:
             if not _vigente_events(db, "phase0"):
                 raise SystemExit(
                     "modo crear: sin evento phase0 no se reclama trabajo"
@@ -2852,7 +3257,7 @@ def done_gates(db, task):
         raise SystemExit(
             "modo optimizar: mediciones ligadas a ESTA tarea (no"
             " globales) para cerrar la tarea")
-    if mode == "crear" and not meta_of(task).get("phase0"):
+    if mode == "crear" and meta_of(task).get("phase0") is not True:
         if not _vigente_events(db, "phase0"):
             raise SystemExit("modo crear: sin phase0 no se cierra tarea")
     zone = meta_of(task).get("zone")
@@ -2930,6 +3335,17 @@ def _structured_evidence(db, task, by):
     return ok[-1]
 
 
+def _evidence_declares_failure(evidence):
+    """Fallo declarado en evidencia de done, sin invisibles que lo
+    escondan ('fall<ZW>aron') y con negacion simple ('sin fallos',
+    'no hay fallos', 'no fallaron' no bloquean)."""
+    t = _norm_word(evidence)
+    t = re.sub(r"\b(sin|ningun|ninguna|no hay|no hubo)\s+"
+               r"(fallos?|failures?|errores)\b", " ", t)
+    t = re.sub(r"\bno\s+(fallaron|fallo|failed)\b", " ", t)
+    return any(w in t for w in FAILURE_EVIDENCE)
+
+
 def cmd_task_status(db, a):
     """Maquina de estados + todo dentro de write_txn con UPDATE
     condicionado a owner+token+status (sin TOCTOU zombie)."""
@@ -2964,7 +3380,7 @@ def cmd_task_status(db, a):
                                             for c in evidence):
                 raise SystemExit("no se puede cerrar sin evidencia"
                                  " (texto real, no ' ' ni 'x')")
-            if any(w in _norm_word(evidence) for w in FAILURE_EVIDENCE):
+            if _evidence_declares_failure(evidence):
                 raise SystemExit(
                     f"evidencia declara fallo ({evidence!r}); no se"
                     " cierra done")
@@ -3055,9 +3471,12 @@ def apply_verdict(db, seq, by, status, final_severity, reason,
     if final_severity and _norm_word(final_severity) not in FINAL_SEVERITIES:
         raise SystemExit(f"severidad final invalida: {final_severity} "
                          f"(validas: {sorted(FINAL_SEVERITIES)})")
-    if not (reason or "").strip() or len(reason.strip()) < 2:
-        raise SystemExit("verdict exige --reason real")
-    by = canon_agent(db, by, "verificador")
+    _valid_seq(seq, "seq")
+    if not _clean_text(reason, 2):
+        raise SystemExit(
+            "verdict exige --reason real (no placeholder)")
+    by_row = require_active_agent(db, by, "verificador")
+    by = by_row["name"]
     with write_txn(db):
         e = require_event(db, seq)
         if e["run_id"] and e["run_id"] != run["run_id"]:
@@ -3072,14 +3491,23 @@ def apply_verdict(db, seq, by, status, final_severity, reason,
         elif e["type"] not in VERDICT_TYPES:
             raise SystemExit(
                 f"verdict solo sobre finding/claim, no {e['type']}")
+        if seq in _superseded_seqs(db):
+            raise SystemExit(
+                f"verdict/reject sobre #{seq} superado: no esta"
+                " vigente (un verdict latente resucitaria al"
+                " rechazar el reemplazo)")
+        if is_reject and e["type"] in GOVERNANCE_TYPES \
+                and not is_lead(by_row):
+            raise SystemExit(
+                f"reject de {e['type']} ajeno: solo lider/coordinador")
         if norm_agent(by) == norm_agent(e["author"]):
             raise SystemExit(
                 f"verdict prohibido: {by} es el autor del {e['type']} "
                 f"#{seq}; verifica otro agente registrado")
-        if status == "confirmed" and not (evidence or "").strip():
+        if status == "confirmed" and not _clean_text(evidence, 2):
             raise SystemExit(
-                "verdict confirmed exige --evidence (repro/prueba,"
-                " no solo reason)")
+                "verdict confirmed exige --evidence real"
+                " (repro/prueba, no placeholder)")
         meta = meta_of(e)
         history = meta.get("verdict_history") or []
         prev = history[-1] if history else None
@@ -3090,15 +3518,21 @@ def apply_verdict(db, seq, by, status, final_severity, reason,
                 != prev.get("final_severity")) or (
                 status == "rejected"
                 and norm_agent(by) != norm_agent(prev["by"]))
-            if changes and not (evidence or "").strip():
+            if changes and not _clean_text(evidence, 2):
                 raise SystemExit(
                     "re-verdict sobre veredicto terminal exige"
-                    " --evidence nueva (tambien para cambiar severidad"
-                    " o re-rechazar)")
-            if status != prev["status"] and \
+                    " --evidence nueva real (tambien para cambiar"
+                    " severidad o re-rechazar)")
+            sev_order = {"baja": 0, "media": 1, "alta": 2, "critica": 3}
+            downgrade = bool(
+                final_severity and prev.get("final_severity")
+                and sev_order[_norm_word(final_severity)]
+                < sev_order[prev["final_severity"]])
+            if (status != prev["status"] or downgrade) and \
                     norm_agent(by) == norm_agent(prev["by"]):
                 raise SystemExit(
-                    "re-verdict terminal exige otro verificador distinto"
+                    "re-verdict terminal (cambio de estado o bajada"
+                    " de severidad) exige otro verificador distinto"
                     f" de {prev['by']}")
             if status == prev["status"] and not changes:
                 # No-op idempotente: no pisa rejected_by/reason.
@@ -3113,6 +3547,8 @@ def apply_verdict(db, seq, by, status, final_severity, reason,
                  "reason": reason.strip(), "evidence": evidence or "",
                  "at": now()}
         history = history + [entry]
+        meta["verdict_after_seq"] = db.execute(
+            "SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
         meta["verdict"] = status
         meta["verifier"] = by
         meta["verdict_at"] = entry["at"]
@@ -3164,6 +3600,7 @@ def cmd_reject(db, a):
 
 def cmd_answer(db, a):
     require_open_run(db, "answer")
+    _valid_seq(a.seq, "seq")
     q = require_event(db, a.seq, "pregunta")
     if q["type"] != "question":
         raise SystemExit(f"pregunta no existe: {a.seq}")
@@ -3280,6 +3717,7 @@ def cmd_ack(db, a):
     """Ack bloqueado es re-ackeable: bloqueado -> ajusto/no-afecta
     desbloquea. El resto de ack ya hechos no se reescriben."""
     require_open_run(db, "ack")
+    _valid_seq(a.seq, "seq")
     agent = canon_agent(db, a.agent)
     if a.impact not in {"no-afecta", "ajusto", "bloqueado"}:
         raise SystemExit("impacto invalido: no-afecta | ajusto | bloqueado")
@@ -3303,18 +3741,25 @@ def cmd_ack_all(db, a):
     run = current_run(db)
     severities = ("info", "important", "critical") if a.include_important \
         else ("info",)
+    # Bloqueado sigue pendiente: ack-all con otro impacto lo
+    # desbloquea (como el re-ack individual) y el conteo lo refleja.
+    pending_cond = ("(d.ack_at IS NULL OR d.ack_impact='bloqueado')"
+                    if a.impact != "bloqueado" else "d.ack_at IS NULL")
     with write_txn(db):
         counts = {r["severity"]: r["c"] for r in db.execute(
             "SELECT e.severity, COUNT(*) c FROM deliveries d"
             " JOIN events e ON e.seq=d.event_seq WHERE d.recipient=?"
-            " AND d.ack_at IS NULL AND e.run_id=? GROUP BY e.severity",
+            f" AND {pending_cond} AND e.run_id=? GROUP BY e.severity",
             (agent, run["run_id"]))}
         cur = db.execute(
             "UPDATE deliveries SET ack_at=?,ack_impact=?"
-            " WHERE recipient=? AND ack_at IS NULL AND event_seq IN"
+            " WHERE recipient=? AND (ack_at IS NULL"
+            " OR (?<>'bloqueado' AND ack_impact='bloqueado'))"
+            " AND event_seq IN"
             " (SELECT seq FROM events WHERE run_id=? AND severity IN (%s))"
             % ",".join("?" * len(severities)),
-            (now(), a.impact, agent, run["run_id"], *severities))
+            (now(), a.impact, agent, a.impact, run["run_id"],
+             *severities))
     out({"ok": True, "acked": cur.rowcount,
          "acked_by_severity": {s: counts.get(s, 0) for s in severities},
          "pending_by_severity": {s: counts.get(s, 0)
@@ -3322,11 +3767,12 @@ def cmd_ack_all(db, a):
 
 
 def cmd_reserve(db, a):
-    require_open_run(db, "reserve")
-    agent = canon_agent(db, a.agent)
+    run = require_open_run(db, "reserve")
+    agent = require_active_agent(db, a.agent)["name"]
     if a.task:
-        require_task(db, a.task)
+        a.task = require_task_run(db, a.task, run)["id"]
     patterns = norm_files(csv(a.files))
+    validate_patterns(patterns, "file")
     if not patterns:
         raise SystemExit("reserve exige --files con patrones")
     ttl = a.ttl_min if a.ttl_min is not None else RESERVATION_TTL_MINUTES
@@ -3486,10 +3932,11 @@ def research_view(db):
     questions = []
     for q in _vigente_events(db, "question"):
         d = _event_view(q)
-        d["answered"] = bool(db.execute(
-            "SELECT 1 FROM events WHERE reply_to=? AND type='note'"
-            " AND status<>'rejected' AND author<>?",
-            (q["seq"], q["author"])).fetchone())
+        d["answered"] = any(
+            r["seq"] not in superseded for r in db.execute(
+                "SELECT seq FROM events WHERE reply_to=? AND type='note'"
+                " AND status<>'rejected' AND author<>?",
+                (q["seq"], q["author"])))
         questions.append(d)
     claims = []
     for c in _current_events(db, "type='claim'"):
@@ -3524,11 +3971,13 @@ def research_view(db):
     for c in claims:
         by_state[c["state"]] = by_state.get(c["state"], 0) + 1
     protocols = [_event_view(e) for e in _vigente_events(db, "protocol")]
-    # Pre-registrado: protocolo vigente anterior al primer claim/source.
-    first_work = min([c["seq"] for c in claims] +
-                     [e["seq"] for e in _vigente_events(db, "source")] +
-                     [q["seq"] for q in questions],
-                     default=None)
+    # Pre-registrado: protocolo anterior al primer trabajo
+    # HISTORICO (question/claim/source incluidos superseded/
+    # rechazados: superseder copias no lava un protocolo tardio).
+    first_work = min(
+        [e["seq"] for e in _current_events(
+            db, "type IN ('question','claim','source')")],
+        default=None)
     pre = bool(protocols) and (first_work is None
                                or protocols[0]["seq"] < first_work)
     # Enmienda: el protocolo original pre-registrado + enmienda
@@ -3696,18 +4145,27 @@ def security_view(db):
     if not confirmed:
         disclosure_done = bool(latest) and latest["meta"].get(
             "status") == "no-finding"
-    coverage = any(_clean_text(d["meta"].get("coverage"), 10)
-                   for d in disclosures)
+    all_scopes = [e for e in _current_events(
+        db, "type='security-scope' AND status<>'rejected'")]
+    scope_seq = all_scopes[0]["seq"] if all_scopes else None
+    # Coverage solo certifica en el disclosure no-finding vigente
+    # posterior al scope (un draft previo no), o informe final
+    # posterior al scope.
+    coverage = bool(
+        latest and latest["meta"].get("status") == "no-finding"
+        and scope_seq is not None and latest["seq"] > scope_seq
+        and _clean_text(latest["meta"].get("coverage"), 10))
     if not coverage:
         run = current_run(db)
         fr = _valid_final_report(db, run) if run else None
-        if fr and _clean_text(meta_of(fr).get("coverage"), 10):
+        if fr and scope_seq is not None and fr["seq"] > scope_seq \
+                and _clean_text(meta_of(fr).get("coverage"), 10):
             coverage = True
-    first_finding = min([f["seq"] for f in
-                         fv["confirmed"] + fv["pending"]
-                         + fv["uncertain"]], default=None)
-    all_scopes = [e for e in _current_events(
-        db, "type='security-scope' AND status<>'rejected'")]
+    # Primer finding HISTORICO (superseded/rechazado incluido):
+    # superseder un finding pre-scope no lava el alcance previo.
+    first_finding = min(
+        [e["seq"] for e in _current_events(db, "type='finding'")],
+        default=None)
     scope_before = bool(all_scopes) and (first_finding is None
                                          or all_scopes[0]["seq"]
                                          < first_finding)
@@ -3998,7 +4456,7 @@ def cmd_context(db, a):
     agent = agent_row["name"]
     task = None
     if a.task:
-        task = dict(require_task(db, a.task))
+        task = dict(require_task_run(db, a.task))
     topics = jlist(agent_row["topics"])
     files = jlist(agent_row["files"])
     if task:
@@ -4164,12 +4622,17 @@ def stuck_actions(db):
     rid = run["run_id"] if run else None
     active = {norm_agent(r[0]) for r in db.execute(
         "SELECT name FROM agents WHERE status='active'")}
+    live_owners = {norm_agent(r[0]) for r in db.execute(
+        "SELECT DISTINCT owner FROM tasks WHERE run_id=? AND owner"
+        " IS NOT NULL AND status IN ('running','blocked','review')",
+        (rid,))}
     max_seq = db.execute("SELECT COALESCE(MAX(seq),0) FROM events"
                          " WHERE run_id=?", (rid,)).fetchone()[0]
     groups = {}
     for e in _current_events(db):
-        if norm_agent(e["author"]) not in active:
-            continue  # done/planned: ruido historico, no atasco
+        if norm_agent(e["author"]) not in active \
+                or norm_agent(e["author"]) not in live_owners:
+            continue  # sin tarea viva: ruido, no atasco
         if e["seq"] < max_seq - 100:
             continue
         key = (e["author"], _norm_summary(e["summary"]))
@@ -4424,50 +4887,86 @@ def cmd_next_actions(db, a):
 
 
 def cmd_cost(db, a):
-    """Coste real >0 y finito, ligado al run. Cero no es conocido."""
+    """Coste real >0, finito y acotado, ligado al run. Duplicado
+    exacto en ventana corta (120 s, mismo run/tarea/agente/
+    provider/modelo/fase/valores) no duplica: es un reintento."""
     run = require_open_run(db, "cost")
-    if a.input_tokens < 0 or a.output_tokens < 0:
-        raise SystemExit("coste negativo no permitido")
-    if not _finite_number(a.usd) or a.usd < 0:
-        raise SystemExit("--usd debe ser finito >=0 (no nan/inf)")
+    for name, val in (("input-tokens", a.input_tokens),
+                      ("output-tokens", a.output_tokens)):
+        if not (0 <= val <= MAX_TOKENS):
+            raise SystemExit(f"--{name} fuera de rango 0..{MAX_TOKENS}")
+    if not _finite_number(a.usd) or not (0 <= a.usd <= MAX_USD):
+        raise SystemExit(f"--usd finito 0..{MAX_USD} obligatorio")
     if a.input_tokens + a.output_tokens == 0 and a.usd == 0:
         raise SystemExit(
             "coste cero no es coste conocido: pasa tokens/usd >0 o"
             " declara el motivo al cerrar (--cost-unknown-reason)")
     provider = _norm_word(a.provider) or "claude"
     task_id = None if a.task in ("-", "none") else a.task
-    agent = canon_agent(db, a.agent) if a.agent else None
+    agent = require_active_agent(db, a.agent)["name"] if a.agent else None
     phase = a.phase or run["mode"]
+    duplicate = False
     with write_txn(db):
         owner = None
+        task = None
         if task_id:
-            task = require_task(db, task_id)
-            if task["run_id"] and task["run_id"] != run["run_id"]:
-                raise SystemExit(f"tarea {task_id} es de otro run")
+            task = require_task_run(db, task_id, run)
+            task_id = task["id"]
             owner = task["owner"]
-            db.execute(
-                "UPDATE tasks SET input_tokens=input_tokens+?,"
-                " output_tokens=output_tokens+?, cost_usd=cost_usd+?"
-                " WHERE id=?",
-                (a.input_tokens, a.output_tokens, a.usd, task_id))
-            t = db.execute("SELECT input_tokens,output_tokens,cost_usd"
-                           " FROM tasks WHERE id=?", (task_id,)).fetchone()
-            totals = (t["input_tokens"], t["output_tokens"], t["cost_usd"])
-        else:
-            totals = (a.input_tokens, a.output_tokens, a.usd)
         agent = agent or owner
-        db.execute(
-            "INSERT INTO usage(task_id,agent,provider,model,phase,"
-            "input_tokens,output_tokens,cost_usd,ts,run_id)"
-            " VALUES(?,?,?,?,?,?,?,?,?,?)",
-            (task_id, agent, provider, a.model or None, phase or None,
-             a.input_tokens, a.output_tokens, a.usd, now(), run["run_id"]))
-    out({"ok": True, "task": task_id, "provider": provider, "agent": agent,
-         "model": a.model or None, "phase": phase or None,
-         "gen_ai.usage.input_tokens": totals[0],
-         "gen_ai.usage.output_tokens": totals[1],
-         "gen_ai.usage.total_tokens": totals[0] + totals[1],
-         "cost_usd": round(totals[2], 6)})
+        cutoff = (datetime.now(timezone.utc)
+                  - timedelta(seconds=120)).isoformat(
+                      timespec="milliseconds")
+        dup = db.execute(
+            "SELECT id FROM usage WHERE run_id=? AND ts>=?"
+            " AND COALESCE(task_id,'')=COALESCE(?,'')"
+            " AND COALESCE(agent,'')=COALESCE(?,'')"
+            " AND COALESCE(provider,'')=? AND COALESCE(model,'')=?"
+            " AND COALESCE(phase,'')=? AND input_tokens=?"
+            " AND output_tokens=? AND cost_usd=? LIMIT 1",
+            (run["run_id"], cutoff, task_id, agent, provider,
+             a.model or "", phase or "", a.input_tokens,
+             a.output_tokens, a.usd)).fetchone()
+        if dup:
+            duplicate = True
+            if task:
+                totals = (task["input_tokens"], task["output_tokens"],
+                          task["cost_usd"])
+            else:
+                totals = (a.input_tokens, a.output_tokens, a.usd)
+        else:
+            if task:
+                db.execute(
+                    "UPDATE tasks SET input_tokens=input_tokens+?,"
+                    " output_tokens=output_tokens+?, cost_usd=cost_usd+?"
+                    " WHERE id=?",
+                    (a.input_tokens, a.output_tokens, a.usd, task_id))
+                t = db.execute(
+                    "SELECT input_tokens,output_tokens,cost_usd"
+                    " FROM tasks WHERE id=?", (task_id,)).fetchone()
+                totals = (t["input_tokens"], t["output_tokens"],
+                          t["cost_usd"])
+            else:
+                totals = (a.input_tokens, a.output_tokens, a.usd)
+            db.execute(
+                "INSERT INTO usage(task_id,agent,provider,model,phase,"
+                "input_tokens,output_tokens,cost_usd,ts,run_id)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (task_id, agent, provider, a.model or None, phase or None,
+                 a.input_tokens, a.output_tokens, a.usd, now(),
+                 run["run_id"]))
+    result = {"ok": True, "task": task_id, "provider": provider,
+              "agent": agent, "model": a.model or None,
+              "phase": phase or None,
+              "gen_ai.usage.input_tokens": totals[0],
+              "gen_ai.usage.output_tokens": totals[1],
+              "gen_ai.usage.total_tokens": totals[0] + totals[1],
+              "cost_usd": round(totals[2], 6)}
+    if duplicate:
+        result["duplicate"] = True
+        result["warning"] = ("duplicado exacto en ventana de 120 s:"
+                             " no se cuenta dos veces")
+    out(result)
 
 
 def cmd_report(db, a):
@@ -4715,13 +5214,19 @@ def _integrity(db):
     Una db ajena o sin events no da ok."""
     rows = [r[0] for r in db.execute("PRAGMA integrity_check")]
     tables = _tables(db)
-    missing_tables = sorted(SCHEMA_TABLES - tables)
-    missing_cols = {}
-    for table, cols in CORE_COLUMNS.items():
-        if table in tables:
-            miss = sorted(cols - set(_cols(db, table)))
-            if miss:
-                missing_cols[table] = miss
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version == SCHEMA_VERSION:
+        # Esquema actual: completo o no es integro (sin events.meta
+        # o sin verdicts no da ok perdiendo datos en silencio).
+        missing_tables, missing_cols = _schema_gaps(db)
+    else:
+        missing_tables = sorted(SCHEMA_TABLES - tables)
+        missing_cols = {}
+        for table, cols in CORE_COLUMNS.items():
+            if table in tables:
+                miss = sorted(cols - set(_cols(db, table)))
+                if miss:
+                    missing_cols[table] = miss
     fk = []
     counts = {}
     if not missing_tables and not missing_cols:
@@ -4808,6 +5313,13 @@ def cmd_restore(db, a):
                 raise SystemExit(
                     "backup no es una pizarra (faltan tablas/columnas"
                     " del esquema completo)")
+            if version == SCHEMA_VERSION:
+                miss_t, miss_c = _schema_gaps(sdb)
+                if miss_t or miss_c:
+                    raise SystemExit(
+                        "backup actual incompleto: faltan tablas"
+                        f" {miss_t} columnas {miss_c}; no se restaura"
+                        " perdiendo datos en silencio")
             tdb = sqlite3.connect(tmp)
             try:
                 sdb.backup(tdb)
@@ -4889,6 +5401,8 @@ def build_parser():
     s = sub.add_parser("agent"); s.add_argument("name")
     s.add_argument("--role", required=True)
     s.add_argument("--topics", default=""); s.add_argument("--files", default="")
+    s.add_argument("--clear-topics", action="store_true")
+    s.add_argument("--clear-files", action="store_true")
     s.add_argument("--status", default="active")
     s.set_defaults(fn=cmd_agent)
 
@@ -5087,6 +5601,9 @@ def run_argv(argv, default_db=None):
     except sqlite3.DatabaseError as e:
         buf.write(f"error sqlite: {e}\n")
         return buf.getvalue(), 1
+    except (OverflowError, RecursionError, re.error) as e:
+        buf.write(f"error: valor fuera de rango o patron invalido: {e}\n")
+        return buf.getvalue(), 1
     except (OSError, UnicodeError) as e:
         buf.write(f"error: {e}\n")
         return buf.getvalue(), 1
@@ -5123,12 +5640,26 @@ def cmd_batch(db, a):
 def cmd_serve(db, a):
     """Serve sin secuestrar: fichero regular nunca se borra, socket
     vivo no se roba, socket muerto se limpia, backlog amplio,
-    cleanup al terminar/SIGTERM."""
+    handlers instalados ANTES de bind/banner (listo implica
+    cleanup garantizado) y lock de escritura en proceso: los
+    comandos se serializan, sin autocontencion 'database is
+    locked' entre clientes del mismo serve."""
     import signal
     import socket as socket_mod
     import socketserver
     import stat as stat_mod
     path = db.execute("PRAGMA database_list").fetchone()["file"]
+    holder = {"srv": None}
+    stop_requested = threading.Event()
+
+    def _stop(signum, frame):
+        stop_requested.set()
+        srv = holder["srv"]
+        if srv is not None:
+            threading.Thread(target=srv.shutdown, daemon=True).start()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        with contextlib.suppress(ValueError, OSError):
+            signal.signal(sig, _stop)
     if os.path.exists(a.socket):
         mode = os.stat(a.socket).st_mode
         if not stat_mod.S_ISSOCK(mode):
@@ -5148,6 +5679,7 @@ def cmd_serve(db, a):
             raise SystemExit(
                 f"serve: ya hay un serve vivo en {a.socket};"
                 " no se secuestra")
+    write_lock = threading.Lock()
 
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
@@ -5159,7 +5691,8 @@ def cmd_serve(db, a):
                     req = json.loads(line)
                     argv = req["argv"] if isinstance(req, dict) else req
                     _validate_nested(argv, "daemon")
-                    text, code = run_argv(argv, default_db=path)
+                    with write_lock:
+                        text, code = run_argv(argv, default_db=path)
                     resp = {"ok": code == 0, "code": code, "output": text}
                 except Exception as e:
                     resp = {"ok": False, "code": 1, "output": str(e)}
@@ -5178,16 +5711,15 @@ def cmd_serve(db, a):
         allow_reuse_address = False
 
     srv = Server(a.socket, Handler)
+    holder["srv"] = srv
     try:
         os.chmod(a.socket, 0o600)
+        if stop_requested.is_set():
+            return
         print(json.dumps({"ok": True, "socket": a.socket, "db": path}),
               flush=True)
-
-        def _stop(signum, frame):
-            threading.Thread(target=srv.shutdown, daemon=True).start()
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            with contextlib.suppress(ValueError, OSError):
-                signal.signal(sig, _stop)
+        if stop_requested.is_set():
+            return
         srv.serve_forever(poll_interval=0.05)
     finally:
         srv.server_close()

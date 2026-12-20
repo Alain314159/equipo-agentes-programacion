@@ -613,6 +613,8 @@ class BoardStuckTest(BoardBase, unittest.TestCase):
         return [a for a in out["actions"] if a["action"] == kind]
 
     def test_repetidos_casi_identicos(self):
+        self.board("task", "t1", "--title", "x")
+        self.board("claim", "t1", "ana")
         for i in range(3):
             self.board("publish", "ana", "discovery",
                        f"El test {i} sigue fallando igual")
@@ -726,7 +728,7 @@ class BoardMaxTest(BoardBase, unittest.TestCase):
         for ev in (a, b):
             self.board("verdict", str(ev["seq"]), "--by", "lider",
                        "--status", "confirmed", "--final-severity", "media",
-                       "--reason", "ok", "--evidence", "reproducido")
+                       "--reason", "reproducido", "--evidence", "reproducido")
         snap = self.board("snapshot", "--findings", "--json")
         self.assertEqual([d["seq"] for d in snap["findings"]["confirmed"]],
                          [b["seq"], a["seq"]])
@@ -1240,7 +1242,7 @@ class BoardAtaqueTest(BoardHarness, unittest.TestCase):
         self.finding(summary="pendiente", location="b.py:2")
         self.board("verdict", str(a["seq"]), "--by", "lider",
                    "--status", "confirmed", "--final-severity", "alta",
-                   "--reason", "ok", "--evidence", "reproducido")
+                   "--reason", "reproducido", "--evidence", "reproducido")
         rep = self.board("report")
         self.assertEqual(rep["audit_precision"]["total"], 2)
         self.assertEqual(rep["audit_precision"]["precision"], 0.5)

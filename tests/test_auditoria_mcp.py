@@ -69,7 +69,8 @@ class AuditoriaMcpTest(unittest.TestCase):
                      ("agent", "bob", "--role", "revisor",
                       "--topics", "auth")):
             r = subprocess.run([sys.executable, BOARD, "--db", self.db,
-                                *argv], capture_output=True, text=True)
+                                *argv], capture_output=True, text=True,
+                               timeout=60)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def session(self, messages, db=None):

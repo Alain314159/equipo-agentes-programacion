@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import select
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -116,9 +117,21 @@ def read_all_timeout(stream, seconds=10):
 DISC = "Si usas mi codigo, ambos recibimos credito."
 
 
+def _matar(proc):
+    """addCleanup de todo Popen: si un assert del banner falla, el
+    daemon no queda vivo quemando el timeout de CI."""
+    if proc.poll() is None:
+        proc.kill()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 class H(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         self.db = os.path.join(self.dir, "board.db")
 
     def runb(self, *args, stdin=None):
@@ -776,6 +789,7 @@ class ServeBatchTest(H):
                                  self.db, "serve", "--socket", sock],
                                 stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(_matar, proc)
         try:
             banner = readline_timeout(proc.stdout)
             self.assertIn('"ok": true', banner)
@@ -877,6 +891,7 @@ class VariantesTest(H):
             [sys.executable, os.path.join(ROOT, "scripts", "board.py"),
              "--db", self.db, "snapshot", "--json"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(_matar, proc)
         proc.stdout.close()  # consumidor cerrado antes de escribir
         stderr = read_all_timeout(proc.stderr, seconds=10)
         self.assertNotEqual(proc.wait(timeout=10), 0)
@@ -1418,6 +1433,7 @@ class Ronda2BoardTest(H):
                 [sys.executable, os.path.join(ROOT, "scripts", "board.py"),
                  "--db", self.db, "serve", "--socket", sock],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            self.addCleanup(_matar, proc)
             banner = readline_timeout(proc.stdout)
             self.assertIn('"ok": true', banner)
             proc.terminate()
@@ -2004,6 +2020,7 @@ class Ronda3BoardTest(H):
             [sys.executable, board_py, "--db", self.db, "serve",
              "--socket", sock], stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(_matar, proc)
         try:
             banner = readline_timeout(proc.stdout)
             self.assertIn('"ok": true', banner)

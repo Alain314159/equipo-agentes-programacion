@@ -617,6 +617,8 @@ class ErroresTmpTruncadoFallbackTest(unittest.TestCase):
                 return_value=self.resp(1, err=f"fallo con {secreto}")):
             with self.assertRaises(SystemExit) as ctx:
                 gw.call_gemini("hola", public=True)
+        self.assertNotIn(ctx.exception.code, (0, None, ""))
+        self.assertIn("Gemini fallo", str(ctx.exception.code))
         self.assertNotIn(secreto, str(ctx.exception))
         self.assertNotIn("fallo con", str(ctx.exception))
 
@@ -654,9 +656,11 @@ class ErroresTmpTruncadoFallbackTest(unittest.TestCase):
             with mock.patch.object(gw, "GEMINI", g1), \
                     mock.patch.object(gw, "GEMINI2", g2), \
                     mock.patch.object(gw.subprocess, "run", fake_run2):
-                with self.assertRaises(SystemExit):
+                with self.assertRaises(SystemExit) as ctx:
                     gw.call_gemini("hola", connector="gemini2",
                                    public=True)
+            self.assertNotIn(ctx.exception.code, (0, None, ""))
+            self.assertIn("Gemini fallo (rc=1", str(ctx.exception.code))
             self.assertEqual(llamadas, [g2])
 
     def test_truncado_avisado_y_marcado(self):
@@ -701,6 +705,8 @@ class ErroresTmpTruncadoFallbackTest(unittest.TestCase):
                 with self.assertRaises(SystemExit) as ctx:
                     gw.cmd_project_map_team(a)
         self.assertFalse(os.path.exists(capturado["tmp"]))
+        self.assertNotIn(ctx.exception.code, (0, None, ""))
+        self.assertTrue(str(ctx.exception.code).strip())
         self.assertNotIn("ghp_" + "A" * 36, str(ctx.exception))
 
 class CorpusCruzadoRonda3Test(unittest.TestCase):

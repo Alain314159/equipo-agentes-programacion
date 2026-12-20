@@ -46,6 +46,8 @@ class McpTest(unittest.TestCase):
         # Pizarra plantilla una sola vez; cada test copia el archivo
         # (arrancar board.py por test triplicaba el tiempo de la suite).
         cls.template_dir = tempfile.mkdtemp()
+        cls.addClassCleanup(shutil.rmtree, cls.template_dir,
+                            ignore_errors=True)
         cls.template = os.path.join(cls.template_dir, "board.db")
         for argv in (("init", "--objective", "probar MCP",
                       "--mode", "arreglar"),
@@ -57,17 +59,18 @@ class McpTest(unittest.TestCase):
                 [sys.executable, BOARD, "--db", cls.template, *argv],
                 capture_output=True, text=True, timeout=60)
             assert r.returncode == 0, r.stdout + r.stderr
+        con = sqlite3.connect(cls.template)
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        con.close()
 
     def setUp(self):
         self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         self.db = os.path.join(self.dir, "board.db")
         shutil.copyfile(self.template, self.db)
-
-    def board(self, *argv):
-        r = subprocess.run([sys.executable, BOARD, "--db", self.db, *argv],
-                           capture_output=True, text=True, timeout=60)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        return r.stdout
+        marker = self.template + ".board-marker.json"
+        if os.path.exists(marker):
+            shutil.copyfile(marker, self.db + ".board-marker.json")
 
     def session(self, messages):
         """messages: dicts (se serializan) o str crudos. Devuelve las

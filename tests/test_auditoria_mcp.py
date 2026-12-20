@@ -19,10 +19,13 @@
 Todo por stdio real (subprocess), sin red, pizarras temporales.
 """
 import ast
+import atexit
 import hashlib
 import importlib.util
 import json
 import os
+import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -59,19 +62,37 @@ def _strict_loads(line):
 
 
 class AuditoriaMcpTest(unittest.TestCase):
+    # Plantilla una vez por proceso y copia por test, como
+    # test_board_mcp (antes: 3 spawns de board.py en cada setUp).
+    _template = None
+
     def setUp(self):
         self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         self.db = os.path.join(self.dir, "board.db")
-        for argv in (("init", "--objective", "auditoria MCP",
-                      "--mode", "arreglar"),
-                     ("agent", "ana", "--role", "exploradora",
-                      "--topics", "auth"),
-                     ("agent", "bob", "--role", "revisor",
-                      "--topics", "auth")):
-            r = subprocess.run([sys.executable, BOARD, "--db", self.db,
-                                *argv], capture_output=True, text=True,
-                               timeout=60)
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        if AuditoriaMcpTest._template is None:
+            tpl_dir = tempfile.mkdtemp()
+            atexit.register(shutil.rmtree, tpl_dir, ignore_errors=True)
+            tpl = os.path.join(tpl_dir, "board.db")
+            for argv in (("init", "--objective", "auditoria MCP",
+                          "--mode", "arreglar"),
+                         ("agent", "ana", "--role", "exploradora",
+                          "--topics", "auth"),
+                         ("agent", "bob", "--role", "revisor",
+                          "--topics", "auth")):
+                r = subprocess.run([sys.executable, BOARD, "--db", tpl,
+                                    *argv], capture_output=True, text=True,
+                                   timeout=60)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            con = sqlite3.connect(tpl)
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            con.close()
+            AuditoriaMcpTest._template = tpl
+        tpl = AuditoriaMcpTest._template
+        shutil.copyfile(tpl, self.db)
+        marker = tpl + ".board-marker.json"
+        if os.path.exists(marker):
+            shutil.copyfile(marker, self.db + ".board-marker.json")
 
     def session(self, messages, db=None):
         """messages: dicts, str crudos o bytes crudos. Devuelve las

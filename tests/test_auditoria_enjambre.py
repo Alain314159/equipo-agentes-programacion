@@ -1,6 +1,6 @@
 """Regresion auditoria 2026-12-20 seq 2,9-14, ronda 2 seq 163,166,185-188
  y ronda 3 seq 366-368 (override/contencion/separadores unicode)."""
-import copy, json, os, pathlib, sqlite3, subprocess, sys, tempfile, unittest
+import contextlib, copy, json, os, pathlib, sqlite3, subprocess, sys, tempfile, unittest
 from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 import enjambre
@@ -18,6 +18,22 @@ P = {"objective": "x", "mode": "arreglar", "level": "estandar",
 
 def plan():
     return copy.deepcopy(P)
+
+
+@contextlib.contextmanager
+def rechazo(motivo):
+    """SystemExit de rechazo con codigo no-cero Y motivo: un
+    assertRaises pelado dejaba pasar SystemExit(0) (mutacion
+    z43: launch que 'rechaza' saliendo con exito)."""
+    try:
+        yield
+    except SystemExit as e:
+        assert e.code not in (0, None, ""), \
+            f"rechazo con codigo de exito: {e.code!r}"
+        assert motivo in str(e.code), \
+            f"motivo {motivo!r} no esta en {e.code!r}"
+    else:
+        raise AssertionError(f"debio rechazar con {motivo!r}")
 
 
 def biblioteca(d, manifiesto=None, perfil_texto="# Perfil auditor\nMetodo.\n"):
@@ -358,7 +374,7 @@ class Ronda2Lanzador(unittest.TestCase):
             out = os.path.join(d, "briefs"); os.makedirs(out)
             pathlib.Path(out, "a.md").write_text("ORIGINAL-A")
             db = os.path.join(d, "b.db")
-            with self.assertRaises(SystemExit):
+            with rechazo("brief destino ya existe"):
                 enjambre.launch(plan(), db, out)
             assert pathlib.Path(out, "a.md").read_text() == "ORIGINAL-A"
             assert not os.path.exists(db)
@@ -424,7 +440,8 @@ class Ronda3Lanzador(unittest.TestCase):
                 r = subprocess.run(
                     [sys.executable, str(REPO / "scripts" / "enjambre.py"),
                      "validate", ruta_plan],
-                    cwd=donde, capture_output=True, text=True)
+                    cwd=donde, capture_output=True, text=True,
+                    timeout=30)
                 assert r.returncode == 0, (donde, r.stdout, r.stderr)
             # env relativo: tambien contra el plan, nunca el CWD
             os.environ["ENJAMBRE_SKILLS_DIR"] = "relskills"
@@ -605,10 +622,10 @@ class SeparadoresTodosLosCampos(unittest.TestCase):
     def test_launch_db_out_una_linea(self):
         with tempfile.TemporaryDirectory() as d:
             for sep in ("\n", "\u2028"):
-                with self.assertRaises(SystemExit):
+                with rechazo("launch exige --db y --out de una linea"):
                     enjambre.launch(plan(), os.path.join(
                         d, f"b{sep}{self.INY}.db"), os.path.join(d, "o"))
-                with self.assertRaises(SystemExit):
+                with rechazo("launch exige --db y --out de una linea"):
                     enjambre.launch(plan(), os.path.join(d, "b.db"),
                                     os.path.join(d, f"o{sep}{self.INY}"))
 
@@ -687,10 +704,10 @@ class FormatoUnicodeCf(unittest.TestCase):
     def test_cf_launch_db_out_rechazado(self):
         with tempfile.TemporaryDirectory() as d:
             for cf in self.CF:
-                with self.assertRaises(SystemExit):
+                with rechazo("launch exige --db y --out de una linea"):
                     enjambre.launch(plan(), os.path.join(
                         d, f"b{cf}{self.INY}.db"), os.path.join(d, "o"))
-                with self.assertRaises(SystemExit):
+                with rechazo("launch exige --db y --out de una linea"):
                     enjambre.launch(plan(), os.path.join(d, "b.db"),
                                     os.path.join(d, f"o{cf}{self.INY}"))
 
@@ -751,7 +768,7 @@ class Launch(unittest.TestCase):
                 return real(*args)
             enjambre.board = board_falla
             try:
-                with self.assertRaises(SystemExit):
+                with rechazo("board rechaza"):
                     enjambre.launch(plan(), db, out)
             finally:
                 enjambre.board = real

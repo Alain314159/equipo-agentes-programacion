@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,7 @@ import repo_map  # noqa: E402
 class RepoMapTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         self.write("core.py", "class Motor:\n    pass\n\ndef arrancar():\n    pass\n")
         self.write("a.py", "from core import Motor\nm = Motor()\n")
         self.write("b.py", "from core import Motor, arrancar\narrancar()\n")

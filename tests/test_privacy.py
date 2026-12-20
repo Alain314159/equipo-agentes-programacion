@@ -3,8 +3,10 @@
 Sin red: los secretos son falsos y se construyen por concatenacion;
 gh se sustituye por un runner falso o un script falso en PATH.
 """
+import atexit
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -222,23 +224,43 @@ class VisibilityTest(unittest.TestCase):
 class PrReviewIntegrationTest(unittest.TestCase):
     """Repo git temporal + gh falso: sin red, sin modelos."""
 
+    # Plantilla una vez por proceso y copytree por test: el setUp
+    # repetia 8 operaciones git (init/config/2 commits/remote).
+    _template = None
+
+    @classmethod
+    def _plantilla(cls):
+        if cls._template is None:
+            tpl = tempfile.mkdtemp()
+            atexit.register(shutil.rmtree, tpl, ignore_errors=True)
+
+            def git(*args):
+                subprocess.run(["git", "-C", tpl, *args], check=True,
+                               capture_output=True, text=True, timeout=30)
+
+            def write(name, text):
+                with open(os.path.join(tpl, name), "w") as fh:
+                    fh.write(text)
+
+            git("init", "-q")
+            git("config", "user.email", "t@t.t")
+            git("config", "user.name", "t")
+            write("A.py", "x = 1\n")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            write("A.py", f'x = 2\napi_key = "{FAKE_PASS}"\n')
+            git("add", ".")
+            git("commit", "-qm", "cambio")
+            git("remote", "add", "origin",
+                "https://github.com/owner/repo.git")
+            cls._template = tpl
+        return cls._template
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.repo = self.tmp.name
-        self.git("init", "-q")
-        self.git("config", "user.email", "t@t.t")
-        self.git("config", "user.name", "t")
-        self.write("A.py", "x = 1\n")
-        self.git("add", ".")
-        self.git("commit", "-qm", "base")
-        self.write("A.py", f'x = 2\napi_key = "{FAKE_PASS}"\n')
-        self.git("add", ".")
-        self.git("commit", "-qm", "cambio")
-        self.git("remote", "add", "origin",
-                 "https://github.com/owner/repo.git")
-
-    def tearDown(self):
-        self.tmp.cleanup()
+        shutil.copytree(self._plantilla(), self.repo, dirs_exist_ok=True)
 
     def git(self, *args):
         subprocess.run(["git", "-C", self.repo, *args], check=True,

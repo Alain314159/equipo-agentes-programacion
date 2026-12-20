@@ -3,9 +3,11 @@
 Sin red ni APIs: modelos, gh y git se sustituyen por dobles o repos
 temporales locales.
 """
+import atexit
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -186,15 +188,28 @@ class Descartados138Test(unittest.TestCase):
 
 
 class RepoTemporal(unittest.TestCase):
+    # Plantilla (git init+config) una vez por proceso y copytree por
+    # test: 3 spawns de git por setUp eran el coste fijo de la clase.
+    _template = None
+
+    @classmethod
+    def _plantilla(cls):
+        if RepoTemporal._template is None:
+            tpl = tempfile.mkdtemp()
+            atexit.register(shutil.rmtree, tpl, ignore_errors=True)
+            for args in (("init", "-q"),
+                         ("config", "user.email", "t@t.t"),
+                         ("config", "user.name", "t")):
+                subprocess.run(["git", "-C", tpl, *args], check=True,
+                               capture_output=True, text=True, timeout=30)
+            RepoTemporal._template = tpl
+        return RepoTemporal._template
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.repo = self.tmp.name
-        self.git("init", "-q")
-        self.git("config", "user.email", "t@t.t")
-        self.git("config", "user.name", "t")
-
-    def tearDown(self):
-        self.tmp.cleanup()
+        shutil.copytree(self._plantilla(), self.repo, dirs_exist_ok=True)
 
     def git(self, *args):
         subprocess.run(["git", "-C", self.repo, *args], check=True,

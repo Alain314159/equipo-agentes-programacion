@@ -182,7 +182,7 @@ TOOLS = [
      "inputSchema": _schema({
          "objective": _STR, "repo": _STR, "acceptance": _STR,
          "memory": _STR, "mode": _enum(MODES), "level": _enum(LEVELS),
-         "force_new": _BOOL},
+         "force_new": _BOOL, "agent": _STR, "reason": _STR},
          ["objective"])},
     {"name": "board_agent",
      "description": "Registra/actualiza un agente y sus suscripciones "
@@ -696,7 +696,8 @@ def call_tool(db, name, args):
         return board_backup(db, t, args)
     if t == "board_init":
         _check_args(t, args, ("objective", "repo", "acceptance", "memory",
-                              "mode", "level", "force_new"))
+                              "mode", "level", "force_new", "agent",
+                              "reason"))
         argv = ["init"]
         _add(argv, "--objective", _req_str(t, args, "objective"))
         _add(argv, "--repo", _opt_str(t, args, "repo"))
@@ -706,6 +707,8 @@ def call_tool(db, name, args):
         _add(argv, "--level", _opt_enum(t, args, "level", LEVELS))
         if _opt_bool(t, args, "force_new"):
             argv.append("--force-new")
+        _add(argv, "--agent", _opt_str(t, args, "agent"))
+        _add(argv, "--reason", _opt_str(t, args, "reason"))
     elif t == "board_agent":
         _check_args(t, args, ("name", "role", "topics", "files",
                               "status", "clear_topics", "clear_files"))

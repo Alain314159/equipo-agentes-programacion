@@ -155,8 +155,8 @@ class H(unittest.TestCase):
                 "--files", "src/db/*")
 
     def finding(self, author="ana", summary="fallo x", **extra):
-        m = dict(location="src/x.py:10", scenario="s", evidence="e",
-                 fix="f", check="c")
+        m = dict(location="src/x.py:10", scenario="escenario real del fallo", evidence="evidencia real del fallo",
+                 fix="arreglo real del fallo", check="comprobacion real del arreglo")
         m.update(extra)
         return self.ok("publish", author, "finding", summary,
                        "--meta", self.meta(**m))
@@ -214,13 +214,13 @@ class IdentidadVerdictTest(H):
         for extra in (dict(bucket="inventado"), dict(impact=999999),
                       dict(effort=-1), dict(exposure=True),
                       dict(location="x")):
-            m = dict(location="src/x.py:10", scenario="s", evidence="e",
-                     fix="f", check="c"); m.update(extra)
+            m = dict(location="src/x.py:10", scenario="escenario real del fallo", evidence="evidencia real del fallo",
+                     fix="arreglo real del fallo", check="comprobacion real del arreglo"); m.update(extra)
             self.bad("publish", "ana", "finding", "malo", "--meta",
                      self.meta(**m))
         dup = self.ok("publish", "beto", "finding", "fallo x", "--meta",
-                      self.meta(location="./src/x.py: 10", scenario="s",
-                                evidence="e", fix="f", check="c"))
+                      self.meta(location="./src/x.py: 10", scenario="escenario real del fallo",
+                                evidence="evidencia real del fallo", fix="arreglo real del fallo", check="comprobacion real del arreglo"))
         self.assertEqual(dup["possible_duplicates"], [ev["seq"]])
 
     def test_meta_no_finito_ni_surrogate(self):  # 27,70
@@ -270,7 +270,8 @@ class CicloRunTest(H):
                  os.path.join(self.dir, "mem.md"))
         # force-new explicito si abre run nuevo, sin heredar coste/informe
         self.ok("init", "--objective", "otro", "--mode", "arreglar",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         rep = self.ok("report")
         self.assertFalse(rep["cost_known"])
         self.assertIsNone(rep["final_report"])
@@ -304,7 +305,8 @@ class CicloRunTest(H):
         self.ok("publish", "ana", "discovery", "viejo",
                 "--severity", "critical", "--topics", "db")
         self.ok("init", "--objective", "nuevo", "--mode", "arreglar",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         self.assertEqual(self.ok("inbox", "beto"), [])
         w = self.ok("wait", "beto", "--seconds", "0.1")
         self.assertTrue(w["timeout"])
@@ -366,7 +368,8 @@ class CierreTest(H):
                 "--report-pendiente", "ninguno", "--agent", "lider",
                 "--errors-before", "1", "--errors-after", "0")
         self.ok("init", "--objective", "siguiente", "--mode", "arreglar",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         rep = self.ok("report")
         self.assertNotEqual(rep["run_id"], first_run)
         self.assertFalse(rep["cost_known"])
@@ -646,7 +649,8 @@ class ValidacionModosTest(H):
                 "--evidence", "zona revisada sin hallazgos, ver nota")
         # en arreglar sigue exigiendo test-result
         self.ok("init", "--objective", "otro", "--mode", "arreglar",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         self.ok("task", "t2", "--title", "arreglar")
         c2 = self.ok("claim", "t2", "ana")
         self.bad("task-status", "t2", "done", "--by", "ana",
@@ -984,13 +988,13 @@ class Ronda2BoardTest(H):
         self.verdict_ok(ev["seq"], sev="critica")
         self.bad("publish", "beto", "finding", "suave", "--supersedes",
                  str(ev["seq"]), "--meta",
-                 self.meta(location="src/x.py:10", scenario="s",
-                           evidence="e", fix="f", check="c"))
+                 self.meta(location="src/x.py:10", scenario="escenario real del fallo",
+                           evidence="evidencia real del fallo", fix="arreglo real del fallo", check="comprobacion real del arreglo"))
         # el autor si puede corregir su confirmado (vuelve a pending)
         self.ok("publish", "ana", "finding", "corregido", "--supersedes",
                 str(ev["seq"]), "--meta",
-                self.meta(location="src/x.py:10", scenario="s",
-                          evidence="e", fix="f", check="c"))
+                self.meta(location="src/x.py:10", scenario="escenario real del fallo",
+                          evidence="evidencia real del fallo", fix="arreglo real del fallo", check="comprobacion real del arreglo"))
 
     def test_verdict_y_reply_solo_vigentes(self):  # 248,249
         self.init("investigar"); self.agents()
@@ -1004,8 +1008,8 @@ class Ronda2BoardTest(H):
         ev = self.finding()
         ev2 = self.ok("publish", "ana", "finding", "corregido",
                       "--supersedes", str(ev["seq"]), "--meta",
-                      self.meta(location="src/x.py:10", scenario="s",
-                                evidence="e", fix="f", check="c"))
+                      self.meta(location="src/x.py:10", scenario="escenario real del fallo",
+                                evidence="evidencia real del fallo", fix="arreglo real del fallo", check="comprobacion real del arreglo"))
         self.bad("verdict", str(ev["seq"]), "--by", "lider", "--status",
                  "confirmed", "--final-severity", "critica",
                  "--reason", "reproducido", "--evidence", "repro")
@@ -1019,10 +1023,10 @@ class Ronda2BoardTest(H):
     def test_phase0_bool_y_placeholders(self):
         self.init("crear"); self.agents()
         for i, val in enumerate(("false", "no", 1)):
-            self.ok("task", f"t{i}", "--title", "x", "--meta",
+            self.ok("task", f"t{i}", "--title", "tarea de prueba", "--meta",
                     self.meta(phase0=val))
             self.bad("claim", f"t{i}", "ana")
-        self.ok("task", "tok", "--title", "x", "--meta",
+        self.ok("task", "tok", "--title", "tarea de prueba", "--meta",
                 self.meta(phase0=True))
         self.ok("claim", "tok", "ana")
         for texto in ("ok.", "xx", "ok\u200b", "..........", "ok ok ok ok",
@@ -1089,12 +1093,12 @@ class Ronda2BoardTest(H):
         for loc in (":1", "x.py:0", "http://example.com:80", "a@b",
                     "x.py:999999999999999999999"):
             self.bad("publish", "ana", "finding", "malo", "--meta",
-                     self.meta(location=loc, scenario="s", evidence="e",
-                                fix="f", check="c"))
+                     self.meta(location=loc, scenario="escenario real del fallo", evidence="evidencia real del fallo",
+                                fix="arreglo real del fallo", check="comprobacion real del arreglo"))
         ev = self.finding(location="src/caf\u00e9.py:010")
         dup = self.ok("publish", "beto", "finding", "fallo x", "--meta",
-                      self.meta(location="src/cafe\u0301.py:10", scenario="s",
-                                evidence="e", fix="f", check="c"))
+                      self.meta(location="src/cafe\u0301.py:10", scenario="escenario real del fallo",
+                                evidence="evidencia real del fallo", fix="arreglo real del fallo", check="comprobacion real del arreglo"))
         self.assertEqual(dup["possible_duplicates"], [ev["seq"]])
         self.bad("publish", "ana", "note", "x", "--supersedes", "0")
         self.bad("publish", "ana", "note", "x", "--reply-to", "0")
@@ -1113,7 +1117,8 @@ class Ronda2BoardTest(H):
         self.bad("claim", "dep", "beto")
         # otro run: parent/reserve/context con tarea vieja
         self.ok("init", "--objective", "otro", "--mode", "arreglar",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         self.bad("task", "nueva", "--title", "n", "--parent", "dep")
         self.bad("reserve", "ana", "--files", "src/x.py", "--task", "dep")
         self.bad("context", "ana", "--task", "dep")
@@ -1125,7 +1130,7 @@ class Ronda2BoardTest(H):
         acts = self.ok("next-actions")["actions"]
         self.assertFalse([a for a in acts
                           if a["action"] == "stuck-repeated"])
-        self.ok("task", "t1", "--title", "x")
+        self.ok("task", "t1", "--title", "tarea de prueba")
         self.ok("claim", "t1", "ana")
         acts = self.ok("next-actions")["actions"]
         self.assertTrue([a for a in acts
@@ -1160,7 +1165,7 @@ class Ronda2BoardTest(H):
 
     def test_evidencia_done_negacion_y_zw(self):  # 262
         self.init("auditar"); self.agents()
-        self.ok("task", "t1", "--title", "x")
+        self.ok("task", "t1", "--title", "tarea de prueba")
         c = self.ok("claim", "t1", "ana")
         self.bad("task-status", "t1", "done", "--by", "ana",
                  "--lease-token", c["lease_token"],
@@ -1196,7 +1201,8 @@ class Ronda2BoardTest(H):
         self.close_ok()
         # excepcion autodeclarada no basta; aprobada por lider si
         self.ok("init", "--objective", "otra", "--mode", "auditar",
-                "--level", "profundo", "--force-new")
+                "--level", "profundo", "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         ev2 = self.finding(
             retest_exception="no reproducible en este entorno local",
             retest_exception_expires="2099-01-01")
@@ -1247,8 +1253,9 @@ class Ronda2BoardTest(H):
         self.close_ok("--errors-before", "2", "--errors-after", "0")
         # parity_exempt autodeclarada sola no cierra
         self.ok("init", "--objective", "refactor", "--mode",
-                "refactorizar", "--level", "profundo", "--force-new")
-        self.ok("task", "t9", "--title", "x", "--meta", self.meta(
+                "refactorizar", "--level", "profundo", "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
+        self.ok("task", "t9", "--title", "tarea de prueba", "--meta", self.meta(
             parity_exempt="motivo real suficientemente largo"))
         c = self.ok("claim", "t9", "ana")
         self.ok("publish", "ana", "test-result", "verde", "--task", "t9",
@@ -1315,7 +1322,8 @@ class Ronda2BoardTest(H):
                  "--report-pendiente", "ninguno", "--agent", "lider")
         # respuesta superseded no cuenta (305)
         self.ok("init", "--objective", "otra", "--mode", "investigar",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         q = self.ok("publish", "lider", "question", "pregunta?")
         ans = self.ok("answer", str(q["seq"]), "ana", "respuesta real")
         self.ok("publish", "ana", "note", "era erronea y no vale",
@@ -1339,8 +1347,8 @@ class Ronda2BoardTest(H):
                 "--meta", self.meta(**scope))
         ev2 = self.ok("publish", "ana", "finding", "corregido",
                       "--supersedes", str(ev["seq"]), "--meta",
-                      self.meta(location="src/x.py:10", scenario="s",
-                                evidence="e", fix="f", check="c"))
+                      self.meta(location="src/x.py:10", scenario="escenario real del fallo",
+                                evidence="evidencia real del fallo", fix="arreglo real del fallo", check="comprobacion real del arreglo"))
         self.verdict_ok(ev2["seq"])
         self.ok("publish", "beto", "poc", "poc", "--reply-to",
                 str(ev2["seq"]), "--meta", self.meta(
@@ -1363,7 +1371,8 @@ class Ronda2BoardTest(H):
         # coverage solo en draft no certifica el no-finding vigente
         # (538: alcance antes que cualquier trabajo sustantivo)
         self.ok("init", "--objective", "otra", "--mode", "seguridad",
-                "--level", "profundo", "--force-new")
+                "--level", "profundo", "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         self.ok("publish", "lider", "security-scope", "alcance",
                 "--meta", self.meta(**scope))
         self.ok("publish", "lider", "disclosure", "borrador", "--meta",
@@ -1517,7 +1526,8 @@ class Ronda3BoardTest(H):
         self.close_bad()
         # enmienda antes del trabajo si vale
         self.ok("init", "--objective", "otra", "--mode", "investigar",
-                "--level", "profundo", "--force-new")
+                "--level", "profundo", "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         proto = self.ok("publish", "lider", "protocol", "protocolo",
                         "--meta", self.meta(**self.protocol_meta()))
         self.ok("publish", "lider", "protocol", "protocolo enmendado",
@@ -1532,7 +1542,8 @@ class Ronda3BoardTest(H):
         self.close_ok()
         # scope: cambiar target tras el finding lava no
         self.ok("init", "--objective", "seg", "--mode", "seguridad",
-                "--level", "profundo", "--force-new")
+                "--level", "profundo", "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         scope = self.ok("publish", "lider", "security-scope", "alcance",
                         "--meta", self.meta(**self.scope_meta()))
         ev = self.finding()
@@ -1553,7 +1564,8 @@ class Ronda3BoardTest(H):
         self.close_bad()
         # enmienda de target antes del finding si cierra
         self.ok("init", "--objective", "seg2", "--mode", "seguridad",
-                "--level", "profundo", "--force-new")
+                "--level", "profundo", "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         scope = self.ok("publish", "lider", "security-scope", "alcance",
                         "--meta", self.meta(**self.scope_meta()))
         self.ok("publish", "lider", "security-scope", "alcance nuevo",
@@ -1621,8 +1633,8 @@ class Ronda3BoardTest(H):
         ev = self.finding()
         ev2 = self.ok("publish", "beto", "finding", "fallo x",
                       "--supersedes", str(ev["seq"]), "--meta",
-                      self.meta(location="src/x.py:10", scenario="s",
-                                evidence="e", fix="f", check="c"))
+                      self.meta(location="src/x.py:10", scenario="escenario real del fallo",
+                                evidence="evidencia real del fallo", fix="arreglo real del fallo", check="comprobacion real del arreglo"))
         self.verdict_ok(ev2["seq"])
         self.ok("publish", "ana", "test-result", "retest autora",
                 "--meta", self.meta(command="pytest -q", exit_code=0,
@@ -1634,7 +1646,8 @@ class Ronda3BoardTest(H):
         self.close_ok()
         # question de ana supersedida por beto: ana no se auto-responde
         self.ok("init", "--objective", "inv", "--mode", "investigar",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         q = self.ok("publish", "ana", "question", "pregunta?")
         q2 = self.ok("publish", "beto", "question", "pregunta?",
                      "--supersedes", str(q["seq"]))
@@ -1658,11 +1671,12 @@ class Ronda3BoardTest(H):
                     expires="2099-01-01"))
         self.close_ok()
         self.ok("init", "--objective", "ref", "--mode", "refactorizar",
-                "--level", "profundo", "--force-new")
+                "--level", "profundo", "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         self.bad("publish", "lider", "approval", "preaprobado",
                  "--meta", self.meta(scope="parity_exempt:t9",
                                      hash=SHA, expires="2099-01-01"))
-        self.ok("task", "t9", "--title", "x", "--meta", self.meta(
+        self.ok("task", "t9", "--title", "tarea de prueba", "--meta", self.meta(
             parity_exempt="motivo real suficientemente largo"))
         c = self.ok("claim", "t9", "ana")
         self.ok("publish", "ana", "test-result", "verde", "--task",
@@ -1773,7 +1787,7 @@ class Ronda3BoardTest(H):
         self.ok("reject", str(nota2["seq"]), "--by", "lider",
                 "--reason", "retirada por lider")
         # dueno done no cierra su tarea
-        self.ok("task", "t1", "--title", "x")
+        self.ok("task", "t1", "--title", "tarea de prueba")
         c = self.ok("claim", "t1", "ana")
         self.ok("agent-status", "ana", "done")
         self.bad("task-status", "t1", "done", "--by", "ana",
@@ -1813,10 +1827,11 @@ class Ronda3BoardTest(H):
             self.assertFalse(board._evidence_declares_failure(texto),
                              texto)
         self.ok("init", "--objective", "otra", "--mode", "auditar",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         self.bad("publish", "ana", "finding", "malo", "--meta",
-                 self.meta(location="x.py:" + "9" * 5000, scenario="s",
-                           evidence="e", fix="f", check="c"))
+                 self.meta(location="x.py:" + "9" * 5000, scenario="escenario real del fallo",
+                           evidence="evidencia real del fallo", fix="arreglo real del fallo", check="comprobacion real del arreglo"))
         self.finding(location="x.py:10000000")
         self.bad("publish", "lider", "disclosure", "reporte",
                  "--meta", self.meta(channel="interno",
@@ -1829,7 +1844,7 @@ class Ronda3BoardTest(H):
         self.bad("publish", "ana", "note", "x" * 500000)
         self.bad("publish", "ana", "note", "nota",
                  "--detail", "x" * 500000)
-        self.bad("task", "grande", "--title", "x" * 500000)
+        self.bad("task", "grande", "--title", "tarea de prueba" * 500000)
         self.ok("publish", "ana", "note", "sigue viva")
 
     # 413 compatibilidad legado uv=2 (791e8f0) y manipulado
@@ -1896,14 +1911,14 @@ class Ronda3BoardTest(H):
     # 415 zona redefinida lava paridad
     def test_415_zona_redefine(self):
         self.init("refactorizar"); self.agents()
-        self.ok("task", "t1", "--title", "x", "--meta",
+        self.ok("task", "t1", "--title", "tarea de prueba", "--meta",
                 self.meta(zone="a"))
         c = self.ok("claim", "t1", "ana")
         self.ok("publish", "ana", "parity-result", "paridad b",
                 "--meta", self.meta(zone="b", green=True,
                                     old_remaining=0,
                                     command="pytest -q"))
-        self.ok("task", "t1", "--title", "x", "--by", "ana",
+        self.ok("task", "t1", "--title", "tarea de prueba", "--by", "ana",
                 "--lease-token", c["lease_token"], "--meta",
                 self.meta(zone="b"))
         self.ok("publish", "ana", "test-result", "verde", "--task",
@@ -1922,11 +1937,12 @@ class Ronda3BoardTest(H):
         self.close_ok()
         # cambio de zona aprobado por lider si cierra
         self.ok("init", "--objective", "ref2", "--mode",
-                "refactorizar", "--force-new")
-        self.ok("task", "t2", "--title", "x", "--meta",
+                "refactorizar", "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
+        self.ok("task", "t2", "--title", "tarea de prueba", "--meta",
                 self.meta(zone="a"))
         c = self.ok("claim", "t2", "ana")
-        self.ok("task", "t2", "--title", "x", "--by", "ana",
+        self.ok("task", "t2", "--title", "tarea de prueba", "--by", "ana",
                 "--lease-token", c["lease_token"], "--meta",
                 self.meta(zone="b"))
         self.ok("publish", "lider", "approval", "cambio de zona",
@@ -1977,7 +1993,8 @@ class Ronda3BoardTest(H):
         self.close_ok()
         # reply-to inverso: claim confirmado colgando de q muerta
         self.ok("init", "--objective", "inv2", "--mode", "investigar",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         q, c = self.research_work()
         q2 = self.ok("publish", "lider", "question", "pregunta nueva?",
                      "--supersedes", str(q["seq"]))
@@ -2152,7 +2169,8 @@ class Ronda4BoardTest(H):
         self.assertFalse(snap["protocol_pre_registered"])
         # enmienda de campo extra tras resultados pierde pre-registro
         self.ok("init", "--objective", "otra", "--mode", "investigar",
-                "--level", "profundo", "--force-new")
+                "--level", "profundo", "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         proto = self.ok("publish", "lider", "protocol", "protocolo",
                         "--meta", self.meta(**self.protocol_meta(
                             sample_size=1000, alpha=0.01,
@@ -2170,7 +2188,8 @@ class Ronda4BoardTest(H):
         self.close_bad()
         # scope: ampliar tecnicas tras el finding pierde alcance previo
         self.ok("init", "--objective", "seg", "--mode", "seguridad",
-                "--level", "profundo", "--force-new")
+                "--level", "profundo", "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         scope = self.ok("publish", "lider", "security-scope", "alcance",
                         "--meta", self.meta(**self.scope_meta(
                             allowed_techniques="solo lectura",
@@ -2231,13 +2250,13 @@ class Ronda4BoardTest(H):
                  "--meta", self.meta(scope="zone_change:t1:a->b",
                                      hash=SHA, expires="2099-01-01"))
         # approval tras declarar la zona origen, antes de redefinir: vale
-        self.ok("task", "t1", "--title", "x", "--meta",
+        self.ok("task", "t1", "--title", "tarea de prueba", "--meta",
                 self.meta(zone="a"))
         c = self.ok("claim", "t1", "ana")
         self.ok("publish", "lider", "approval", "cambio de zona",
                 "--meta", self.meta(scope="zone_change:t1:a->b",
                                     hash=SHA, expires="2099-01-01"))
-        self.ok("task", "t1", "--title", "x", "--by", "ana",
+        self.ok("task", "t1", "--title", "tarea de prueba", "--by", "ana",
                 "--lease-token", c["lease_token"], "--meta",
                 self.meta(zone="b"))
         self.ok("publish", "ana", "parity-result", "paridad b",
@@ -2253,8 +2272,9 @@ class Ronda4BoardTest(H):
         self.close_ok()
         # zona origen nunca declarada: approval no satisface
         self.ok("init", "--objective", "ref2", "--mode",
-                "refactorizar", "--force-new")
-        self.ok("task", "t2", "--title", "x", "--meta",
+                "refactorizar", "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
+        self.ok("task", "t2", "--title", "tarea de prueba", "--meta",
                 self.meta(zone="b"))
         self.bad("publish", "lider", "approval", "zona inventada",
                  "--meta", self.meta(scope="zone_change:t2:a->b",
@@ -2343,17 +2363,18 @@ class Ronda4BoardTest(H):
         ev = self.finding()
         self.bad("publish", "beto", "finding", "trivial",
                  "--supersedes", str(ev["seq"]), "--meta",
-                 self.meta(location="src/otro.py:1", scenario="s",
-                           evidence="e", fix="f", check="c"))
+                 self.meta(location="src/otro.py:1", scenario="escenario real del fallo",
+                           evidence="evidencia real del fallo", fix="arreglo real del fallo", check="comprobacion real del arreglo"))
         # duplicado identico ajeno sigue valiendo (382/544)
         ev2 = self.ok("publish", "beto", "finding", "fallo x",
                       "--supersedes", str(ev["seq"]), "--meta",
-                      self.meta(location="src/x.py:10", scenario="s",
-                                evidence="e", fix="f", check="c"))
+                      self.meta(location="src/x.py:10", scenario="escenario real del fallo",
+                                evidence="evidencia real del fallo", fix="arreglo real del fallo", check="comprobacion real del arreglo"))
         self.assertTrue(ev2["seq"])
         # source: cambiar grupo ajeno no
         self.ok("init", "--objective", "inv", "--mode", "investigar",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         q = self.ok("publish", "lider", "question", "pregunta?")
         c = self.ok("publish", "ana", "claim", "afirmo", "--reply-to",
                     str(q["seq"]))
@@ -2368,7 +2389,8 @@ class Ronda4BoardTest(H):
                      primary=True, independence_group="distinto"))
         # placement warning ajeno -> removed no
         self.ok("init", "--objective", "cam", "--mode", "campana",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         pl = self.ok("publish", "ana", "placement", "p", "--meta",
                      self.meta(url="https://foro.example/x",
                                channel="foro", disclosure=DISC,
@@ -2383,7 +2405,8 @@ class Ronda4BoardTest(H):
                           disclosure=DISC, status="removed"))
         # measurement after ajena cambiando valor no
         self.ok("init", "--objective", "opt", "--mode", "optimizar",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         me = self.ok("publish", "ana", "measurement", "after", "--meta",
                      self.meta(metric="ms", value=999, unit="ms",
                                phase="after", direction="lower"))
@@ -2393,7 +2416,8 @@ class Ronda4BoardTest(H):
                            phase="after", direction="lower"))
         # incident open ajeno -> resolved no; lider si
         self.ok("init", "--objective", "des", "--mode", "desplegar",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         inc = self.ok("publish", "ana", "incident", "caida", "--meta",
                       self.meta(state="open", incident_id="inc1"))
         self.bad("publish", "beto", "incident", "resuelto",
@@ -2404,7 +2428,8 @@ class Ronda4BoardTest(H):
                 self.meta(state="resolved", incident_id="inc1"))
         # disclosure draft del lider -> sent por autora del finding no
         self.ok("init", "--objective", "seg", "--mode", "seguridad",
-                "--level", "profundo", "--force-new")
+                "--level", "profundo", "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         self.ok("publish", "lider", "security-scope", "alcance",
                 "--meta", self.meta(**self.scope_meta()))
         self.finding()
@@ -2418,6 +2443,8 @@ class Ronda4BoardTest(H):
     # 474 approval desplegar sin actor ni scope
     def test_474_approval_desplegar(self):
         self.init("desplegar", "profundo"); self.agents()
+        self.ok("publish", "ana", "delivery", "entrega web",
+                "--meta", self.meta(artifact="web", sha=SHA))
         self.ok("publish", "ana", "approval", "autoaprobado", "--meta",
                 self.meta(scope="prod", hash="deadbeef",
                           expires="2099-01-01"))
@@ -2427,7 +2454,7 @@ class Ronda4BoardTest(H):
                                     hash=SHA, expires="2099-01-01"))
         self.close_bad()
         self.ok("publish", "lider", "approval", "aprobado prod",
-                "--meta", self.meta(scope="prod", hash=SHA,
+                "--meta", self.meta(scope="deploy:web", hash=SHA,
                                     expires="2099-01-01"))
         self.close_ok()
 
@@ -2453,9 +2480,17 @@ class Ronda4BoardTest(H):
         self.ok("cost", "-", "--agent", "lider",
                 "--input-tokens", "1000", "--output-tokens", "500")
         self.sql("UPDATE usage SET ts='2000-01-01T00:00:00+00:00'")
+        self.ok("publish", "lider", "final-report", "informe",
+                "--meta", self.meta(
+                    resultado="sin hallazgos tras revisar",
+                    evidencia="busqueda en todo el repo",
+                    pendiente="ninguno",
+                    coverage="cobertura completa de scripts y "
+                             "tests revisados a mano"))
         self.close_ok()
         self.ok("init", "--objective", "run2", "--mode", "arreglar",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         backup = os.path.join(self.dir, "backup.db")
         self.ok("backup", backup)
         legado = os.path.join(self.dir, "legado.db")
@@ -2474,7 +2509,8 @@ class Ronda4BoardTest(H):
         self.assertNotEqual(code, 0, text)  # coste de run1 no cuenta
         # coste del propio run vigente legado si cuenta
         self.ok("init", "--objective", "solo", "--mode", "arreglar",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         self.ok("publish", "ana", "test-result", "verde", "--meta",
                 self.meta(command="pytest -q", exit_code=0, sha=SHA))
         self.ok("cost", "-", "--agent", "lider",
@@ -2492,7 +2528,8 @@ class Ronda4BoardTest(H):
         self.assertEqual(code, 0, text)
         # modes_visited: nivel heredado, no estandar
         self.ok("init", "--objective", "prof", "--mode", "arreglar",
-                "--level", "profundo", "--force-new")
+                "--level", "profundo", "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         self.ok("publish", "lider", "mode-change", "cambio", "--meta",
                 self.meta(**{"from": "arreglar", "to": "auditar",
                              "reason": "reclasifico el trabajo"}))
@@ -2596,7 +2633,8 @@ class Ronda4BoardTest(H):
         self.ok("close", "--outcome", "success", "--agent", "lider")
         # no-success anonimo = operador, registrado como tal
         self.ok("init", "--objective", "otro", "--mode", "arreglar",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         self.ok("close", "--outcome", "failed",
                 "--reason", "fallo real del trabajo")
         hist = self.ok("report")["close_history"]
@@ -2696,7 +2734,8 @@ class Ronda5BoardTest(H):
         self.close_bad()
         # scope anidado igual
         self.ok("init", "--objective", "seg", "--mode", "seguridad",
-                "--level", "profundo", "--force-new")
+                "--level", "profundo", "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         scope = self.ok("publish", "lider", "security-scope", "alcance",
                         "--meta", self.meta(**self.scope_meta(
                             limits={"status": "solo lectura max 1"})))
@@ -2720,7 +2759,8 @@ class Ronda5BoardTest(H):
         # primer trabajo: blocker / phase0 / tarea done antes del protocol
         for previo in ("blocker", "phase0", "tarea"):
             self.ok("init", "--objective", previo, "--mode",
-                    "investigar", "--level", "profundo", "--force-new")
+                    "investigar", "--level", "profundo", "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
             if previo == "blocker":
                 self.ok("publish", "ana", "blocker",
                         "resultados previos: 0% de mejora")
@@ -2747,7 +2787,8 @@ class Ronda5BoardTest(H):
             self.close_bad()
         # legitimo: protocol primero, enmienda solo amendment_* superior
         self.ok("init", "--objective", "ok", "--mode", "investigar",
-                "--level", "profundo", "--force-new")
+                "--level", "profundo", "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         proto = self.ok("publish", "lider", "protocol", "protocolo",
                         "--meta", self.meta(**self.protocol_meta(
                             limits={"status": "sample 1000"})))
@@ -2800,7 +2841,8 @@ class Ronda5BoardTest(H):
                 self.meta(**{**meta, "scenario": "del lider"}))
         # question entera ajena no; identica si
         self.ok("init", "--objective", "inv", "--mode", "investigar",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         q = self.ok("publish", "ana", "question", "pregunta original?")
         self.bad("publish", "beto", "question", "otra pregunta?",
                  "--supersedes", str(q["seq"]))
@@ -2808,7 +2850,8 @@ class Ronda5BoardTest(H):
                 "--supersedes", str(q["seq"]))
         # placement sin expires / measurement con excepcion ajenos no
         self.ok("init", "--objective", "cam", "--mode", "campana",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         pl = self.ok("publish", "ana", "placement", "p", "--meta",
                      self.meta(url="https://foro.example/x",
                                channel="foro", disclosure=DISC,
@@ -2818,7 +2861,8 @@ class Ronda5BoardTest(H):
                  self.meta(url="https://foro.example/x", channel="foro",
                            disclosure=DISC, status="published"))
         self.ok("init", "--objective", "opt", "--mode", "optimizar",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         me = self.ok("publish", "ana", "measurement", "after", "--meta",
                      self.meta(metric="ms", value=999, unit="ms",
                                phase="after", direction="lower"))
@@ -2829,7 +2873,8 @@ class Ronda5BoardTest(H):
                            baseline_exception="excepcion inventada aqui"))
         # poc identica ajena no lava independencia (cadena de autores)
         self.ok("init", "--objective", "seg", "--mode", "seguridad",
-                "--level", "profundo", "--force-new")
+                "--level", "profundo", "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         self.ok("publish", "lider", "security-scope", "alcance",
                 "--meta", self.meta(**self.scope_meta()))
         ev = self.finding()
@@ -2858,7 +2903,8 @@ class Ronda5BoardTest(H):
         self.close_ok()
         # retest identico ajeno tampoco lava autoria
         self.ok("init", "--objective", "aud", "--mode", "auditar",
-                "--level", "profundo", "--force-new")
+                "--level", "profundo", "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         ev = self.finding()
         self.verdict_ok(ev["seq"])
         tr_meta = dict(command="pytest -q", exit_code=0, sha=SHA,
@@ -2924,7 +2970,7 @@ class Ronda5BoardTest(H):
     # 540 approval parity_exempt solo lider (cierre y done)
     def test_540_approval_parity_solo_lider(self):
         self.init("refactorizar", "profundo"); self.agents()
-        self.ok("task", "t9", "--title", "x", "--meta", self.meta(
+        self.ok("task", "t9", "--title", "tarea de prueba", "--meta", self.meta(
             zone="a", parity_exempt="motivo real suficientemente largo"))
         c = self.ok("claim", "t9", "ana")
         self.ok("publish", "ana", "test-result", "verde", "--task",
@@ -2958,12 +3004,19 @@ class Ronda5BoardTest(H):
                       "deploy no aprobado",
                       "aprobacion denegada para deploy",
                       "prod vetado", "release blocked"):
-            self.ok("publish", "lider", "approval", "negada",
-                    "--meta", self.meta(scope=scope, hash=SHA,
-                                        expires="2099-01-01"))
+            if " " in scope:
+                self.bad("publish", "lider", "approval", "negada",
+                         "--meta", self.meta(scope=scope, hash=SHA,
+                                             expires="2099-01-01"))
+            else:
+                self.ok("publish", "lider", "approval", "negada",
+                        "--meta", self.meta(scope=scope, hash=SHA,
+                                            expires="2099-01-01"))
         self.close_bad()
+        self.ok("publish", "ana", "delivery", "entrega web",
+                "--meta", self.meta(artifact="web", sha=SHA))
         self.ok("publish", "lider", "approval", "aprobado",
-                "--meta", self.meta(scope="despliegue a produccion",
+                "--meta", self.meta(scope="deploy:web",
                                     hash=SHA, expires="2099-01-01"))
         self.close_ok()
 
@@ -3101,12 +3154,14 @@ class Ronda5BoardTest(H):
         self.ok("close", "--outcome", "failed",
                 "--reason", "run anterior cerrado", "--agent", "lider")
         self.ok("init", "--objective", "run2", "--mode", "arreglar",
-                "--level", "profundo", "--force-new")
+                "--level", "profundo", "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         self.assertEqual(self._visited_legado("multi"),
                          ["arreglar/profundo"])
         # from sin nivel + to con nivel: no se pierde el tramo profundo
         self.ok("init", "--objective", "parcial", "--mode", "arreglar",
-                "--level", "profundo", "--force-new")
+                "--level", "profundo", "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         self.ok("publish", "lider", "mode-change", "a auditar",
                 "--meta", self.meta(**{"from": "arreglar",
                                        "to": "auditar/estandar",
@@ -3177,9 +3232,12 @@ class Ronda5BoardTest(H):
         self.close_ok()
         # approval-request pendiente de desplegar tampoco se lava
         self.ok("init", "--objective", "des", "--mode", "desplegar",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
+        self.ok("publish", "ana", "delivery", "entrega web",
+                "--meta", self.meta(artifact="web", sha=SHA))
         self.ok("publish", "ana", "approval-request", "pido prod",
-                "--meta", self.meta(scope="prod"))
+                "--meta", self.meta(scope="deploy:web"))
         self.ok("publish", "lider", "mode-change", "a arreglar",
                 "--meta", self.meta(**{"from": "desplegar",
                                        "to": "arreglar",
@@ -3188,12 +3246,13 @@ class Ronda5BoardTest(H):
                 self.meta(command="pytest -q", exit_code=0, sha=SHA))
         self.close_bad()
         self.ok("publish", "lider", "approval", "aprobado prod",
-                "--meta", self.meta(scope="prod", hash=SHA,
+                "--meta", self.meta(scope="deploy:web", hash=SHA,
                                     expires="2099-01-01"))
         self.close_ok()
         # investigar sin preguntas ni claims reclasifica y cierra
         self.ok("init", "--objective", "inv", "--mode", "investigar",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         self.ok("publish", "lider", "mode-change", "a arreglar",
                 "--meta", self.meta(**{"from": "investigar",
                                        "to": "arreglar",
@@ -3223,7 +3282,8 @@ class Ronda5BoardTest(H):
                            reuse=["base propia"]))
         self.close_ok()
         self.ok("init", "--objective", "inv", "--mode", "investigar",
-                "--level", "profundo", "--force-new")
+                "--level", "profundo", "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         for key in ("queries", "inclusion", "exclusion"):
             m = self.protocol_meta()
             m[key] = ["TODO"]
@@ -3419,7 +3479,8 @@ class Ronda6BoardTest(H):
         self.assertFalse(snap["scope_before_findings"])
         # security-scope antes de protocol: protocol no pre-registrado
         self.ok("init", "--objective", "inv", "--mode", "investigar",
-                "--level", "profundo", "--force-new")
+                "--level", "profundo", "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         self.ok("publish", "ana", "security-scope", "resultados previos",
                 "--meta", self.meta(**self.scope_meta()))
         self.ok("publish", "lider", "protocol", "protocolo",
@@ -3428,7 +3489,8 @@ class Ronda6BoardTest(H):
         self.assertFalse(snap["protocol_pre_registered"])
         # mode-change que SALE y vuelve con resultados: no exento
         self.ok("init", "--objective", "mc", "--mode", "investigar",
-                "--level", "profundo", "--force-new")
+                "--level", "profundo", "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         self.ok("publish", "lider", "mode-change", "resultados 0%",
                 "--meta", self.meta(**{
                     "from": "investigar/profundo", "to": "arreglar/profundo",
@@ -3443,7 +3505,8 @@ class Ronda6BoardTest(H):
         self.assertFalse(snap["protocol_pre_registered"])
         # entrar en investigar por mode-change y protocol: pre ok
         self.ok("init", "--objective", "entra", "--mode", "arreglar",
-                "--level", "profundo", "--force-new")
+                "--level", "profundo", "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         self.ok("publish", "lider", "mode-change", "a investigar",
                 "--meta", self.meta(**{
                     "from": "arreglar/profundo", "to": "investigar/profundo",
@@ -3456,7 +3519,8 @@ class Ronda6BoardTest(H):
         self.close_ok()
         # enmienda solo summary (sustantivo) pierde pre-registro
         self.ok("init", "--objective", "sum", "--mode", "investigar",
-                "--level", "profundo", "--force-new")
+                "--level", "profundo", "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         p = self.ok("publish", "lider", "protocol",
                     "sample 1000 alpha 0.01",
                     "--meta", self.meta(**self.protocol_meta()))
@@ -3487,25 +3551,28 @@ class Ronda6BoardTest(H):
         ]
         for scope in negados:
             self.ok("init", "--objective", scope[:20], "--mode",
-                    "desplegar", "--level", "profundo", "--force-new") \
+                    "desplegar", "--level", "profundo", "--force-new",
+                    "--agent", "lider", "--reason",
+                    "siguiente caso de la matriz") \
                 if scope != negados[0] else self.init("desplegar",
                                                        "profundo")
             if scope == negados[0]:
                 self.agents()
-            self.ok("publish", "lider", "approval", "negada", "--meta",
-                    self.meta(scope=scope, hash=SHA,
-                               expires="2099-01-01"))
+            # prosa negada ni publica como approval estructurada
+            self.bad("publish", "lider", "approval", "negada",
+                     "--meta", self.meta(scope=scope, hash=SHA,
+                                         expires="2099-01-01"))
             self.close_bad()
-        for scope in ("prod", "sin staging, despliegue a produccion "
-                      "aprobado", "no staging, deploy prod aprobado",
-                      "despliegue sin staging aprobado",
-                      "deploy without downtime approved"):
-            self.ok("init", "--objective", "ok", "--mode", "desplegar",
-                    "--level", "profundo", "--force-new")
-            self.ok("publish", "lider", "approval", "ok", "--meta",
-                    self.meta(scope=scope, hash=SHA,
-                               expires="2099-01-01"))
-            self.close_ok()
+        self.ok("init", "--objective", "ok", "--mode", "desplegar",
+                "--level", "profundo", "--force-new",
+                "--agent", "lider", "--reason",
+                "caso positivo estructurado")
+        self.ok("publish", "ana", "delivery", "entrega web",
+                "--meta", self.meta(artifact="web", sha=SHA))
+        self.ok("publish", "lider", "approval", "ok", "--meta",
+                self.meta(scope="deploy:web", hash=SHA,
+                           expires="2099-01-01"))
+        self.close_ok()
 
     # 598 URL variantes presentacion/idioma/extension/subdominio+digito
     def test_598_url_variantes_misma_raiz(self):
@@ -3620,24 +3687,28 @@ class Ronda6BoardTest(H):
                            parties=["ana"], breaking=False))
         escenarios.append(("crear contract sin phase0", "crear"))
         self.ok("init", "--objective", "opt", "--mode", "optimizar",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         self.ok("publish", "ana", "attempt", "intento", "--meta",
                 self.meta(change="cambio aplicado", verdict="keep"))
         escenarios.append(("optimizar attempt sin mediciones",
                            "optimizar"))
         self.ok("init", "--objective", "dat", "--mode", "datos",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         self.ok("publish", "ana", "note", "split declarado", "--meta",
                 self.meta(split="train test temporal"))
         escenarios.append(("datos split sin mediciones", "datos"))
         self.ok("init", "--objective", "des", "--mode", "desplegar",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         self.ok("publish", "ana", "delivery", "entrega", "--meta",
                 self.meta(artifact="build.zip", sha=SHA))
         escenarios.append(("desplegar delivery sin approval",
                            "desplegar"))
         self.ok("init", "--objective", "inv", "--mode", "investigar",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         self.ok("publish", "ana", "hypothesis", "hipotesis", "--meta",
                 self.meta(prediction="mejora clara",
                            experiment="medir muestra"))
@@ -3695,7 +3766,8 @@ class Ronda6BoardTest(H):
                  self.meta(scope="abc", decision="def", kind="hibrido",
                             options=["ghi", "jkl"], reuse=["mno"]))
         self.ok("init", "--objective", "inv", "--mode", "investigar",
-                "--level", "profundo", "--force-new")
+                "--level", "profundo", "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")
         self.bad("publish", "lider", "protocol", "protocolo", "--meta",
                  self.meta(question="abc", threshold="ghi",
                             decision="def", queries=["jkl"],
@@ -3718,7 +3790,8 @@ class Ronda6BoardTest(H):
                      ("inbox", "lider"),
                      ("init", "--objective", "nuevo", "--mode", "crear"),
                      ("init", "--objective", "nuevo", "--mode", "crear",
-                      "--force-new")):
+                      "--force-new", "--agent", "lider",
+                "--reason", "nuevo frente de prueba")):
             self.bad(*args)
         con = sqlite3.connect(self.db)
         self.assertEqual(con.execute(
@@ -3826,23 +3899,18 @@ class Ronda7BoardTest(H):
         ]
         for i, scope in enumerate(negados):
             self.scenario(f"r676n{i}", "desplegar", "profundo")
-            self.ok("publish", "lider", "approval", "negada",
-                    "--meta", self.meta(scope=scope, hash=SHA,
-                                        expires="2099-01-01"))
+            # prosa negada ni publica como approval estructurada
+            self.bad("publish", "lider", "approval", "negada",
+                     "--meta", self.meta(scope=scope, hash=SHA,
+                                         expires="2099-01-01"))
             self.close_bad()
-        for i, scope in enumerate((
-                "no es staging: despliegue a produccion aprobado",
-                "sin staging, despliegue a produccion aprobado",
-                "no staging, deploy prod aprobado",
-                "without staging, production deploy approved",
-                "sin QA previo, prod aprobado por direccion",
-                "dar luz verde al despliegue a produccion",
-                "deploy-prod aprobado")):
-            self.scenario(f"r676ok{i}", "desplegar", "profundo")
-            self.ok("publish", "lider", "approval", "ok",
-                    "--meta", self.meta(scope=scope, hash=SHA,
-                                        expires="2099-01-01"))
-            self.close_ok()
+        self.scenario("r676ok", "desplegar", "profundo")
+        self.ok("publish", "ana", "delivery", "entrega web",
+                "--meta", self.meta(artifact="web", sha=SHA))
+        self.ok("publish", "lider", "approval", "ok",
+                "--meta", self.meta(scope="deploy:web", hash=SHA,
+                                    expires="2099-01-01"))
+        self.close_ok()
 
     # 677 placeholder semantico EN/ES con coartada generica
     def test_677_placeholder_semantico(self):
@@ -3947,8 +4015,10 @@ class Ronda7BoardTest(H):
         self.mode_change("optimizar"); self.publish_test_result()
         self.close_ok()
         self.scenario("r679-ok-integration", "desplegar")
+        self.ok("publish", "ana", "delivery", "entrega web",
+                "--meta", self.meta(artifact="web", sha=SHA))
         self.ok("publish", "lider", "approval", "ok", "--meta",
-                self.meta(scope="deploy-prod", hash=SHA,
+                self.meta(scope="deploy:web", hash=SHA,
                            expires="2099-01-01"))
         self.ok("publish", "ana", "integration", "merge", "--meta",
                 self.meta(branch="feat", sha=SHA, state="merged",

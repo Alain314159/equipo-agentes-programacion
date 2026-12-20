@@ -294,8 +294,8 @@ class McpTest(unittest.TestCase):
     def test_verdict_independiente(self):
         f = self.structured("board_publish", {
             "author": "ana", "type": "finding", "summary": "fuga",
-            "meta": {"location": "src/auth.py:10", "scenario": "x",
-                     "evidence": "y", "fix": "z", "check": "test"}})
+            "meta": {"location": "src/auth.py:10", "scenario": "escenario real del fallo",
+                     "evidence": "evidencia real del fallo", "fix": "arreglo real del fallo", "check": "comprobacion real del arreglo"}})
         propio = self.one_call("board_verdict", {
             "seq": f["seq"], "by": "ana", "status": "confirmed",
             "final_severity": "alta", "reason": "yo mismo"})

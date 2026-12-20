@@ -7,6 +7,18 @@ temas/archivos (important/critical) o para destinatarios explicitos
 (cualquier severidad, incluida info). Solo biblioteca estandar.
 Uso: board.py --db <ruta> <comando> ...  (init primero, con --mode)
 Todos los comandos imprimen JSON (excepto snapshot/context en markdown).
+
+Modelo de identidad (residual declarado): pizarra LOCAL sin
+autenticacion; el nombre de agente es una etiqueta, no una
+credencial, y quien tenga shell/CLI con el mismo uid puede actuar
+con cualquier nombre registrado. Las puertas de lider/independencia
+/ack son integridad de proceso frente a agentes que usan la CLI,
+no seguridad frente a un actor local decidido. Mitigaciones sin
+romper el flujo: re-registro con cambio de rol/estado y promocion
+a lider quedan avisados en la salida (warning) y, si se pasa
+--by en agent/agent-status, un cambio sobre otro agente o una
+promocion exige que --by sea lider; el lease_token nunca se
+revela por nombre (re-claim/context no lo imprimen).
 """
 import argparse
 import contextlib
@@ -246,6 +258,9 @@ MAX_REMEMBER_CHARS = 2000
 MAX_MEMORY_BYTES = 1048576
 BOARD_STATE_CAPS = {"decisions": 50, "open_questions": 100,
                     "unacked": 200, "recent_events": 30}
+MAX_AGENT_NAME_CHARS = 64
+MAX_ROLE_CHARS = 64
+MAX_WAIT_SECONDS = 86400
 MIN_COST_USD = 0.01
 LEAD_ROLES = {"lider", "leader", "lead", "coordinador", "coordinadora",
               "coordinator", "jefe", "jefa", "jefe de equipo",
@@ -554,19 +569,128 @@ for _i in range(0x13A0, 0x13F5):
     _up = chr(_i)
     if _up in _CONFUSABLES:
         _CONFUSABLES[chr(0xAB70 + (_i - 0x13A0))] = _CONFUSABLES[_up]
+# Tabla amplia (z09/z41): copto, lunate, cirilico residual, runico,
+# wynn/thorn, italico antiguo, georgiano/glagolitico/tifinagh por
+# valor fonetico, latinas ext y simbolos-letra. Lo que siga fuera
+# de la tabla lo cierra el fail-closed de _alias_units (letra no
+# ASCII desconocida = comodin anti-alias), no otra ronda manual.
+_CONFUSABLES.update({
+    # copto (mayusculas U+2C80 pares, minusculas U+2C81 impares)
+    "ⲁ": "a", "ⲃ": "b", "ⲅ": "g", "ⲇ": "d", "ⲉ": "e", "ⲍ": "z",
+    "ⲏ": "h", "ⲑ": "o", "ⲓ": "i", "ⲕ": "k", "ⲗ": "l", "ⲙ": "m",
+    "ⲛ": "n", "ⲝ": "x", "ⲟ": "o", "ⲡ": "n", "ⲣ": "p", "ⲥ": "c",
+    "ⲧ": "t", "ⲩ": "u", "ⲫ": "o", "ⲭ": "x", "ⲯ": "y", "ⲱ": "w",
+    "Ⲁ": "a", "Ⲃ": "b", "Ⲅ": "g", "Ⲇ": "d", "Ⲉ": "e", "Ⲍ": "z",
+    "Ⲏ": "h", "Ⲑ": "o", "Ⲓ": "i", "Ⲕ": "k", "Ⲗ": "l", "Ⲙ": "m",
+    "Ⲛ": "n", "Ⲝ": "x", "Ⲟ": "o", "Ⲡ": "n", "Ⲣ": "p", "Ⲥ": "c",
+    "Ⲧ": "t", "Ⲩ": "u", "Ⲫ": "o", "Ⲭ": "x", "Ⲯ": "y", "Ⲱ": "w",
+    "ϣ": "w", "ϥ": "f", "ϧ": "h", "ϩ": "h", "ϫ": "j", "ϭ": "c",
+    "ϯ": "t", "Ϣ": "w", "Ϥ": "f", "Ϧ": "h", "Ϩ": "h", "Ϫ": "j",
+    "Ϭ": "c", "Ϯ": "t",
+    # griego lunate/yot y sigma final (se lee c)
+    "ϲ": "c", "Ϲ": "c", "ς": "c", "ϳ": "j", "ϸ": "c", "Ϸ": "c",
+    "ϴ": "o", "ϵ": "e", "϶": "e", "ϰ": "k", "ϱ": "p",
+    # cirilico residual
+    "ү": "y", "Ү": "y", "ѵ": "v", "Ѵ": "v", "ѹ": "y", "Ѹ": "y",
+    "ө": "o", "Ө": "o", "ә": "e", "Ә": "e", "ҽ": "c", "Ҽ": "c",
+    "ꙁ": "z", "Ꙁ": "z", "ѕ": "s", "ҍ": "b", "Ҍ": "b", "ҏ": "p",
+    "Ҏ": "p", "ҭ": "t", "Ҭ": "t", "ҩ": "o", "Ҩ": "o", "ҵ": "u",
+    "Ҵ": "u", "һ": "h", "Һ": "h", "ҿ": "c", "Ҿ": "c", "ӏ": "l",
+    "Ӏ": "l", "ӑ": "a", "Ӑ": "a", "ӗ": "e", "Ӗ": "e", "ӝ": "e",
+    "Ӝ": "e", "ӟ": "z", "Ӟ": "z", "ӡ": "z", "Ӡ": "z", "ӣ": "u",
+    "Ӣ": "u", "ӥ": "u", "Ӥ": "u", "ӧ": "o", "Ӧ": "o", "ӫ": "e",
+    "Ӫ": "e", "ӭ": "e", "Ӭ": "e", "ӯ": "y", "Ӯ": "y", "ӱ": "y",
+    "Ӱ": "y", "ӳ": "y", "Ӳ": "y", "ӵ": "u", "Ӵ": "u", "ӹ": "b",
+    "Ӹ": "b", "ӻ": "x", "Ӻ": "x", "ӽ": "x", "Ӽ": "x", "ӿ": "x",
+    "Ӿ": "x",
+    # runico (valor fonetico: ᛚᛁᛞᛖᚱ = lider)
+    "ᚠ": "f", "ᚢ": "u", "ᚦ": "o", "ᚨ": "a", "ᚱ": "r", "ᚲ": "k",
+    "ᚷ": "g", "ᚹ": "w", "ᚺ": "h", "ᚾ": "n", "ᛁ": "i", "ᛃ": "j",
+    "ᛇ": "i", "ᛈ": "p", "ᛉ": "z", "ᛋ": "s", "ᛏ": "t", "ᛒ": "b",
+    "ᛖ": "e", "ᛗ": "m", "ᛚ": "l", "ᛜ": "n", "ᛞ": "d", "ᛟ": "o",
+    "ᚥ": "e", "ᚫ": "a", "ᚬ": "o", "ᚭ": "a", "ᚮ": "o", "ᚯ": "o",
+    "ᚰ": "o", "ᚴ": "k", "ᚵ": "g", "ᚶ": "g", "ᚸ": "g", "ᚻ": "h",
+    "ᚼ": "h", "ᚽ": "h", "ᚿ": "n", "ᛀ": "n", "ᛂ": "e", "ᛄ": "j",
+    "ᛅ": "a", "ᛆ": "a", "ᛈ": "p", "ᛉ": "z", "ᛊ": "s", "ᛌ": "s",
+    "ᛍ": "c", "ᛎ": "z", "ᛐ": "t", "ᛑ": "d", "ᛓ": "b", "ᛔ": "p",
+    "ᛕ": "p", "ᛘ": "m", "ᛙ": "m", "ᛛ": "l", "ᛝ": "n", "ᛡ": "i",
+    "ᛢ": "k", "ᛣ": "k", "ᛤ": "k", "ᛥ": "s", "ᛦ": "r", "ᛧ": "x",
+    "ᛨ": "x", "ᛩ": "q", "ᛪ": "x",
+    # wynn/thorn/eth y latinas ext con barra/gancho
+    "Ƿ": "p", "ƿ": "p", "þ": "p", "Þ": "p", "ð": "d", "Ð": "d",
+    "ꞁ": "l", "Ꞁ": "l", "ꝁ": "k", "Ꝁ": "k", "ꝏ": "o", "Ꝏ": "o",
+    "ꝋ": "o", "Ꝋ": "o", "ꝍ": "o", "Ꝍ": "o", "℮": "e",
+    # italico antiguo
+    "𐌀": "a", "𐌁": "b", "𐌂": "c", "𐌃": "d", "𐌄": "e", "𐌅": "v",
+    "𐌆": "z", "𐌇": "h", "𐌈": "o", "𐌉": "i", "𐌊": "k", "𐌋": "l",
+    "𐌌": "m", "𐌍": "n", "𐌎": "o", "𐌏": "p", "𐌐": "q", "𐌓": "r",
+    "𐌔": "s", "𐌕": "t", "𐌖": "u", "𐌗": "x", "𐌘": "p", "𐌙": "k",
+    "𐌚": "f",
+    # georgiano (fonetico)
+    "ა": "a", "ბ": "b", "გ": "g", "დ": "d", "ე": "e", "ვ": "v",
+    "ზ": "z", "თ": "t", "ი": "i", "კ": "k", "ლ": "l", "მ": "m",
+    "ნ": "n", "ო": "o", "პ": "p", "ჟ": "j", "რ": "r", "ს": "s",
+    "ტ": "t", "უ": "u", "ფ": "p", "ქ": "k", "ღ": "g", "ყ": "q",
+    "შ": "w", "ჩ": "c", "ც": "c", "ძ": "z", "წ": "c", "ჭ": "c",
+    "ხ": "x", "ჯ": "j", "ჰ": "h",
+    # glagolitico (fonetico)
+    "ⰰ": "a", "ⰱ": "b", "ⰲ": "v", "ⰳ": "g", "ⰴ": "d", "ⰵ": "e",
+    "ⰶ": "j", "ⰷ": "z", "ⰸ": "z", "ⰹ": "i", "ⰺ": "i", "ⰻ": "i",
+    "ⰼ": "j", "ⰽ": "k", "ⰾ": "l", "ⰿ": "m", "ⱀ": "n", "ⱁ": "o",
+    "ⱂ": "p", "ⱃ": "r", "ⱄ": "s", "ⱅ": "t", "ⱆ": "u", "ⱇ": "f",
+    "ⱈ": "x", "ⱉ": "o", "ⱊ": "w", "ⱋ": "c", "ⱌ": "c", "ⱍ": "w",
+    "ⱎ": "w", "ⱏ": "b", "ⱐ": "b", "ⱑ": "e", "ⱒ": "a", "ⱓ": "y",
+    "ⱔ": "a",
+    # tifinagh (fonetico)
+    "ⴰ": "a", "ⴱ": "b", "ⴳ": "g", "ⴷ": "d", "ⴹ": "d", "ⴻ": "e",
+    "ⴼ": "f", "ⴽ": "k", "ⵀ": "h", "ⵃ": "h", "ⵄ": "a", "ⵅ": "x",
+    "ⵇ": "q", "ⵉ": "i", "ⵊ": "j", "ⵍ": "l", "ⵎ": "m", "ⵏ": "n",
+    "ⵓ": "u", "ⵔ": "r", "ⵕ": "r", "ⵖ": "g", "ⵙ": "s", "ⵚ": "s",
+    "ⵛ": "w", "ⵜ": "t", "ⵟ": "t", "ⵡ": "w", "ⵢ": "y", "ⵣ": "z",
+    "ⵥ": "z",
+})
+# Simbolos-letra sin descomposicion NFKD: regional, squared y
+# negative squared (A-Z), braille a-z. Sin esto alias_units los
+# descartaba como separadores (🅰na = na, no ana).
+for _i in range(26):
+    _letter = chr(ord("a") + _i)
+    _CONFUSABLES[chr(0x1F1E6 + _i)] = _letter
+    _CONFUSABLES[chr(0x1F130 + _i)] = _letter
+    _CONFUSABLES[chr(0x1F170 + _i)] = _letter
+    _CONFUSABLES[chr(0x1F150 + _i)] = _letter
+for _ch, _letter in zip(
+        "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗⠎⠞⠥⠧⠺⠭⠽⠵",
+        "abcdefghijklmnopqrstuvwxyz"):
+    _CONFUSABLES[_ch] = _letter
+
+
+# Default-ignorable sin glifo que no son Cf: Mn invisibles
+# (U+17B4/17B5, U+180B-180F) y no-caracteres/PUA (Cn/Co: un
+# literal PUA no debe colisionar con el centinela de la ñ ni
+# crear identidad visualmente vacia).
+_DEFAULT_IGNORABLE = {0x17B4, 0x17B5, 0x180B, 0x180C, 0x180D,
+                      0x180F, 0x034F, 0x061C, 0x115F, 0x1160,
+                      0x2060, 0x3164, 0xFEFF, 0xFFA0}
+
+
+def _is_invisible_char(c):
+    o = ord(c)
+    return (c in _INVISIBLE or o in _DEFAULT_IGNORABLE
+            or unicodedata.category(c) in ("Cf", "Cn", "Co")
+            or 0xFE00 <= o <= 0xFE0F or 0xE0100 <= o <= 0xE01EF
+            or 0xE0000 <= o <= 0xE0FFF
+            or 0xFDD0 <= o <= 0xFDEF
+            or (o & 0xFFFE) == 0xFFFE)
 
 
 def _strip_format(s):
     """Quita invisibles: Cf (ZWSP/ZWNJ/ZWJ, FEFF, soft-hyphen, bidi,
     tags), selectores de variacion (incl. suplementarios E0100-E01EF),
-    CGJ, hangul/braille blank y demas blancos sin glifo. Los Zs raros
-    (NBSP, figure/narrow space) pasan a espacio normal."""
+    CGJ, default-ignorables Mn, Cn/Co y blancos sin glifo. Los Zs
+    raros (NBSP, figure/narrow space) y Zl/Zp pasan a espacio."""
     out = []
     for c in str(s or ""):
-        o = ord(c)
-        if c in _INVISIBLE or unicodedata.category(c) == "Cf" \
-                or 0xFE00 <= o <= 0xFE0F or 0xE0100 <= o <= 0xE01EF \
-                or 0xE0000 <= o <= 0xE0FFF:
+        if _is_invisible_char(c):
             continue
         if unicodedata.category(c) in ("Zs", "Zl", "Zp"):
             out.append(" ")
@@ -575,15 +699,64 @@ def _strip_format(s):
     return "".join(out)
 
 
+def _has_controls(s, allow_newline=False):
+    """Cc/Cf/Zl/Zp/default-ignorable en un campo de una linea:
+    ESC/ANSI, saltos y bidi no entran en nombre/rol/summary."""
+    for c in str(s or ""):
+        if allow_newline and c in "\n\t":
+            continue
+        if c in "\u200b\u200c\u200d":
+            continue  # ZWSP/ZWNJ/ZWJ: la identidad los pliega y
+            # colisiona con error claro; bidi/tags si se rechazan
+        if unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") \
+                or ord(c) in _DEFAULT_IGNORABLE:
+            return True
+    return False
+
+
+def _render_text(s):
+    """Render de una linea seguro para snapshot/context (tambien
+    pizarras legadas envenenadas): Cc/Cf/Zl/Zp/ANSI/bidi y
+    default-ignorables se sustituyen por U+FFFD visible; un salto
+    de linea no puede fabricar una seccion/evento falso."""
+    out = []
+    for c in str(s if s is not None else ""):
+        if c in "\n\r":
+            out.append(" ⏎ ")
+        elif c == "\t":
+            out.append(" ")
+        elif c in "\u200c\u200d":
+            out.append(c)
+        elif unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") \
+                or _is_invisible_char(c):
+            out.append("�")
+        else:
+            out.append(c)
+    return "".join(out)
+
+
 def _fold_accents(t, keep_enye=False):
-    """NFKD sin diacriticos combinantes. En identidad la n con tilde
-    se conserva como letra propia (nino != niño, pero josé == jose);
-    en palabras/modos pliega (campaña == campana)."""
+    """NFKD sin diacriticos combinantes, con casefold DESPUES de
+    NFKD (z41 F1: 𝐀/ℂ/ᴬ descomponen a mayuscula ASCII que un
+    casefold previo no veia) y NFC antes (z09: n+U+0303 es la
+    misma ñ que la precompuesta, no una n). En identidad la ñ se
+    conserva como letra propia (nino != niño, josé == jose); en
+    palabras/modos pliega (campaña == campana). El centinela PUA
+    es seguro porque _strip_format ya quito todo Co de la entrada
+    en los caminos de identidad/esqueleto; aqui ademas se quita
+    cualquier PUA literal antes de proteger la ñ."""
+    t = unicodedata.normalize("NFC", str(t or ""))
+    t = "".join(c for c in t
+                if unicodedata.category(c) not in ("Cn", "Co"))
     if keep_enye:
         t = t.replace("ñ", "\ue001").replace("Ñ", "\ue002")
-    t = unicodedata.normalize("NFKD", t)
-    t = "".join(c for c in t if not unicodedata.combining(c)
-                and unicodedata.category(c) not in ("Mn", "Me"))
+    for _ in range(2):
+        t = unicodedata.normalize("NFKD", t)
+        t = "".join(c for c in t if not unicodedata.combining(c)
+                    and unicodedata.category(c) not in ("Mn", "Me"))
+        t = t.casefold()
+        if t.isascii():
+            break
     if keep_enye:
         t = t.replace("\ue001", "ñ").replace("\ue002", "ñ")
     return t
@@ -591,12 +764,15 @@ def _fold_accents(t, keep_enye=False):
 
 def _skeleton(s, keep_enye=False):
     """Esqueleto confundeable compartido por identidad, roles y
-    evidencia: invisibles fuera, confundeables a latino, acentos
-    plegados, casefold, espacios colapsados."""
+    evidencia: invisibles fuera, confundeables a latino (antes y
+    despues de NFKD/casefold, que pueden introducir glifos
+    nuevos), acentos plegados, espacios colapsados."""
     t = _strip_format(s)
     t = "".join(_CONFUSABLES.get(c, c) for c in t)
-    t = _fold_accents(t.casefold(), keep_enye=keep_enye)
-    t = "".join(_CONFUSABLES.get(c, c) for c in t)
+    t = _fold_accents(t, keep_enye=keep_enye)
+    t2 = "".join(_CONFUSABLES.get(c, c) for c in t)
+    if t2 != t:
+        t = _fold_accents(t2, keep_enye=keep_enye)
     return " ".join(t.split())
 
 
@@ -622,7 +798,7 @@ def norm_agent(name):
     'ÁNA', 'ana' y 'ana<ZW>' resuelven al mismo agente; 'ana.',
     'a-na', '4na', 'аna' (cirilica) y 'z03' son otros agentes."""
     t = _strip_format(name)
-    t = _fold_accents(t.casefold(), keep_enye=True)
+    t = _fold_accents(t, keep_enye=True)
     return " ".join(t.split())
 
 
@@ -653,7 +829,13 @@ def _alias_units(name):
     _alias_same."""
     raw = "".join(_ALIAS_PRE.get(c, c) for c in str(name or ""))
     t = _skeleton(raw, keep_enye=True)
-    chars = [c for c in t if c.isalnum() or c in _ALIAS_SYMBOLS]
+    chars = []
+    for c in t:
+        if c.isdigit() and not c.isascii():
+            d = unicodedata.digit(c, None)
+            c = str(d) if d is not None else c
+        if c.isalnum() or c in _ALIAS_SYMBOLS:
+            chars.append(c)
     trailing = 0
     while trailing < len(chars) and chars[-1 - trailing].isdigit():
         trailing += 1
@@ -670,6 +852,18 @@ def _alias_units(name):
             tokens.append(frozenset(_ALIAS_SYMBOLS[c]))
         elif c in "il":
             tokens.append(frozenset("il"))
+        elif not c.isascii() and c != "ñ" \
+                and unicodedata.category(c).startswith("L"):
+            # Fail-closed (z41 F2): letra de un script fuera de la
+            # tabla de confundeables = comodin anti-alias. No se
+            # afirma que se lea como una letra concreta; se niega
+            # la independencia frente a un nombre de igual
+            # longitud de esqueleto (y el rol lider si casa con
+            # lider/coordinador). Coste declarado: un nombre en
+            # CJK/otro script no verifica a un autor latino de la
+            # misma longitud; registrarse y actuar si puede.
+            tokens.append(frozenset(
+                "abcdefghijklmnopqrstuvwxyzñ"))
         else:
             tokens.append(frozenset(c))
     return chars, tokens
@@ -686,9 +880,29 @@ def _alias_same(a, b):
     alineacion DP donde cada lado puede consumir un digrafo
     rn/vv/cl como una letra o letra a letra (clara=dara y
     alicla=alicia a la vez)."""
+    # Pre-cota por conteo alnum crudo: ni NFKD expande un alnum
+    # mas de ~3x, asi que ratio >4 no puede alinearse; evita
+    # esqueletizar un nombre legado de 100k contra 'lider'.
+    na = sum(1 for c in str(a or "") if c.isalnum())
+    nb = sum(1 for c in str(b or "") if c.isalnum())
+    if na > 4 * nb + 4 or nb > 4 * na + 4:
+        return False
     ca, ta = _alias_units(a)
     cb, tb = _alias_units(b)
     if not ta or not tb:
+        return False
+    # Cotas anti-DoS (z09 F2): el registro capa nombre/rol a 64,
+    # pero una pizarra legada envenenada no debe colgar publish/
+    # verdict. Un digrafo consume como mucho 2 tokens por 1: con
+    # ratio >2 no hay alineacion posible (is_lead de un nombre de
+    # 100k contra 'lider' sale en O(n), no O(n*m)).
+    if len(ta) > 2 * len(tb) or len(tb) > 2 * len(ta):
+        return False
+    if ta == tb:
+        return True
+    if max(len(ta), len(tb)) > 256:
+        # Legado gigante: sin DP cuadratico; solo igualdad de
+        # tokens (el registro nuevo ya no crea estos nombres).
         return False
 
     def digraph(chars, i):
@@ -698,23 +912,29 @@ def _alias_same(a, b):
                 return frozenset(letter)
         return None
 
-    # dp[i][j]: prefijos ca[:i] y cb[:j] casan
-    dp = [[False] * (len(tb) + 1) for _ in range(len(ta) + 1)]
-    dp[0][0] = True
+    # DP por filas (i, i+1, i+2): toda transicion avanza i.
+    rows = [[False] * (len(tb) + 1) for _ in range(3)]
+    rows[0][0] = True
     for i in range(len(ta) + 1):
+        cur, nxt, nxt2 = rows[i % 3], rows[(i + 1) % 3], \
+            rows[(i + 2) % 3]
+        da = digraph(ca, i)
         for j in range(len(tb) + 1):
-            if not dp[i][j]:
+            if not cur[j]:
                 continue
-            da, db = digraph(ca, i), digraph(cb, j)
+            db = digraph(cb, j)
             if i < len(ta) and j < len(tb) and ta[i] & tb[j]:
-                dp[i + 1][j + 1] = True
+                nxt[j + 1] = True
             if da and j < len(tb) and da & tb[j]:
-                dp[i + 2][j + 1] = True
+                nxt2[j + 1] = True
             if db and i < len(ta) and db & ta[i]:
-                dp[i + 1][j + 2] = True
+                nxt[j + 2] = True
             if da and db and da & db:
-                dp[i + 2][j + 2] = True
-    return dp[len(ta)][len(tb)]
+                nxt2[j + 2] = True
+        if i == len(ta):
+            return cur[len(tb)]
+        rows[i % 3] = [False] * (len(tb) + 1)
+    return False
 
 
 def _independence_same(a, b):
@@ -1627,7 +1847,13 @@ def _event_recipients(db, e, subs):
     if explicit is not None:
         if not isinstance(explicit, list):
             return set()  # legado/manipulado: fail-closed, no substring
-        return {r for r in explicit if isinstance(r, str)
+        # Manda delivered_to registrado al publicar (z03 F4): un
+        # destinatario planned/done al que publish dijo "no se le
+        # entrega" no hereda deuda de ack al activarse. Legado sin
+        # delivered_to: recipients crudos.
+        delivered = routing.get("delivered_to")
+        base = delivered if isinstance(delivered, list) else explicit
+        return {r for r in base if isinstance(r, str)
                 and r in subs and r != e["author"]
                 and subs[r]["status"] == "active"
                 and e["seq"] > subs[r]["backfill_from"]}
@@ -3031,7 +3257,7 @@ REPLY_TYPES = {
 }
 
 
-def _meta_key(meta, type_=None):
+def _meta_key(meta, type_=None, exact=False):
     """Meta sustantiva comparable (538/544): exclusiones SOLO en el
     nivel superior (reservadas de la pizarra y amendment_reason/
     date); anidadas, esas claves son sustantivas ('limits.status'
@@ -3058,7 +3284,8 @@ def _meta_key(meta, type_=None):
             return ("none",)
         if isinstance(v, (int, float)):
             return ("num", float(v))
-        return ("str", _skeleton(str(v)))
+        return ("str", _exact_text(str(v)) if exact
+                else _skeleton(str(v)))
 
     top = {k: v for k, v in (meta or {}).items()
            if k in keep or (k not in RESERVED_META
@@ -3067,21 +3294,184 @@ def _meta_key(meta, type_=None):
     return norm(top)
 
 
+def _exact_text(s):
+    """Texto exacto salvo invisibles/espacios/NFC: 'si' != 'sí',
+    'nino.py' != 'niño.py', cirilica != latina (z36 F2). Para la
+    comparacion de tercero en supersedes el esqueleto confundeable
+    es demasiado laxo: cambiar un acento cambia el significado."""
+    t = unicodedata.normalize("NFC", _strip_format(s))
+    return " ".join(t.split())
+
+
 def _supersede_key(type_, meta, summary, reply_to, detail="",
                    evidence="", task_id=None, severity="info",
                    confidence="suspected", topics=(), files=()):
     """Comparacion total (544, default-deny): un tercero (ni autor
     original ni lider) solo puede superseder si el contenido
     sustantivo es IDENTICO para TODO tipo de evento: summary/
-    detail/evidence por esqueleto SIN borrar digitos, toda la meta
-    (_meta_key), reply_to, tarea, severidad, confianza, topics y
-    files. La lista cerrada por tipo dejaba cambiar el resto
-    (scenario trivializado, expires quitado, coverage anadida,
-    digitos del summary...). Autor original o lider si cambian."""
-    return (_skeleton(summary or ""), _skeleton(detail or ""),
-            _skeleton(evidence or ""), _meta_key(meta, type_),
+    detail/evidence y meta por texto exacto (solo invisibles/
+    espacios/NFC se normalizan), reply_to, tarea, severidad,
+    confianza, topics y files. Autor original o lider si cambian."""
+    return (_exact_text(summary or ""), _exact_text(detail or ""),
+            _exact_text(evidence or ""),
+            _meta_key(meta, type_, exact=True),
             reply_to, task_id, severity, confidence,
             tuple(topics or ()), tuple(files or ()))
+
+
+def _validate_supersedes(db, run, author, author_row, type_, summary,
+                         severity, confidence, detail, evidence,
+                         topics, files, task_id, reply_to, namespace,
+                         meta, supersedes):
+    """Puerta completa de supersedes; se llama antes (fail-fast) y
+    OTRA VEZ dentro de write_txn (TOCTOU z09 F6/z36 F1: entre el
+    pre-check y el INSERT el original puede ser rechazado/
+    verificado o el autor degradado). Superseder un RECHAZADO no
+    resucita: para eso esta el re-verdict sobre el mismo seq
+    (evidencia + otro verificador) o publicar nuevo sin supersedes."""
+    old = require_event(db, supersedes, "supersedes")
+    if reply_to and supersedes == reply_to:
+        raise SystemExit(
+            "supersedes y reply-to no pueden ser el mismo evento")
+    if old["run_id"] and old["run_id"] != run["run_id"]:
+        raise SystemExit("supersedes es de otro run")
+    if old["status"] == "rejected":
+        raise SystemExit(
+            f"supersedes #{supersedes} rechazado: no resucita por"
+            " supersedes (salta el re-verdict con evidencia y otro"
+            " verificador); re-verdict sobre ese seq o publica"
+            " nuevo sin --supersedes")
+    if old["type"] != type_:
+        raise SystemExit(
+            f"supersedes exige mismo tipo: {type_} no puede"
+            f" superseder {old['type']} #{supersedes}")
+    if norm_topic(old["namespace"] or "") != (namespace or ""):
+        raise SystemExit("supersedes exige mismo namespace")
+    original_author = _event_chain(db, old)[0]["author"]
+    es_original = norm_agent(author) == norm_agent(original_author)
+    if not es_original and not is_lead(author_row) and (
+            type_ in GOVERNANCE_TYPES
+            or (type_ in VERDICT_TYPES
+                and old["status"] == "verified")):
+        raise SystemExit(
+            f"supersedes de {type_} #{supersedes} ajeno: solo su"
+            f" autor original ({original_author}) o"
+            " lider/coordinador")
+    if not es_original and not is_lead(author_row):
+        eff_conf = confidence
+        if type_ in ("finding", "claim") or (
+                type_ == "test-result"
+                and meta.get("exit_code") != 0):
+            eff_conf = "suspected"
+        new_key = _supersede_key(
+            type_, meta, summary, reply_to, detail or "",
+            evidence or "", task_id, severity, eff_conf,
+            topics, files)
+        old_key = _supersede_key(
+            type_, meta_of(old), old["summary"], old["reply_to"],
+            old["detail"] or "", old["evidence"] or "",
+            old["task_id"], old["severity"], old["confidence"],
+            jlist(old["topics"]), jlist(old["files"]))
+        if new_key != old_key:
+            raise SystemExit(
+                f"supersedes de {type_} #{supersedes} ajeno"
+                " cambiando lo sustantivo: solo su autor original"
+                f" ({original_author}) o lider/coordinador;"
+                " un tercero solo puede duplicarlo identico")
+    if SEVERITY_ORDER[severity] < SEVERITY_ORDER[old["severity"]]:
+        raise SystemExit(
+            "supersedes no puede bajar la severidad del original"
+            f" ({old['severity']} -> {severity}): el reemplazo debe"
+            " llegar al menos igual de fuerte")
+    if type_ == "placement" and norm_url(
+            meta_of(old).get("url")) != meta["url"]:
+        raise SystemExit("supersedes de placement solo desde la"
+                         " misma URL normalizada")
+    if type_ == "protocol" and not (
+            _clean_text(meta.get("amendment_reason"), 3)
+            and _expiry_dt(meta.get("amendment_date"))):
+        raise SystemExit(
+            "enmienda de protocolo exige meta.amendment_reason y"
+            " meta.amendment_date ISO")
+    branch = db.execute(
+        "SELECT seq FROM events WHERE supersedes=?"
+        " AND status<>'rejected'", (supersedes,)).fetchone()
+    if branch:
+        raise SystemExit(
+            f"#{supersedes} ya esta superado por #{branch['seq']};"
+            " supersede ese, no ramifiques")
+    return old
+
+
+def _validate_mode_change(db, run, author, meta):
+    """Lider + from vigente; tambien dentro de write_txn."""
+    if not is_lead(find_agent(db, author)):
+        raise SystemExit(
+            "mode-change solo lo registra lider/coordinador")
+    from_mode, from_level = _parse_mode_level(meta["from"], "from")
+    to_mode, to_level = _parse_mode_level(meta["to"], "to")
+    to_level = to_level or run["level"] or "estandar"
+    if from_mode != run["mode"] or (
+            from_level and from_level != run["level"]):
+        raise SystemExit(
+            f"mode-change from no coincide con el vigente"
+            f" ({run['mode']}/{run['level']}): from={meta['from']}")
+    if to_mode == "seguridad" and to_level == "expres":
+        raise SystemExit("seguridad nunca es expres")
+    if (to_mode, to_level) == (run["mode"], run["level"]):
+        raise SystemExit("mode-change sin cambio de modo/nivel")
+
+
+def _fanout(db, author, severity, topics, files, recipients):
+    """Destinatarios de un publish. Se calcula DENTRO de write_txn
+    (z03 F3): fuera del lock, un agente que pasa a done recibia y
+    bloqueaba, y un suscriptor nuevo registrado entre el snapshot
+    y el INSERT perdia el aviso con el watermark ya avanzado."""
+    subs = _subscriptions(db)
+    warnings = []
+    if recipients:
+        routing = "explicit"
+        delivered = []
+        for r in recipients:
+            if r == author:
+                continue
+            if r not in subs or subs[r]["status"] != "active":
+                estado = subs[r]["status"] if r in subs else "ausente"
+                warnings.append(
+                    f"destinatario {r} esta {estado}: no se"
+                    " le entrega ni bloquea el cierre")
+                continue
+            delivered.append(r)
+    elif severity == "info":
+        routing = "info-sin-destinatarios"
+        delivered = []
+    elif not topics and not files:
+        routing = "broadcast"
+        delivered = sorted(n for n, s in subs.items()
+                           if s["status"] == "active" and n != author)
+    else:
+        routing = "subscription"
+        delivered = []
+        for name, s in subs.items():
+            if name == author or s["status"] != "active":
+                continue
+            if match_any(s["topics"], topics, "topic") or \
+                    any(patterns_overlap(p, f) if _has_glob(f)
+                        else pattern_match(p, f)
+                        for p in s["files"] for f in files):
+                delivered.append(name)
+        delivered.sort()
+    if severity in ("important", "critical") and not delivered:
+        leaders = [n for n, s in subs.items()
+                   if s["status"] == "active" and n != author
+                   and is_lead(find_agent(db, n))]
+        if leaders:
+            delivered = sorted(leaders)[:1]
+            routing = routing + "+lider"
+            warnings.append(
+                "sin suscriptores: entregado al lider para que no se"
+                " pierda el aviso")
+    return delivered, routing, warnings
 
 
 def publish(db, author, type_, summary, severity="info",
@@ -3105,6 +3495,15 @@ def publish(db, author, type_, summary, severity="info",
         raise SystemExit(f"confianza invalida: {confidence}")
     if not _visible_text(summary):
         raise SystemExit("summary vacio (sin caracteres visibles)")
+    if _has_controls(summary):
+        raise SystemExit(
+            "summary con controles Cc/Cf/ANSI o salto de linea:"
+            " una linea sin secuencias de terminal ni bidi")
+    if _has_controls(detail or "", allow_newline=True) or \
+            _has_controls(evidence or "", allow_newline=True):
+        raise SystemExit(
+            "detail/evidence con controles Cc/Cf/ANSI (solo se"
+            " permiten salto de linea y tabulador)")
     for _what, _val, _max in (("summary", summary, MAX_SUMMARY_CHARS),
                               ("detail", detail or "", MAX_TEXT_CHARS),
                               ("evidence", evidence or "",
@@ -3200,81 +3599,11 @@ def publish(db, author, type_, summary, severity="info",
                 "kind": kind, "id": ident, "extra": extra,
                 "sha256": _object_fingerprint(db, kind, ident, extra)}
 
-    old = None
     if supersedes is not None:
-        old = require_event(db, supersedes, "supersedes")
-        if reply_to and supersedes == reply_to:
-            raise SystemExit("supersedes y reply-to no pueden ser el mismo evento")
-        if old["run_id"] and old["run_id"] != run["run_id"]:
-            raise SystemExit("supersedes es de otro run")
-        if old["type"] != type_:
-            raise SystemExit(
-                f"supersedes exige mismo tipo: {type_} no puede"
-                f" superseder {old['type']} #{supersedes}")
-        if norm_topic(old["namespace"] or "") != (namespace or ""):
-            raise SystemExit("supersedes exige mismo namespace")
-        # Autor ORIGINAL de la cadena (544): un duplicado identico
-        # ajeno no concede derecho a cambiar despues, y la autora
-        # original sigue pudiendo corregir su evento aunque el
-        # vigente lo firmara un tercero identico.
-        original_author = _event_chain(db, old)[0]["author"]
-        es_original = norm_agent(author) == norm_agent(original_author)
-        if not es_original and not is_lead(author_row) and (
-                type_ in GOVERNANCE_TYPES
-                or (type_ in VERDICT_TYPES
-                    and old["status"] == "verified")):
-            raise SystemExit(
-                f"supersedes de {type_} #{supersedes} ajeno: solo su"
-                f" autor original ({original_author}) o"
-                " lider/coordinador")
-        # Default-deny (544): tercero ni original ni lider solo
-        # supersede con contenido sustantivo IDENTICO (comparacion
-        # total, todo tipo); cambiar cualquier cosa lava/sabotea el
-        # cierre sin evaluar el original.
-        if not es_original and not is_lead(author_row):
-            eff_conf = confidence
-            if type_ in ("finding", "claim") or (
-                    type_ == "test-result"
-                    and meta.get("exit_code") != 0):
-                eff_conf = "suspected"
-            new_key = _supersede_key(
-                type_, meta, summary, reply_to, detail or "",
-                evidence or "", task_id, severity, eff_conf,
-                topics, files)
-            old_key = _supersede_key(
-                type_, meta_of(old), old["summary"], old["reply_to"],
-                old["detail"] or "", old["evidence"] or "",
-                old["task_id"], old["severity"], old["confidence"],
-                jlist(old["topics"]), jlist(old["files"]))
-            if new_key != old_key:
-                raise SystemExit(
-                    f"supersedes de {type_} #{supersedes} ajeno"
-                    " cambiando lo sustantivo: solo su autor original"
-                    f" ({original_author}) o lider/coordinador;"
-                    " un tercero solo puede duplicarlo identico")
-        if SEVERITY_ORDER[severity] < SEVERITY_ORDER[old["severity"]]:
-            raise SystemExit(
-                "supersedes no puede bajar la severidad del original"
-                f" ({old['severity']} -> {severity}): el reemplazo debe"
-                " llegar al menos igual de fuerte")
-        if type_ == "placement" and norm_url(
-                meta_of(old).get("url")) != meta["url"]:
-            raise SystemExit("supersedes de placement solo desde la"
-                             " misma URL normalizada")
-        if type_ == "protocol" and not (
-                _clean_text(meta.get("amendment_reason"), 3)
-                and _expiry_dt(meta.get("amendment_date"))):
-            raise SystemExit(
-                "enmienda de protocolo exige meta.amendment_reason y"
-                " meta.amendment_date ISO")
-        # Sin branching: un solo superseding vigente por evento.
-        branch = db.execute(
-            "SELECT seq FROM events WHERE supersedes=?"
-            " AND status<>'rejected'", (supersedes,)).fetchone()
-        if branch:
-            raise SystemExit(
-                f"#{supersedes} ya esta superado por #{branch['seq']};"
-                " supersede ese, no ramifiques")
+        _validate_supersedes(
+            db, run, author, author_row, type_, summary, severity,
+            confidence, detail, evidence, topics, files, task_id,
+            reply_to, namespace, meta, supersedes)
     # Reglas de orden por modo/tipo (antes de tocar nada).
     if type_ == "protocol" and not supersedes:
         _sup = _superseded_seqs(db)
@@ -3325,21 +3654,7 @@ def publish(db, author, type_, summary, severity="info",
             if f["type"] != "finding":
                 raise SystemExit("meta.findings solo seqs de findings")
     if type_ == "mode-change":
-        if not is_lead(find_agent(db, author)):
-            raise SystemExit(
-                "mode-change solo lo registra lider/coordinador")
-        from_mode, from_level = _parse_mode_level(meta["from"], "from")
-        to_mode, to_level = _parse_mode_level(meta["to"], "to")
-        to_level = to_level or run["level"] or "estandar"
-        if from_mode != run["mode"] or (
-                from_level and from_level != run["level"]):
-            raise SystemExit(
-                f"mode-change from no coincide con el vigente"
-                f" ({run['mode']}/{run['level']}): from={meta['from']}")
-        if to_mode == "seguridad" and to_level == "expres":
-            raise SystemExit("seguridad nunca es expres")
-        if (to_mode, to_level) == (run["mode"], run["level"]):
-            raise SystemExit("mode-change sin cambio de modo/nivel")
+        _validate_mode_change(db, run, author, meta)
     if type_ == "placement":
         prev = None
         for e in _vigente_events(db, "placement"):
@@ -3376,60 +3691,7 @@ def publish(db, author, type_, summary, severity="info",
                 continue
             if _norm_summary(e["summary"]) == huella:
                 duplicates.append(e["seq"])
-    # Fanout: destinatarios explicitos solo activos (done/planned no
-    # reciben ni bloquean; se avisa). Suscripcion/broadcast activos.
-    subs = _subscriptions(db)
     warnings = []
-    if recipients:
-        routing = "explicit"
-        delivered = []
-        for r in recipients:
-            if r == author:
-                continue
-            if subs[r]["status"] != "active":
-                warnings.append(
-                    f"destinatario {r} esta {subs[r]['status']}: no se"
-                    " le entrega ni bloquea el cierre")
-                continue
-            delivered.append(r)
-    elif severity == "info":
-        routing = "info-sin-destinatarios"
-        delivered = []
-    elif not topics and not files:
-        routing = "broadcast"
-        delivered = sorted(n for n, s in subs.items()
-                           if s["status"] == "active" and n != author)
-    else:
-        routing = "subscription"
-        delivered = []
-        for name, s in subs.items():
-            if name == author or s["status"] != "active":
-                continue
-            if match_any(s["topics"], topics, "topic") or \
-                    any(_overlap(p, f) if _has_glob(f)
-                        else pattern_match(p, f)
-                        for p in s["files"] for f in files):
-                delivered.append(name)
-        delivered.sort()
-    # Critical/important sin nadie: va al lider si existe y no es el
-    # autor; si tampoco, la puerta de cierre lo bloquea (ver close).
-    if severity in ("important", "critical") and not delivered:
-        leaders = [n for n, s in subs.items()
-                   if s["status"] == "active" and n != author
-                   and is_lead(find_agent(db, n))]
-        if leaders:
-            delivered = sorted(leaders)[:1]
-            routing = routing + "+lider"
-            warnings.append(
-                "sin suscriptores: entregado al lider para que no se"
-                " pierda el aviso")
-    stored_meta = dict(meta)
-    stored_meta["_board"] = {"routing": routing,
-                             "recipients": recipients or None,
-                             "delivered_to": delivered,
-                             "author_lead": bool(is_lead(author_row))}
-    if approval_stamp is not None:
-        stored_meta["_board"]["approval_object"] = approval_stamp
     status = "verified" if confidence == "verified" else "proposed"
     with write_txn(db):
         run_now = require_open_run(db, "publicar")
@@ -3441,14 +3703,43 @@ def publish(db, author, type_, summary, severity="info",
                 raise SystemExit(
                     f"compare-and-set: version actual {version} != "
                     f"esperada {expect_version}; no se publica")
-        if supersedes:
-            branch = db.execute(
-                "SELECT seq FROM events WHERE supersedes=?"
-                " AND status<>'rejected'", (supersedes,)).fetchone()
-            if branch:
+        # TOCTOU (z09 F6): autor activo/lider, supersedes y
+        # mode-change se revalidan con filas frescas bajo el lock;
+        # el sello author_lead sale de la fila revalidada.
+        author_row = require_active_agent(db, author, "autor")
+        author = author_row["name"]
+        if supersedes is not None:
+            _validate_supersedes(
+                db, run_now, author, author_row, type_, summary,
+                severity, confidence, detail, evidence, topics,
+                files, task_id, reply_to, namespace, meta,
+                supersedes)
+        if type_ == "mode-change":
+            _validate_mode_change(db, run_now, author, meta)
+        if reply_to is not None:
+            reply_now = require_event(db, reply_to, "reply-to")
+            if reply_now["status"] == "rejected" or \
+                    reply_now["seq"] in _superseded_seqs(db):
                 raise SystemExit(
-                    f"#{supersedes} ya esta superado por"
-                    f" #{branch['seq']}")
+                    f"reply-to #{reply_to} rechazado/superado:"
+                    " no esta vigente")
+        if approval_stamp is not None:
+            fp = _object_fingerprint(
+                db, approval_stamp["kind"], approval_stamp["id"],
+                approval_stamp["extra"])
+            if fp is None:
+                raise SystemExit(
+                    "approval: el objeto aprobado ya no existe")
+            approval_stamp = {**approval_stamp, "sha256": fp}
+        delivered, routing, warnings = _fanout(
+            db, author, severity, topics, files, recipients)
+        stored_meta = dict(meta)
+        stored_meta["_board"] = {
+            "routing": routing, "recipients": recipients or None,
+            "delivered_to": delivered,
+            "author_lead": bool(is_lead(author_row))}
+        if approval_stamp is not None:
+            stored_meta["_board"]["approval_object"] = approval_stamp
         cur = db.execute(
             "INSERT INTO events(ts,author,type,severity,confidence,summary,"
             "detail,evidence,topics,files,task_id,supersedes,status,"
@@ -3462,7 +3753,7 @@ def publish(db, author, type_, summary, severity="info",
         seq = cur.lastrowid
         if type_ == "mode-change":
             to_mode, to_level = _parse_mode_level(meta["to"], "to")
-            to_level = to_level or run["level"] or "estandar"
+            to_level = to_level or run_now["level"] or "estandar"
             visited = jlist(run_now["modes_visited"]) or [
                 f"{run_now['mode']}/{run_now['level'] or 'estandar'}"]
             entry = f"{to_mode}/{to_level}"
@@ -4242,6 +4533,13 @@ def _valid_final_report(db, run):
     return None
 
 
+# Unica definicion de entrega pendiente (z03 F1/z47 F5): sin ack
+# O ack bloqueado. Inbox/digest/unacked/wait/context/snapshot/
+# next-actions/_ack_gate usan esta, nunca ack_at IS NULL a secas:
+# un bloqueado invisible que bloquea el cierre es friccion pura.
+PENDING_ACK_SQL = "(d.ack_at IS NULL OR d.ack_impact='bloqueado')"
+
+
 def _ack_gate(db, run):
     """Pendientes de ack del run + important/critical sin entrega.
     ack bloqueado sigue pendiente (desbloqueable con re-ack)."""
@@ -4250,7 +4548,7 @@ def _ack_gate(db, run):
         " JOIN events e ON e.seq=d.event_seq WHERE e.run_id=?"
         " AND e.severity IN ('important','critical')"
         " AND e.status<>'rejected'"
-        " AND (d.ack_at IS NULL OR d.ack_impact='bloqueado')"
+        " AND " + PENDING_ACK_SQL +
         " ORDER BY d.id", (run["run_id"],))]
     superseded = _superseded_seqs(db)
     undelivered = []
@@ -4259,8 +4557,13 @@ def _ack_gate(db, run):
             " AND status<>'rejected'"):
         if e["seq"] in superseded:
             continue
-        n = db.execute("SELECT COUNT(*) c FROM deliveries"
-                       " WHERE event_seq=?", (e["seq"],)).fetchone()["c"]
+        # Solo entregas vivas cuentan como entrega: una fila
+        # 'rechazado'/'superado' heredada no tapa el hueco.
+        n = db.execute(
+            "SELECT COUNT(*) c FROM deliveries WHERE event_seq=?"
+            " AND COALESCE(ack_impact,'') NOT IN"
+            " ('rechazado','superado')",
+            (e["seq"],)).fetchone()["c"]
         if n == 0:
             undelivered.append({"recipient": "(sin destinatarios)",
                                 "event_seq": e["seq"],
@@ -4667,14 +4970,19 @@ def cmd_remember(db, a):
     out({"ok": True, "memory": path, "author": author})
 
 def _valid_seconds(value, what="--seconds"):
-    if value is None or not _finite_number(value) or value < 0:
-        raise SystemExit(f"{what} debe ser finito >=0 (no nan/inf)")
+    if value is None or not _finite_number(value) or value < 0 \
+            or value > MAX_WAIT_SECONDS:
+        raise SystemExit(
+            f"{what} debe ser finito entre 0 y {MAX_WAIT_SECONDS}"
+            " (no nan/inf ni cuelgue disfrazado de timeout)")
     return float(value)
 
 
 def cmd_wait(db, a):
     agent = canon_agent(db, a.agent)
     _valid_seconds(a.seconds)
+    if a.since:
+        _valid_seq(a.since, "--since")
     run = current_run(db)
     if run and not run["finished_at"]:
         with write_txn(db):
@@ -4687,6 +4995,11 @@ def cmd_wait(db, a):
                 if r["event_seq"] > a.since]
         if rows:
             out({"avisos": rows})
+            return
+        run = current_run(db)
+        if run and run["finished_at"]:
+            out({"closed": True, "outcome": run["outcome"],
+                 "avisos": []})
             return
         if time.time() >= deadline:
             out({"timeout": True, "avisos": []})
@@ -4716,6 +5029,51 @@ def _set_subscriptions(db, name, topics, files):
                    (name, f, old_f.get(f, max_seq if old_f else 0)))
 
 
+def _identity_change_gate(db, by, target, promoting, changing):
+    """Mitigacion viable sin credencial (ver docstring del modulo):
+    con --by, cambiar rol/estado de OTRO agente o promover a lider
+    (habiendo ya un lider distinto) exige que --by sea lider; la
+    auto-promocion con --by=uno mismo no vale. Sin --by se permite
+    el flujo legado pero el llamante avisa en la salida."""
+    if not by:
+        return None
+    actor = require_active_agent(db, by, "actor")
+    same = norm_agent(actor["name"]) == norm_agent(target)
+    other_leads = [r for r in db.execute("SELECT * FROM agents")
+                   if norm_agent(r["name"]) != norm_agent(target)
+                   and is_lead(r)]
+    if promoting and other_leads and (same or not is_lead(actor)):
+        raise SystemExit(
+            "promocion a lider con un lider ya registrado: exige"
+            " --by de ese lider (no auto-promocion)")
+    if changing and not same and not is_lead(actor):
+        raise SystemExit(
+            "cambiar rol/estado de otro agente exige --by lider")
+    return actor
+
+
+def _validate_agent_name_role(name, role):
+    name = str(name or "").strip()
+    role = str(role or "").strip()
+    if len(name) > MAX_AGENT_NAME_CHARS:
+        raise SystemExit(
+            f"nombre de agente demasiado largo: {len(name)}"
+            f" caracteres (max {MAX_AGENT_NAME_CHARS})")
+    if len(role) > MAX_ROLE_CHARS:
+        raise SystemExit(
+            f"rol demasiado largo: {len(role)} caracteres"
+            f" (max {MAX_ROLE_CHARS})")
+    if _has_controls(name) or _has_controls(role):
+        raise SystemExit(
+            "agente/rol con controles Cc/Cf/ANSI, bidi o salto de"
+            " linea: no se registra")
+    if not any(c.isalnum() for c in norm_agent(name)) \
+            or not _visible_text(role):
+        raise SystemExit(
+            "agente y rol con caracteres visibles obligatorios")
+    return name, role
+
+
 def cmd_agent(db, a):
     require_open_run(db, "registrar agentes")
     if a.status == "done":
@@ -4736,17 +5094,16 @@ def cmd_agent(db, a):
         raise SystemExit(
             "estado de agente invalido: planned | active | done"
             " (done = alias de agent-status <nombre> done)")
-    if not any(c.isalnum() for c in norm_agent(a.name)) \
-            or not _visible_text(a.role):
-        raise SystemExit(
-            "agente y rol con caracteres visibles obligatorios")
+    a.name, a.role = _validate_agent_name_role(a.name, a.role)
     if len(csv(a.topics)) > MAX_AGENT_SUBS or \
             len(csv(a.files)) > MAX_AGENT_SUBS:
         raise SystemExit(
             f"suscripciones por agente max {MAX_AGENT_SUBS}")
     validate_patterns(norm_topics(csv(a.topics)), "topic")
     validate_patterns(norm_files(csv(a.files)), "file")
+    warnings = []
     with write_txn(db):
+        require_open_run(db, "registrar agentes")
         existing = find_agent(db, a.name)
         if existing and existing["name"] != a.name.strip():
             raise SystemExit(
@@ -4756,6 +5113,31 @@ def cmd_agent(db, a):
                 " nombre exacto registrado para re-registrarlo o"
                 " elige otro nombre; no se sobrescribe en silencio")
         name = existing["name"] if existing else a.name.strip()
+        # Re-registro/promocion visibles (identidad sin credencial):
+        # cambiar el rol/estado de un agente existente o nacer/
+        # pasar a lider habiendo otro lider nunca es silencioso.
+        new_is_lead = is_lead({"name": name, "role": a.role})
+        was_lead = bool(existing and is_lead(existing))
+        promoting = new_is_lead and not was_lead
+        changing = bool(existing and (
+            _norm_word(existing["role"] or "") != _norm_word(a.role)
+            or existing["status"] != a.status))
+        _identity_change_gate(db, getattr(a, "by", None), name,
+                              promoting, changing)
+        if changing:
+            warnings.append(
+                f"re-registro de {name}: rol/estado cambia"
+                f" ({existing['role']}/{existing['status']} ->"
+                f" {a.role}/{a.status}) sin credencial de"
+                " identidad; si no lo pidio el coordinador,"
+                " revisalo")
+        if promoting and any(
+                norm_agent(r["name"]) != norm_agent(name)
+                and is_lead(r)
+                for r in db.execute("SELECT * FROM agents")):
+            warnings.append(
+                f"{name} pasa a lider habiendo ya otro lider"
+                " registrado (identidad local sin credencial)")
         # Sin --topics/--files en re-registro: conservar, no borrar
         # en silencio. Limpiar es explicito: --clear-topics /
         # --clear-files (con --topics/--files nuevos manda lo nuevo).
@@ -4789,8 +5171,10 @@ def cmd_agent(db, a):
     result = {"ok": True, "agent": name, "status": a.status,
               "topics": topics, "files": files, "backfilled": backfilled}
     if kept:
-        result["warning"] = ("re-registro sin --topics/--files:"
-                             " suscripciones conservadas")
+        warnings.append("re-registro sin --topics/--files:"
+                        " suscripciones conservadas")
+    if warnings:
+        result["warning"] = "; ".join(warnings)
     out(result)
 
 
@@ -4801,6 +5185,12 @@ def cmd_agent_status(db, a):
     if a.status not in {"planned", "active", "done"}:
         raise SystemExit("estado de agente invalido: planned | active | done")
     with write_txn(db):
+        require_open_run(db, "cambiar estado de agente")
+        row = require_agent(db, name)
+        name = row["name"]
+        _identity_change_gate(
+            db, getattr(a, "by", None), name, promoting=False,
+            changing=row["status"] != a.status)
         if a.status == "done":
             max_seq = db.execute(
                 "SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
@@ -4817,51 +5207,91 @@ def cmd_agent_status(db, a):
             " ('running','blocked','review')", (name,))]
     result = {"ok": True, "agent": name, "status": a.status,
               "backfilled": backfilled}
+    warnings = []
     if a.status == "done" and running:
-        result["warning"] = (f"agente done con tareas vivas {running}:"
-                             " next-actions lo marca")
+        warnings.append(f"agente done con tareas vivas {running}:"
+                        " next-actions lo marca")
+    if a.status in ("done", "planned") and not getattr(a, "by", None):
+        warnings.append(
+            "cambio de estado sin --by: identidad local sin"
+            " credencial, no verificado")
+    if warnings:
+        result["warning"] = "; ".join(warnings)
     out(result)
 
 
 def cmd_heartbeat(db, a):
-    """Renueva leases (running/blocked/review) solo con fencing token
-    vigente y antes de caducar. Sin token NO refresca heartbeat_at
-    si hay tareas vivas: cualquiera podria enmascarar un agente
-    caido invocando heartbeat por el."""
-    require_open_run(db, "heartbeat")
+    """Renueva leases (running/blocked/review) del RUN VIGENTE solo
+    con fencing token vigente y antes de caducar, y solo las
+    reservas de las tareas renovadas. Sin token NO refresca
+    heartbeat_at si hay tareas vivas. Agente planned/done no
+    renueva en silencio: reactivacion explicita (agent-status/
+    claim). Token que solo casa con leases caducados: ok=false
+    con warning, no exito falso."""
+    run = require_open_run(db, "heartbeat")
     name = canon_agent(db, a.name)
     with write_txn(db):
+        run_now = require_open_run(db, "heartbeat")
+        if run_now["run_id"] != run["run_id"]:
+            raise SystemExit("el run cambio durante el heartbeat")
+        row = require_agent(db, name)
+        name = row["name"]
+        if row["status"] != "active":
+            raise SystemExit(
+                f"heartbeat de {name} {row['status']}: no renueva"
+                " leases ni reservas; reactivalo con agent-status"
+                " active o claim")
+        rid = run_now["run_id"]
         live = db.execute(
             "SELECT * FROM tasks WHERE owner=? AND status IN"
-            " ('running','blocked','review')", (name,)).fetchall()
+            " ('running','blocked','review')"
+            " AND (run_id=? OR (? IS NULL AND run_id IS NULL))",
+            (name, rid, rid)).fetchall()
         if a.task:
+            task_row = db.execute(
+                "SELECT * FROM tasks WHERE id=?", (a.task,)).fetchone()
+            if task_row and task_row["run_id"] and \
+                    task_row["run_id"] != rid:
+                raise SystemExit(
+                    f"tarea {a.task} es de otro run: heartbeat no"
+                    " renueva leases de runs anteriores")
             live = [t for t in live if t["id"] == a.task]
             if not live:
                 raise SystemExit(f"tarea no viva por {name}: {a.task}")
         renewed, expired, reservations = 0, [], 0
+        renewed_ids = []
         if a.token:
             matched = [t for t in live if t["lease_token"] == a.token]
             if not matched:
                 raise SystemExit(
                     "fencing: token no vigente para ninguna tarea de"
-                    f" {name} (lease reclamado por otro o token viejo)")
+                    f" {name} en el run vigente (lease reclamado por"
+                    " otro, token viejo o de otro run)")
             for t in matched:
-                if t["lease_expires_at"] and t["lease_expires_at"] < now():
+                if t["lease_expires_at"] and \
+                        t["lease_expires_at"] < now():
                     expired.append(t["id"])
                 else:
                     cur = db.execute(
                         "UPDATE tasks SET lease_expires_at=? WHERE id=?"
-                        " AND lease_token=? AND owner=?",
-                        (lease_until(), t["id"], a.token, name))
-                    renewed += cur.rowcount
+                        " AND lease_token=? AND owner=?"
+                        " AND (run_id=? OR (? IS NULL"
+                        " AND run_id IS NULL))",
+                        (lease_until(), t["id"], a.token, name,
+                         rid, rid))
+                    if cur.rowcount:
+                        renewed += cur.rowcount
+                        renewed_ids.append(t["id"])
             if renewed:
                 db.execute("UPDATE agents SET heartbeat_at=? WHERE name=?",
                            (now(), name))
+                placeholders = ",".join("?" * len(renewed_ids))
                 reservations = db.execute(
                     "UPDATE reservations SET expires_at=MAX(expires_at,?)"
-                    " WHERE owner=? AND expires_at>=?",
+                    f" WHERE owner=? AND task_id IN ({placeholders})"
+                    " AND expires_at>=?",
                     (_plus_minutes(RESERVATION_TTL_MINUTES), name,
-                     now())).rowcount
+                     *renewed_ids, now())).rowcount
         else:
             expired = [t["id"] for t in live
                        if t["lease_expires_at"]
@@ -4869,12 +5299,20 @@ def cmd_heartbeat(db, a):
             if not live:
                 db.execute("UPDATE agents SET heartbeat_at=? WHERE name=?",
                            (now(), name))
-    result = {"ok": True, "leases_renewed": renewed,
+    result = {"ok": not (a.token and expired and not renewed),
+              "leases_renewed": renewed,
               "reservations_renewed": reservations,
-              "expired_tasks": expired}
+              "expired_tasks": expired, "run_id": run["run_id"]}
+    warnings = []
     if not a.token and live:
-        result["warning"] = ("sin --token no se renuevan leases ni"
-                             " heartbeat (fencing); usa el token de claim")
+        warnings.append("sin --token no se renuevan leases ni"
+                        " heartbeat (fencing); usa el token de claim")
+    if a.token and expired and not renewed:
+        warnings.append(
+            f"lease caducado en {expired}: heartbeat no lo"
+            " resucita; reclama la tarea de nuevo (claim/reclaim)")
+    if warnings:
+        result["warning"] = "; ".join(warnings)
     out(result)
 
 
@@ -5025,10 +5463,14 @@ def _release_task_reservations(db, owner, task_id):
 
 def cmd_claim(db, a):
     """Claim solo pending/failed o viva con lease caducado. Done no
-    se reabre por claim; blocked/review con lease vivo no se roban."""
+    se reabre por claim; blocked/review con lease vivo no se roban.
+    Re-claim del dueno con lease vivo exige presentar
+    --lease-token: el token vigente nunca se revela por saber el
+    nombre del dueno (z45 F1)."""
     run = require_open_run(db, "claim")
     agent = canon_agent(db, a.agent)
     with write_txn(db):
+        run = require_open_run(db, "claim")
         task = require_task(db, a.task)
         if task["run_id"] and task["run_id"] != run["run_id"]:
             raise SystemExit(f"tarea {a.task} es de otro run")
@@ -5052,6 +5494,12 @@ def cmd_claim(db, a):
             if owner and norm_agent(owner) == norm_agent(agent) \
                     and task["lease_token"]:
                 token = task["lease_token"]
+                if getattr(a, "lease_token", None) != token:
+                    raise SystemExit(
+                        f"tarea {a.task} ya reclamada por {owner}"
+                        f" ({status}, lease vivo): re-claim exige"
+                        " --lease-token vigente; el token no se"
+                        " revela por nombre")
                 db.execute("UPDATE tasks SET lease_expires_at=?"
                            " WHERE id=? AND lease_token=?",
                            (lease_until(), a.task, token))
@@ -5089,9 +5537,11 @@ def cmd_claim(db, a):
 def unacked(db, agent, severities=("important", "critical")):
     run = current_run(db)
     rid = run["run_id"] if run else None
-    q = ("SELECT d.id, d.event_seq, e.severity, e.summary, e.author,"
-         " e.type FROM deliveries d JOIN events e ON e.seq=d.event_seq "
-         "WHERE d.recipient=? AND d.ack_at IS NULL"
+    q = ("SELECT d.id, d.event_seq, d.ack_impact, e.severity,"
+         " e.summary, e.author, e.type FROM deliveries d"
+         " JOIN events e ON e.seq=d.event_seq "
+         "WHERE d.recipient=? AND " + PENDING_ACK_SQL +
+         " AND e.status<>'rejected'"
          " AND e.severity IN (%s) AND e.run_id IS ? "
          "ORDER BY d.id" % ",".join("?" * len(severities)))
     # run_id IS ? no casa texto en sqlite; usar = con fallback.
@@ -5307,6 +5757,9 @@ def cmd_task_status(db, a):
     if a.status not in TASK_STATUSES:
         raise SystemExit(f"estado invalido: {a.status}")
     with write_txn(db):
+        run_now = require_open_run(db, "task-status")
+        if run_now["run_id"] != run["run_id"]:
+            raise SystemExit("el run cambio durante task-status")
         task = require_task(db, a.task)
         if task["run_id"] and task["run_id"] != run["run_id"]:
             raise SystemExit(f"tarea {a.task} es de otro run")
@@ -5458,6 +5911,14 @@ def apply_verdict(db, seq, by, status, final_severity, reason,
     by_row = require_active_agent(db, by, "verificador")
     by = by_row["name"]
     with write_txn(db):
+        # TOCTOU: identidad/run se revalidan dentro del lock; la
+        # fila leida antes puede haber sido degradada/desactivada
+        # por un re-registro concurrente (is_lead manda abajo).
+        run_now = require_open_run(db, "verdict/reject")
+        if run_now["run_id"] != run["run_id"]:
+            raise SystemExit("el run cambio durante el verdict")
+        by_row = require_active_agent(db, by, "verificador")
+        by = by_row["name"]
         e = require_event(db, seq)
         if e["run_id"] and e["run_id"] != run["run_id"]:
             raise SystemExit("verdict sobre evento de otro run")
@@ -5559,9 +6020,12 @@ def apply_verdict(db, seq, by, status, final_severity, reason,
             (seq, by, status, entry["final_severity"], reason.strip(),
              evidence or "", entry["at"]))
         if status == "rejected":
+            # Pendientes y bloqueados quedan 'rechazado': un
+            # bloqueado heredado no debe reaparecer en ack-all.
             db.execute("UPDATE deliveries SET ack_at=?,"
                        "ack_impact='rechazado' WHERE event_seq=?"
-                       " AND ack_at IS NULL", (now(), seq))
+                       " AND (ack_at IS NULL"
+                       " OR ack_impact='bloqueado')", (now(), seq))
             # Si era superseding, el original resucita: sus entregas
             # auto-ackeadas como 'superado' vuelven a pendientes.
             if e["supersedes"]:
@@ -5569,6 +6033,15 @@ def apply_verdict(db, seq, by, status, final_severity, reason,
                     "UPDATE deliveries SET ack_at=NULL,ack_impact=''"
                     " WHERE event_seq=? AND ack_impact='superado'",
                     (e["supersedes"],))
+        elif e["status"] == "rejected":
+            # Resurreccion por re-verdict (z03 F2/z36 F3): las
+            # entregas marcadas 'rechazado' vuelven a pendientes;
+            # sin esto un confirmed critica vigente cierra success
+            # sin que nadie lo ackee en su nuevo estado.
+            db.execute(
+                "UPDATE deliveries SET ack_at=NULL,ack_impact=''"
+                " WHERE event_seq=? AND ack_impact='rechazado'",
+                (seq,))
     return {"ok": True, "seq": seq, "verdict": status, "status": new_status,
             "verifier": by, "final_severity": meta.get("final_severity"),
             "verdict_history": history}
@@ -5614,50 +6087,80 @@ def expired_tasks(db):
 
 
 def cmd_reclaim(db, a):
-    """Reclaim libera de verdad: sin --by la caducada vuelve a
-    pending sin owner; con --by la reclama si deps done."""
-    require_open_run(db, "reclaim")
+    """Reclaim de leases caducados del run vigente, selectivo con
+    --task. Sin --by la caducada vuelve a pending sin owner; con
+    --by la reclama si deps done PRESERVANDO blocked/review (no
+    los convierte en running en silencio) y solo reactiva/
+    backfillea al reclamante si reclamo >=1. Las que no se
+    reclaman por dependencias salen en skipped con el motivo."""
+    run = require_open_run(db, "reclaim")
     by = canon_agent(db, a.by) if a.by else None
-    expired = expired_tasks(db)
-    claimed, tokens, released, freed = [], {}, 0, []
+    only = getattr(a, "task", None)
+    claimed, tokens, released, freed, skipped = [], {}, 0, [], []
+    expired = []
     with write_txn(db):
+        run_now = require_open_run(db, "reclaim")
+        if run_now["run_id"] != run["run_id"]:
+            raise SystemExit("el run cambio durante el reclaim")
+        if only:
+            task0 = require_task(db, only)
+            if task0["run_id"] and \
+                    task0["run_id"] != run_now["run_id"]:
+                raise SystemExit(f"tarea {only} es de otro run")
+        expired = [t for t in expired_tasks(db)
+                   if not only or t["id"] == only]
         for t in expired:
             task = require_task(db, t["id"])
+            if task["run_id"] and \
+                    task["run_id"] != run_now["run_id"]:
+                continue
             if task["status"] not in ("running", "blocked", "review") \
                     or not task["lease_expires_at"] \
                     or task["lease_expires_at"] >= now():
                 continue
-            if by and not deps_done(db, task):
+            if by:
+                pending_deps = deps_done(db, task)
+                if pending_deps:
+                    skipped.append({"task": task["id"],
+                                    "reason": "dependencias sin done",
+                                    "pending": pending_deps})
+                    continue
                 token = new_token()
                 released += _release_task_reservations(
                     db, task["owner"], task["id"])
                 cur = db.execute(
-                    "UPDATE tasks SET owner=?,status='running',"
-                    "started_at=?,lease_expires_at=?,lease_token=?"
+                    "UPDATE tasks SET owner=?,started_at=?,"
+                    "lease_expires_at=?,lease_token=?"
                     " WHERE id=? AND lease_token IS ?",
                     (by, now(), lease_until(), token, task["id"],
                      task["lease_token"]))
                 if cur.rowcount:
                     claimed.append(task["id"])
                     tokens[task["id"]] = token
-            elif not by:
+            else:
                 released += _release_task_reservations(
                     db, task["owner"], task["id"])
                 cur = db.execute(
                     "UPDATE tasks SET owner=NULL,status='pending',"
-                    "lease_token=NULL,lease_expires_at=NULL"
+                    "lease_expires_at=NULL,lease_token=NULL"
                     " WHERE id=? AND lease_token IS ?",
                     (task["id"], task["lease_token"]))
                 if cur.rowcount:
                     freed.append(task["id"])
-        if by:
+        reactivated = False
+        if by and claimed:
+            row = require_agent(db, by)
+            reactivated = row["status"] != "active"
             db.execute("UPDATE agents SET status='active',heartbeat_at=?"
                        " WHERE name=?", (now(), by))
             _backfill_deliveries(db, only_agent=by)
     out({"expired": [{"task": t["id"], "owner": t["owner"],
+                      "status": t["status"],
                       "lease_expires_at": t["lease_expires_at"]}
                      for t in expired],
          "claimed_by": by, "claimed": claimed, "freed": freed,
+         "skipped": skipped, "reactivated": reactivated,
+         "run_id": run["run_id"],
          "lease_tokens": tokens, "released_reservations": released})
 
 
@@ -5667,9 +6170,11 @@ def cmd_inbox(db, a):
     rid = run["run_id"] if run else None
     if a.digest:
         rows = db.execute(
-            "SELECT e.severity, e.seq, e.author, e.summary"
-            " FROM deliveries d JOIN events e ON e.seq=d.event_seq"
-            " WHERE d.recipient=? AND d.ack_at IS NULL AND e.run_id=?"
+            "SELECT e.severity, e.seq, e.author, e.summary,"
+            " d.ack_impact FROM deliveries d"
+            " JOIN events e ON e.seq=d.event_seq"
+            " WHERE d.recipient=? AND " + PENDING_ACK_SQL +
+            " AND e.status<>'rejected' AND e.run_id=?"
             " ORDER BY d.id", (agent, rid))
         counts, important = {}, []
         for r in rows:
@@ -5678,15 +6183,19 @@ def cmd_inbox(db, a):
                 important.append({"seq": r["seq"],
                                   "severity": r["severity"],
                                   "author": r["author"],
+                                  "ack_impact": r["ack_impact"] or "",
                                   "summary": r["summary"]})
         out({"agent": agent, "counts": counts, "important": important})
         return
     rows = db.execute(
-        "SELECT d.id AS delivery_id, d.event_seq, d.created_at, e.ts,"
-        " e.author, e.type, e.severity, e.confidence, e.summary,"
-        " e.detail, e.evidence, e.topics, e.files, e.task_id"
+        "SELECT d.id AS delivery_id, d.event_seq, d.created_at,"
+        " d.ack_impact, e.ts, e.author, e.type, e.severity,"
+        " e.confidence, e.summary, e.detail, e.evidence, e.topics,"
+        " e.files, e.task_id, e.namespace, e.reply_to,"
+        " e.supersedes, e.status"
         " FROM deliveries d JOIN events e ON e.seq=d.event_seq"
-        " WHERE d.recipient=? AND d.ack_at IS NULL AND e.run_id=?"
+        " WHERE d.recipient=? AND " + PENDING_ACK_SQL +
+        " AND e.status<>'rejected' AND e.run_id=?"
         " ORDER BY d.id", (agent, rid))
     result = []
     for r in rows:
@@ -5708,6 +6217,13 @@ def cmd_ack(db, a):
     if a.impact not in {"no-afecta", "ajusto", "bloqueado"}:
         raise SystemExit("impacto invalido: no-afecta | ajusto | bloqueado")
     with write_txn(db):
+        run_now = require_open_run(db, "ack")
+        ev = require_event(db, a.seq, "ack")
+        if ev["run_id"] and ev["run_id"] != run_now["run_id"]:
+            raise SystemExit("ack sobre evento de otro run")
+        if ev["status"] == "rejected":
+            raise SystemExit(
+                f"ack sobre #{a.seq} rechazado: no esta vigente")
         cur = db.execute(
             "UPDATE deliveries SET ack_at=?,ack_impact=?"
             " WHERE recipient=? AND event_seq=?"
@@ -5732,17 +6248,20 @@ def cmd_ack_all(db, a):
     pending_cond = ("(d.ack_at IS NULL OR d.ack_impact='bloqueado')"
                     if a.impact != "bloqueado" else "d.ack_at IS NULL")
     with write_txn(db):
+        run = require_open_run(db, "ack-all")
         counts = {r["severity"]: r["c"] for r in db.execute(
             "SELECT e.severity, COUNT(*) c FROM deliveries d"
             " JOIN events e ON e.seq=d.event_seq WHERE d.recipient=?"
-            f" AND {pending_cond} AND e.run_id=? GROUP BY e.severity",
+            f" AND {pending_cond} AND e.run_id=?"
+            " AND e.status<>'rejected' GROUP BY e.severity",
             (agent, run["run_id"]))}
         cur = db.execute(
             "UPDATE deliveries SET ack_at=?,ack_impact=?"
             " WHERE recipient=? AND (ack_at IS NULL"
             " OR (?<>'bloqueado' AND ack_impact='bloqueado'))"
             " AND event_seq IN"
-            " (SELECT seq FROM events WHERE run_id=? AND severity IN (%s))"
+            " (SELECT seq FROM events WHERE run_id=?"
+            " AND status<>'rejected' AND severity IN (%s))"
             % ",".join("?" * len(severities)),
             (now(), a.impact, agent, a.impact, run["run_id"],
              *severities))
@@ -5760,7 +6279,7 @@ def cmd_reserve(db, a):
     reserva sobrevivia al fin de la tarea y heartbeat la renovaba
     para siempre). Sin --task sobre una reserva con tarea tambien
     es error (release primero); sin tarea -> con tarea si vale."""
-    require_open_run(db, "reserve")
+    run = require_open_run(db, "reserve")
     if len(csv(a.files)) > MAX_RESERVE_PATTERNS:
         raise SystemExit(
             f"reserve max {MAX_RESERVE_PATTERNS} patrones por comando")
@@ -5778,11 +6297,13 @@ def cmd_reserve(db, a):
             "--ttl-min finito entre 1 y 1440 (24h): un ttl diminuto"
             " nacia caducado y la zona no quedaba reservada")
     with write_txn(db):
-        run = require_open_run(db, "reserve")
+        run_now = require_open_run(db, "reserve")
+        if run_now["run_id"] != run["run_id"]:
+            raise SystemExit("el run cambio durante la reserva")
         agent = require_active_agent(db, a.agent)["name"]
         task_id = None
         if a.task:
-            task = require_task_run(db, a.task, run)
+            task = require_task_run(db, a.task, run_now)
             task_id = task["id"]
             if task["owner"] != agent:
                 raise SystemExit(
@@ -5927,15 +6448,17 @@ def board_state(db):
         (rid, BOARD_STATE_CAPS["recent_events"])).fetchall())) \
         if rid else []
     unacked_rows = db.execute(
-        "SELECT d.recipient, d.event_seq, e.severity, e.summary"
+        "SELECT d.recipient, d.event_seq, d.ack_impact,"
+        " e.severity, e.summary"
         " FROM deliveries d JOIN events e ON e.seq=d.event_seq"
-        " WHERE d.ack_at IS NULL AND e.run_id=?"
+        " WHERE " + PENDING_ACK_SQL + " AND e.run_id=?"
         " AND e.severity IN ('important','critical')"
         " AND e.status<>'rejected' ORDER BY d.id LIMIT ?",
         (rid, BOARD_STATE_CAPS["unacked"] + 1)).fetchall()
     unacked_total = db.execute(
         "SELECT COUNT(*) FROM deliveries d JOIN events e"
-        " ON e.seq=d.event_seq WHERE d.ack_at IS NULL AND e.run_id=?"
+        " ON e.seq=d.event_seq WHERE " + PENDING_ACK_SQL
+        + " AND e.run_id=?"
         " AND e.severity IN ('important','critical')"
         " AND e.status<>'rejected'", (rid,)).fetchone()[0]
     return {
@@ -6560,7 +7083,7 @@ def cmd_snapshot(db, a):
                 lines.append(f"- alcance #{sc['seq']}: {m.get('target')}"
                              f" {m.get('version')} lab={m.get('lab')}"
                              f" contacto={m.get('disclosure_contact')}")
-        _emit("\n".join(lines))
+        _emit("\n".join(_render_text(l) for l in lines))
         return
     st = board_state(db)
     if a.json:
@@ -6622,8 +7145,11 @@ def cmd_snapshot(db, a):
         lines += ["", "## Avisos sin confirmar"]
         if a.full:
             for u in st["unacked"]:
+                mark = " [ack bloqueado]" \
+                    if u.get("ack_impact") == "bloqueado" else ""
                 lines.append(f"- {u['recipient']} <- #{u['event_seq']} "
-                             f"[{u['severity']}]: {_one_line(u['summary'])}")
+                             f"[{u['severity']}]{mark}: "
+                             f"{_one_line(u['summary'])}")
         else:
             from collections import Counter
             counts = Counter(u["recipient"] for u in st["unacked"])
@@ -6631,7 +7157,7 @@ def cmd_snapshot(db, a):
                 seqs = [u["event_seq"] for u in st["unacked"]
                         if u["recipient"] == name]
                 lines.append(f"- {name}: {n} avisos {seqs}")
-    _emit("\n".join(lines))
+    _emit("\n".join(_render_text(l) for l in lines))
 
 
 def _memory_tail(path, cap_chars=4000):
@@ -6726,12 +7252,15 @@ def cmd_context(db, a):
     inbox_total = db.execute(
         "SELECT COUNT(*) FROM deliveries d JOIN events e"
         " ON e.seq=d.event_seq WHERE d.recipient=?"
-        " AND d.ack_at IS NULL AND e.run_id=?",
+        " AND " + PENDING_ACK_SQL
+        + " AND e.status<>'rejected' AND e.run_id=?",
         (agent, rid)).fetchone()[0]
     inbox = [dict(r) for r in db.execute(
-        "SELECT d.event_seq, e.severity, e.summary, e.author"
-        " FROM deliveries d JOIN events e ON e.seq=d.event_seq"
-        " WHERE d.recipient=? AND d.ack_at IS NULL AND e.run_id=?"
+        "SELECT d.event_seq, d.ack_impact, e.severity, e.summary,"
+        " e.author FROM deliveries d"
+        " JOIN events e ON e.seq=d.event_seq"
+        " WHERE d.recipient=? AND " + PENDING_ACK_SQL +
+        " AND e.status<>'rejected' AND e.run_id=?"
         " ORDER BY d.id LIMIT 50", (agent, rid))]
     lines = [f"# Contexto para {agent} (pizarra version"
              f" {board_version(db)})", ""]
@@ -6745,11 +7274,12 @@ def cmd_context(db, a):
                   "> " + _one_line(task["detail"] or "", 2000),
                   f"Archivos en tu zona: {task['files']}"]
         if norm_agent(task["owner"] or "") == norm_agent(agent) \
-                and task["status"] in ("running", "blocked", "review") \
-                and task.get("lease_token"):
-            lines.append(f"Tu lease token (fencing) para {task['id']}:"
-                         f" {task['lease_token']}"
-                         f" (caduca {task['lease_expires_at']})")
+                and task["status"] in ("running", "blocked", "review"):
+            # Nunca el token: context se pide por nombre y el
+            # token ya se entrego en el claim (z45 F1).
+            lines.append(f"Tu lease para {task['id']} caduca"
+                         f" {task['lease_expires_at']}"
+                         " (el token de fencing es el de tu claim)")
         lines.append("")
     own_res = [dict(r) for r in db.execute(
         "SELECT pattern,expires_at FROM reservations WHERE owner=?"
@@ -6791,7 +7321,9 @@ def cmd_context(db, a):
         lines.append(line)
     lines += ["", "## Tu buzon sin confirmar"]
     for i in inbox:
-        lines.append(f"- #{i['event_seq']} [{i['severity']}]"
+        mark = " [ack bloqueado: re-ackea]" \
+            if i.get("ack_impact") == "bloqueado" else ""
+        lines.append(f"- #{i['event_seq']} [{i['severity']}]{mark}"
                      f" {i['author']}: {_one_line(i['summary'])}")
     if inbox_total > len(inbox):
         lines.append(f"(+{inbox_total - len(inbox)} avisos mas en tu"
@@ -6804,7 +7336,7 @@ def cmd_context(db, a):
                   "bloqueado). Sin ack, el cierre success queda bloqueado:"]
         for i in imp:
             lines.append(f"- ack {agent} {i['event_seq']} <impacto>")
-    _emit("\n".join(lines))
+    _emit("\n".join(_render_text(l) for l in lines))
     if a.delta and run and not run["finished_at"]:
         # Cursor avanza tambien sin relevantes (no re-escanear todo
         # en cada delta vacio); con recorte, hasta el ultimo mostrado.
@@ -6824,37 +7356,61 @@ def cmd_context(db, a):
                     (cursor, agent, ns_key))
 
 def cmd_watch(db, a):
+    """Streaming de eventos del run VIGENTE: el run_id se relee en
+    cada iteracion (z47 F1: congelarlo perdia el run nuevo tras
+    init --force-new y colgaba para siempre). Al cambiar de run se
+    emite una linea de control run-changed y se sigue con el
+    nuevo desde seq 0 de ese run; sin run se espera a que exista
+    (o vence el deadline); run cerrado: drena y emite run-closed."""
     _valid_seconds(a.seconds)
-    run = current_run(db)
-    rid = run["run_id"] if run else None
+    if a.since:
+        _valid_seq(a.since, "--since")
     last = a.since  # cursor de escaneo: avanza tambien con info
     deadline = time.time() + a.seconds if a.seconds else None
+    rid = None
+    started = False
     delay = 0.05
     while True:
-        rows = db.execute(
-            "SELECT * FROM events WHERE seq>? AND run_id=?"
-            " ORDER BY seq LIMIT 500", (last, rid)).fetchall()
-        if rows:
-            delay = 0.05
-            marks = ",".join("?" * len(rows))
-            delivered = {}
-            for x in db.execute(
-                    "SELECT event_seq,recipient FROM deliveries"
-                    f" WHERE event_seq IN ({marks})",
-                    [r["seq"] for r in rows]):
-                delivered.setdefault(x["event_seq"], []).append(
-                    x["recipient"])
-            for r in rows:
-                last = r["seq"]
-                if a.important_only and r["severity"] not in (
-                        "important", "critical"):
+        run = current_run(db)
+        new_rid = run["run_id"] if run else None
+        if started and new_rid != rid:
+            _emit(json.dumps(
+                {"event": "run-changed", "old_run_id": rid,
+                 "run_id": new_rid}, ensure_ascii=False))
+            last = 0
+        rid = new_rid
+        started = True
+        if rid is not None:
+            rows = db.execute(
+                "SELECT * FROM events WHERE seq>? AND run_id=?"
+                " ORDER BY seq LIMIT 500", (last, rid)).fetchall()
+            if rows:
+                delay = 0.05
+                marks = ",".join("?" * len(rows))
+                delivered = {}
+                for x in db.execute(
+                        "SELECT event_seq,recipient FROM deliveries"
+                        f" WHERE event_seq IN ({marks})",
+                        [r["seq"] for r in rows]):
+                    delivered.setdefault(x["event_seq"], []).append(
+                        x["recipient"])
+                for r in rows:
+                    last = r["seq"]
+                    if a.important_only and r["severity"] not in (
+                            "important", "critical"):
+                        continue
+                    d = _public_event(r)
+                    d["delivered_to"] = delivered.get(r["seq"], [])
+                    _emit(json.dumps(d, ensure_ascii=False,
+                                     allow_nan=False))
+                if len(rows) == 500:
                     continue
-                d = _public_event(r)
-                d["delivered_to"] = delivered.get(r["seq"], [])
-                _emit(json.dumps(d, ensure_ascii=False,
-                                 allow_nan=False))
-            if len(rows) == 500:
-                continue
+            if run and run["finished_at"]:
+                _emit(json.dumps(
+                    {"event": "run-closed", "run_id": rid,
+                     "outcome": run["outcome"]},
+                    ensure_ascii=False))
+                return
         if deadline and time.time() >= deadline:
             return
         time.sleep(delay)
@@ -7021,13 +7577,16 @@ def cmd_next_actions(db, a):
     cutoff = (datetime.now(timezone.utc)
               - timedelta(minutes=10)).isoformat(timespec="milliseconds")
     for r in db.execute(
-            "SELECT d.recipient, d.event_seq, d.created_at, e.summary"
+            "SELECT d.recipient, d.event_seq, d.created_at,"
+            " d.ack_impact, e.summary"
             " FROM deliveries d JOIN events e ON e.seq=d.event_seq"
-            " WHERE d.ack_at IS NULL AND e.run_id=?"
+            " WHERE " + PENDING_ACK_SQL + " AND e.run_id=?"
+            " AND e.status<>'rejected'"
             " AND e.severity IN ('important','critical')"
             " AND d.created_at<? ORDER BY d.id", (rid, cutoff)):
         actions.append({"action": "ack-overdue", "agent": r["recipient"],
                         "seq": r["event_seq"], "since": r["created_at"],
+                        "ack_impact": r["ack_impact"] or "",
                         "summary": r["summary"]})
     _sup = _superseded_seqs(db)
     for e in _current_events(db, "type='finding' AND status='proposed'"):
@@ -8068,10 +8627,12 @@ def build_parser():
     s.add_argument("--clear-topics", action="store_true")
     s.add_argument("--clear-files", action="store_true")
     s.add_argument("--status", default="active")
+    s.add_argument("--by", default=None)
     s.set_defaults(fn=cmd_agent)
 
     s = sub.add_parser("agent-status"); s.add_argument("name")
-    s.add_argument("status"); s.set_defaults(fn=cmd_agent_status)
+    s.add_argument("status"); s.add_argument("--by", default=None)
+    s.set_defaults(fn=cmd_agent_status)
 
     s = sub.add_parser("heartbeat"); s.add_argument("name")
     s.add_argument("--token", default=None)
@@ -8088,6 +8649,7 @@ def build_parser():
     s.set_defaults(fn=cmd_task)
 
     s = sub.add_parser("claim"); s.add_argument("task"); s.add_argument("agent")
+    s.add_argument("--lease-token", default=None)
     s.set_defaults(fn=cmd_claim)
 
     s = sub.add_parser("task-status"); s.add_argument("task"); s.add_argument("status")
@@ -8128,6 +8690,7 @@ def build_parser():
     s.set_defaults(fn=cmd_answer)
 
     s = sub.add_parser("reclaim"); s.add_argument("--by", default=None)
+    s.add_argument("--task", default=None)
     s.set_defaults(fn=cmd_reclaim)
 
     s = sub.add_parser("next-actions"); s.set_defaults(fn=cmd_next_actions)

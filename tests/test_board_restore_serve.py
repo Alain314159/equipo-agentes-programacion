@@ -272,7 +272,9 @@ class LegadoIntegrityTest(H):
         leg = os.path.join(self.dir, "leg2.db")
         shutil.copyfile(bak, leg)
         con = sqlite3.connect(leg)
-        for idx in ("idx_events_location", "idx_usage_run"):
+        for idx in ("idx_events_location", "idx_usage_run",
+                    "idx_events_finding_locnull",
+                    "idx_usage_idempotency"):
             con.execute(f"DROP INDEX IF EXISTS {idx}")
         for tabla, col in (("run", "close_history"),
                            ("run", "modes_visited"),
@@ -291,7 +293,9 @@ class LegadoIntegrityTest(H):
         self.assertIn("state_version",
                       result["missing_columns"]["run"])
         self.assertEqual(sorted(result["missing_indexes"]),
-                         ["idx_events_location", "idx_usage_run"])
+                         ["idx_events_finding_locnull",
+                          "idx_events_location",
+                          "idx_usage_idempotency", "idx_usage_run"])
 
     def test_uv0_sin_tablas_nuevas_ok_migrable(self):
         self.init()

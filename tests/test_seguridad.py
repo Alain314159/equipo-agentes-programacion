@@ -18,7 +18,7 @@ class SeguridadTest(unittest.TestCase):
                      "tests", "--report-pendiente", "ninguno",
                      "--agent", "lider", "--cost-unknown-reason", "test")
         r = subprocess.run([sys.executable, BOARD, "--db", self.db, *args],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, timeout=60)
         if ok and r.returncode: self.fail(f"{args}: {r.stderr}{r.stdout}")
         if not ok:
             self.assertNotEqual(r.returncode, 0, args); return r
@@ -98,8 +98,9 @@ class SeguridadTest(unittest.TestCase):
         self.board("publish", "lider", "security-scope", "alcance",
                    "--meta", json.dumps(SCOPE))
         self.board("publish", "lider", "disclosure", "sin hallazgo",
-                   "--meta", json.dumps(dict(channel="interno",
-                                             status="no-finding")))
+                   "--meta", json.dumps(dict(
+                       channel="interno", status="no-finding",
+                       coverage="polkit: auth checks y helpers revisados")))
         out = self.board("close", "--outcome", "success", "--reason", "ok")
         self.assertTrue(all(out["success_criteria"].values()))
 

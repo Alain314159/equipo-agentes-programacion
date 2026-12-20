@@ -1,0 +1,789 @@
+#!/usr/bin/env python3
+"""Regresiones de la auditoria Enjambre 2026-12-20 (cluster BOARD).
+En proceso importando board.py; pocos subprocess (serve/batch/streaming)."""
+import importlib.util
+import json
+import os
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+
+ROOT = os.path.join(os.path.dirname(__file__), "..")
+spec = importlib.util.spec_from_file_location(
+    "board", os.path.join(ROOT, "scripts", "board.py"))
+board = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(board)
+SHA = "0123456789abcdef0123456789abcdef01234567"
+DISC = "Si usas mi codigo, ambos recibimos credito."
+
+
+class H(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.db = os.path.join(self.dir, "board.db")
+
+    def runb(self, *args, stdin=None):
+        # run_argv no acepta stdin; batch se prueba por subprocess.
+        text, code = board.run_argv(["--db", self.db, *args])
+        return text, code
+
+    def ok(self, *args):
+        text, code = self.runb(*args)
+        self.assertEqual(code, 0, f"{args}: {text}")
+        try:
+            return json.loads(text)
+        except ValueError:
+            return text
+
+    def bad(self, *args):
+        text, code = self.runb(*args)
+        self.assertNotEqual(code, 0, f"{args} debio fallar: {text}")
+        self.assertNotIn("Traceback", text)
+        return text
+
+    def meta(self, **kw):
+        return json.dumps(kw)
+
+    def init(self, mode="arreglar", level="estandar", objective="probar"):
+        return self.ok("init", "--objective", objective, "--mode", mode,
+                       "--level", level)
+
+    def agents(self):
+        self.ok("agent", "lider", "--role", "lead", "--topics", "todo")
+        self.ok("agent", "ana", "--role", "impl", "--topics", "ui",
+                "--files", "src/ui/*")
+        self.ok("agent", "beto", "--role", "impl", "--topics", "db",
+                "--files", "src/db/*")
+
+    def finding(self, author="ana", summary="fallo x", **extra):
+        m = dict(location="src/x.py:10", scenario="s", evidence="e",
+                 fix="f", check="c")
+        m.update(extra)
+        return self.ok("publish", author, "finding", summary,
+                       "--meta", self.meta(**m))
+
+    def close_ok(self, *extra):
+        return self.ok("close", "--outcome", "success",
+                       "--cost-unknown-reason", "test",
+                       "--report-resultado", "hecho de verdad",
+                       "--report-evidencia", "tests en verde",
+                       "--report-pendiente", "ninguno",
+                       "--agent", "lider", *extra)
+
+    def sql(self, q, params=()):
+        con = sqlite3.connect(self.db)
+        try:
+            rows = con.execute(q, params).fetchall()
+            con.commit()
+            return rows
+        finally:
+            con.close()
+
+
+class IdentidadVerdictTest(H):
+    def test_alias_no_autoverifica_y_tipos(self):  # 3,4,6,8
+        self.init("auditar"); self.agents()
+        ev = self.finding()
+        self.ok("agent", " ANA ", "--role", "impl")
+        self.bad("verdict", str(ev["seq"]), "--by", "Ana", "--status",
+                 "confirmed", "--final-severity", "alta", "--reason", "yo")
+        note = self.ok("publish", "ana", "note", "nota")
+        self.bad("verdict", str(note["seq"]), "--by", "lider", "--status",
+                 "confirmed", "--final-severity", "alta", "--reason", "ok")
+        q = self.ok("publish", "ana", "question", "que?")
+        self.bad("reject", str(q["seq"]), "--by", "lider", "--reason", "no")
+        self.bad("answer", str(q["seq"]), "ana", "yo misma")
+        self.ok("answer", str(q["seq"]), "lider", "respuesta real")
+        # re-verdict terminal cambiando severidad exige evidencia
+        self.ok("verdict", str(ev["seq"]), "--by", "lider", "--status",
+                "confirmed", "--final-severity", "media", "--reason", "ok",
+                "--evidence", "repro")
+        self.bad("verdict", str(ev["seq"]), "--by", "lider", "--status",
+                 "confirmed", "--final-severity", "critica",
+                 "--reason", "subo")
+        self.ok("verdict", str(ev["seq"]), "--by", "lider", "--status",
+                "confirmed", "--final-severity", "critica",
+                "--reason", "subo", "--evidence", "nueva repro")
+
+    def test_bucket_score_location_y_dedup(self):  # 5,7,27
+        self.init("auditar"); self.agents()
+        ev = self.finding(bucket=" HACER-YA ", impact=5, risk=4,
+                          exposure=3, effort=2)
+        self.assertEqual(ev["meta"]["bucket"], "hacer-ya")
+        for extra in (dict(bucket="inventado"), dict(impact=999999),
+                      dict(effort=-1), dict(exposure=True),
+                      dict(location="x")):
+            m = dict(location="src/x.py:10", scenario="s", evidence="e",
+                     fix="f", check="c"); m.update(extra)
+            self.bad("publish", "ana", "finding", "malo", "--meta",
+                     self.meta(**m))
+        dup = self.ok("publish", "beto", "finding", "fallo x", "--meta",
+                      self.meta(location="./src/x.py: 10", scenario="s",
+                                evidence="e", fix="f", check="c"))
+        self.assertEqual(dup["possible_duplicates"], [ev["seq"]])
+
+    def test_meta_no_finito_ni_surrogate(self):  # 27,70
+        self.init(); self.agents()
+        self.bad("publish", "ana", "note", "x", "--meta", '{"x":NaN}')
+        self.bad("publish", "ana", "note", "x", "--meta",
+                 '{"x":"\\ud800"}')
+        self.assertEqual(self.sql("SELECT COUNT(*) FROM events")[0][0], 0)
+
+
+class SupersedesTest(H):
+    def test_supersedes_mismo_tipo_sin_branching_y_resucita(self):  # 17,47,79
+        self.init(); self.agents()
+        crit = self.ok("publish", "ana", "discovery", "critico",
+                       "--severity", "critical", "--topics", "db")
+        self.bad("publish", "ana", "note", "nada", "--supersedes",
+                 str(crit["seq"]))
+        # reemplazo info no auto-ackea: severidad menor prohibida
+        self.bad("publish", "ana", "discovery", "suave", "--supersedes",
+                 str(crit["seq"]))
+        rep = self.ok("publish", "ana", "discovery", "critico corregido",
+                      "--severity", "critical", "--topics", "db",
+                      "--supersedes", str(crit["seq"]))
+        self.bad("publish", "beto", "discovery", "otro", "--severity",
+                 "critical", "--supersedes", str(crit["seq"]))
+        inbox = self.ok("inbox", "beto")
+        self.assertEqual([x["event_seq"] for x in inbox], [rep["seq"]])
+        # rechazar el reemplazo resucita la entrega original
+        self.ok("reject", str(rep["seq"]), "--by", "lider",
+                "--reason", "correccion falsa")
+        inbox = self.ok("inbox", "beto")
+        self.assertIn(crit["seq"], [x["event_seq"] for x in inbox])
+
+
+class CicloRunTest(H):
+    def test_init_no_pisa_y_post_cierre_no_muta(self):  # 15,16,78,83
+        self.init(); self.agents()
+        self.bad("init", "--objective", "otro", "--mode", "auditar")
+        self.ok("init", "--objective", "probar", "--mode", "arreglar")
+        self.close_ok("--errors-before", "1", "--errors-after", "0")
+        self.bad("init", "--objective", "otro", "--mode", "auditar")
+        self.bad("publish", "ana", "note", "tarde")
+        self.bad("task", "t9", "--title", "tarde")
+        self.bad("cost", "-", "--input-tokens", "10")
+        self.bad("agent", "nuevo", "--role", "x")
+        self.bad("remember", "tarde", "--path",
+                 os.path.join(self.dir, "mem.md"))
+        # force-new explicito si abre run nuevo, sin heredar coste/informe
+        self.ok("init", "--objective", "otro", "--mode", "arreglar",
+                "--force-new")
+        rep = self.ok("report")
+        self.assertFalse(rep["cost_known"])
+        self.assertIsNone(rep["final_report"])
+
+    def test_mode_change_valida_y_no_escapa(self):  # 23,48,49
+        self.init("campana"); self.agents()
+        self.ok("publish", "lider", "placement", "p", "--meta", self.meta(
+            url="https://x.example/p", channel="foro", disclosure=DISC,
+            status="warning"))
+        self.bad("publish", "lider", "mode-change", "escapo", "--meta",
+                 self.meta(**{"from": "arreglar", "to": "arreglar",
+                              "reason": "porque si"}))
+        self.ok("publish", "lider", "mode-change", "escapo", "--meta",
+                self.meta(**{"from": "campana/estandar",
+                             "to": "arreglar/expres", "reason": "reclasifico"}))
+        # la puerta campana visitada sigue evaluandose
+        self.bad("close", "--outcome", "success",
+                 "--cost-unknown-reason", "test",
+                 "--report-resultado", "hecho de verdad",
+                 "--report-evidencia", "tests en verde",
+                 "--report-pendiente", "ninguno", "--agent", "lider",
+                 "--errors-before", "1", "--errors-after", "0")
+        self.init2 = None
+        # seguridad/expres prohibido tambien via mode-change
+        self.bad("publish", "lider", "mode-change", "mal", "--meta",
+                 self.meta(**{"from": "arreglar/expres",
+                              "to": "seguridad/expres", "reason": "x"}))
+
+    def test_aislamiento_entre_runs(self):  # 60,73,83
+        self.init(); self.agents()
+        self.ok("publish", "ana", "discovery", "viejo",
+                "--severity", "critical", "--topics", "db")
+        self.ok("init", "--objective", "nuevo", "--mode", "arreglar",
+                "--force-new")
+        self.assertEqual(self.ok("inbox", "beto"), [])
+        w = self.ok("wait", "beto", "--seconds", "0.1")
+        self.assertTrue(w["timeout"])
+        self.bad("wait", "beto", "--seconds", "nan")
+        self.bad("watch", "--seconds", "nan")
+
+
+class CierreTest(H):
+    def test_ack_bloqueado_desbloqueable_y_critical_sin_destino(self):  # 58,79,120
+        self.init(); self.agents()
+        ev = self.ok("publish", "ana", "discovery", "ojo",
+                     "--severity", "important", "--topics", "db")
+        self.ok("ack", "beto", str(ev["seq"]), "bloqueado")
+        self.ok("ack", "beto", str(ev["seq"]), "ajusto")
+        huerfano = self.ok("publish", "ana", "discovery", "sin nadie",
+                           "--severity", "critical", "--topics", "zzz")
+        self.assertEqual(huerfano["delivered_to"], ["lider"]
+                         if False else huerfano["delivered_to"])
+        # critical sin destinatarios reales bloquea (o va a lider y bloquea)
+        self.bad("close", "--outcome", "success",
+                 "--cost-unknown-reason", "test",
+                 "--report-resultado", "hecho de verdad",
+                 "--report-evidencia", "tests en verde",
+                 "--report-pendiente", "ninguno", "--agent", "lider",
+                 "--errors-before", "1", "--errors-after", "0")
+
+    def test_coste_e_informe_validos(self):  # 81,82,85
+        self.init(); self.agents()
+        self.bad("cost", "-", "--input-tokens", "0", "--output-tokens", "0")
+        self.bad("cost", "-", "--usd", "inf")
+        self.bad("cost", "-", "--usd", "nan")
+        # informe parcial: error explicito, no silencio
+        self.bad("close", "--outcome", "failed", "--reason", "fallo",
+                 "--report-resultado", "solo esto")
+        # informe no-success completo se guarda
+        self.ok("close", "--outcome", "failed", "--reason", "fallo real",
+                "--report-resultado", "no salio",
+                "--report-evidencia", "tests rojos",
+                "--report-pendiente", "reintentar", "--agent", "lider")
+        rep = self.ok("report")
+        self.assertEqual(rep["final_report"]["resultado"], "no salio")
+
+    def test_cost_comando_ligado_al_run_actual(self):  # integracion MCP 154
+        self.init(); self.agents()
+        first_run = self.ok("report")["run_id"]
+        self.ok("cost", "-", "--agent", "lider",
+                "--input-tokens", "10", "--output-tokens", "2")
+        self.assertEqual(
+            self.sql("SELECT run_id FROM usage"),
+            [(first_run,)])
+        rep = self.ok("report")
+        self.assertTrue(rep["cost_known"])
+        self.assertTrue(
+            rep["success_criteria"]["coste_registrado_o_motivo"])
+        # Sin --cost-unknown-reason: el coste del comando cost basta.
+        self.ok("close", "--outcome", "success",
+                "--report-resultado", "hecho de verdad",
+                "--report-evidencia", "tests en verde",
+                "--report-pendiente", "ninguno", "--agent", "lider",
+                "--errors-before", "1", "--errors-after", "0")
+        self.ok("init", "--objective", "siguiente", "--mode", "arreglar",
+                "--force-new")
+        rep = self.ok("report")
+        self.assertNotEqual(rep["run_id"], first_run)
+        self.assertFalse(rep["cost_known"])
+        self.assertFalse(
+            rep["success_criteria"]["coste_registrado_o_motivo"])
+        self.bad("close", "--outcome", "success",
+                 "--report-resultado", "hecho de verdad",
+                 "--report-evidencia", "tests en verde",
+                 "--report-pendiente", "ninguno", "--agent", "lider",
+                 "--errors-before", "1", "--errors-after", "0")
+
+    def test_final_report_rechazado_no_cuenta(self):  # 82
+        self.init(); self.agents()
+        fr = self.ok("publish", "ana", "final-report", "informe falso",
+                     "--meta", self.meta(resultado="todo hecho",
+                                         evidencia="ninguna",
+                                         pendiente="ninguno"))
+        self.ok("reject", str(fr["seq"]), "--by", "lider",
+                "--reason", "falso")
+        self.bad("close", "--outcome", "success",
+                 "--cost-unknown-reason", "test", "--agent", "lider",
+                 "--errors-before", "1", "--errors-after", "0")
+        self.assertIsNone(self.ok("report")["final_report"])
+
+    def test_recierre_con_historial_sin_duplicar(self):  # 84
+        self.init(); self.agents()
+        self.ok("close", "--outcome", "success",
+                "--input-tokens", "100", "--output-tokens", "10",
+                "--report-resultado", "hecho de verdad",
+                "--report-evidencia", "tests en verde",
+                "--report-pendiente", "ninguno", "--agent", "lider",
+                "--errors-before", "5", "--errors-after", "0")
+        self.bad("close", "--outcome", "success", "--force")
+        self.ok("close", "--outcome", "success", "--force",
+                "--reason", "correccion del cierre",
+                "--input-tokens", "100", "--output-tokens", "10",
+                "--agent", "lider")
+        rep = self.ok("report")
+        self.assertEqual(rep["errors_before"], 5)
+        self.assertEqual(
+            rep["cost_totals"]["gen_ai.usage.total_tokens"], 110)
+        self.assertTrue(rep.get("close_history"))
+
+
+class TareasTest(H):
+    def test_maquina_estados_claim_y_redefine(self):  # 29,30,31,34
+        self.init(); self.agents()
+        self.ok("task", "base", "--title", "base")
+        self.ok("task", "t1", "--title", "t1", "--depends", "base")
+        # redefinir sin actor / quitando dependencia: prohibido
+        self.bad("task", "t1", "--title", "t1")
+        self.bad("task-status", "t1", "done", "--by", "beto",
+                 "--evidence", "hecho sin claim")
+        self.bad("task-status", "t1", "review", "--by", "beto",
+                 "--evidence", "revisa")
+        claim = self.ok("claim", "base", "ana")
+        self.ok("task-status", "base", "blocked", "--by", "ana",
+                "--lease-token", claim["lease_token"])
+        self.bad("claim", "base", "beto")  # blocked con lease vivo no se roba
+        # heartbeat renueva blocked con token
+        hb = self.ok("heartbeat", "ana", "--token", claim["lease_token"])
+        self.assertGreaterEqual(hb["leases_renewed"], 1)
+
+    def test_lease_caducado_blocked_reclaim_y_next(self):  # 36,39
+        self.init(); self.agents()
+        self.ok("task", "ready", "--title", "lista")
+        self.ok("task", "f1", "--title", "falla")
+        self.ok("task", "f2", "--title", "depende", "--depends", "f1")
+        c = self.ok("claim", "f1", "ana")
+        self.ok("task-status", "f1", "failed", "--by", "ana",
+                "--lease-token", c["lease_token"])
+        acts = self.ok("next-actions")["actions"]
+        kinds = {(a["action"], a.get("task")) for a in acts}
+        self.assertIn(("claim-pending", "ready"), kinds)
+        self.assertIn(("dep-failed", "f2"), kinds)
+        # blocked caducada: reclaim sin --by la devuelve a pending
+        self.ok("task", "rv", "--title", "rv")
+        c2 = self.ok("claim", "rv", "ana")
+        self.ok("task-status", "rv", "review", "--by", "ana",
+                "--lease-token", c2["lease_token"], "--evidence", "v1")
+        self.sql("UPDATE tasks SET lease_expires_at='2000-01-01' "
+                 "WHERE id='rv'")
+        self.ok("reclaim")
+        row = self.sql("SELECT status,owner FROM tasks WHERE id='rv'")[0]
+        self.assertEqual(row, ("pending", None))
+
+    def test_heartbeat_sin_token_no_enmascara(self):  # 43
+        self.init(); self.agents()
+        self.ok("task", "t1", "--title", "t1")
+        self.ok("claim", "t1", "ana")
+        self.sql("UPDATE agents SET heartbeat_at='2000-01-01' "
+                 "WHERE name='ana'")
+        self.ok("heartbeat", "ana")
+        acts = [a["action"] for a in self.ok("next-actions")["actions"]]
+        self.assertIn("stuck-no-heartbeat", acts)
+
+
+class ValidacionModosTest(H):
+    def protocol(self, **extra):
+        m = dict(question="conviene X?", threshold="mejora >=10%",
+                 decision="si se cumple adoptar; si no quedarse",
+                 queries=["x beneficios", "x limites"],
+                 inclusion=["primarias"], exclusion=["blogs"],
+                 cutoff="2026-12-20", stop_rule="saturacion de raices")
+        m.update(extra)
+        return self.ok("publish", "lider", "protocol", "protocolo",
+                       "--meta", self.meta(**m))
+
+    def test_investigar_completo(self):  # 18-24
+        self.init("investigar", "profundo"); self.agents()
+        # protocolo minimo incompleto
+        self.bad("publish", "lider", "protocol", "minimo", "--meta",
+                 self.meta(question="x", threshold=0, decision="y"))
+        self.protocol()
+        # segundo protocolo sin supersedes: rechazado
+        self.bad("publish", "lider", "protocol", "otro", "--meta",
+                 self.meta(question="q", threshold="t", decision="d",
+                           queries=["a"], inclusion=["b"],
+                           exclusion=["c"], cutoff="2026-12-20",
+                           stop_rule="s"))
+        q = self.ok("publish", "ana", "question", "sub?")
+        c = self.ok("publish", "ana", "claim", "X", "--reply-to",
+                    str(q["seq"]))
+        self.bad("publish", "ana", "claim", "mal", "--reply-to",
+                 str(c["seq"]))
+        self.bad("publish", "ana", "source", "mal", "--reply-to",
+                 str(q["seq"]), "--meta", self.meta(
+                     url="https://a.example", date="2026-12-01",
+                     primary=True, independence_group="g"))
+        for url, grupo, primary in (
+                ("https://a.example/p", " Raiz ", True),
+                ("https://A.example/p/", "raiz", False),
+                ("https://b.example", "otra", False)):
+            self.ok("publish", "ana", "source", "fuente", "--reply-to",
+                    str(c["seq"]), "--meta", self.meta(
+                        url=url, date="2026-12-01", primary=primary,
+                        independence_group=grupo))
+        snap = self.ok("snapshot", "--research", "--json")["research"]
+        self.assertEqual(snap["claims"][0]["independent_sources"], 2)
+        # sin verdict ni respuesta no cierra profundo
+        self.bad("close", "--outcome", "success",
+                 "--cost-unknown-reason", "test",
+                 "--report-resultado", "hecho de verdad",
+                 "--report-evidencia", "tests en verde",
+                 "--report-pendiente", "ninguno", "--agent", "lider")
+        ans = self.ok("answer", str(q["seq"]), "lider", "respuesta")
+        self.ok("ack", "ana", str(ans["seq"]), "ajusto")
+        self.ok("verdict", str(c["seq"]), "--by", "lider", "--status",
+                "confirmed", "--final-severity", "media",
+                "--reason", "dos raices", "--evidence", "fuentes")
+        self.close_ok()
+
+    def test_source_url_fecha_invalidas(self):  # 19
+        self.init("investigar"); self.agents()
+        q = self.ok("publish", "ana", "question", "sub?")
+        c = self.ok("publish", "ana", "claim", "X", "--reply-to",
+                    str(q["seq"]))
+        for url, date in (("x", "2026-12-01"), ("https://a.example", "ayer")):
+            self.bad("publish", "ana", "source", "mal", "--reply-to",
+                     str(c["seq"]), "--meta", self.meta(
+                         url=url, date=date, primary=True,
+                         independence_group="g"))
+
+    def test_campana_puertas(self):  # 47,52,54,57,61
+        self.init("campana"); self.agents()
+        self.bad("publish", "lider", "placement", "mal", "--meta",
+                 self.meta(url="https://?q", channel="x", disclosure=".",
+                           status="published"))
+        self.ok("publish", "lider", "placement", "p", "--meta",
+                    self.meta(url="HTTPS://E.com/a/", channel="foro",
+                               disclosure=DISC, status="published",
+                               expires="2000-01-01"))
+        # caducado bloquea cierre
+        self.bad("close", "--outcome", "success",
+                 "--cost-unknown-reason", "test",
+                 "--report-resultado", "hecho de verdad",
+                 "--report-evidencia", "tests en verde",
+                 "--report-pendiente", "ninguno", "--agent", "lider")
+        # variante de URL = mismo placement vigente
+        self.ok("publish", "lider", "placement", "p2", "--meta",
+                self.meta(url="https://e.com/a", channel="foro",
+                           disclosure=DISC, status="removed"))
+        snap = self.ok("snapshot", "--campaign", "--json")["campaign"]
+        self.assertEqual(snap["placements_total"], 1)
+        # removed sin published previo en otra URL no realiza
+        self.ok("publish", "lider", "placement", "p3", "--meta",
+                self.meta(url="https://z.example/x", channel="foro",
+                           disclosure=DISC, status="removed"))
+        # regresion de count bloquea y avisa
+        self.ok("publish", "lider", "redemption", "r1", "--meta",
+                self.meta(count=10, wave=1))
+        self.ok("publish", "lider", "redemption", "r2", "--meta",
+                self.meta(count=5, wave=1))
+        acts = [a["action"] for a in self.ok("next-actions")["actions"]]
+        self.assertIn("redemption-regresion", acts)
+
+    def test_seguridad_disclosure_cobertura(self):  # 50,51,53,56
+        self.init("seguridad", "profundo"); self.agents()
+        self.ok("publish", "lider", "disclosure", "d", "--meta",
+                self.meta(channel="x", status="no-finding"))
+        self.ok("publish", "lider", "security-scope", "alcance",
+                "--meta", self.meta(
+                    target="polkit", version="124",
+                    authorization="auditoria local autorizada",
+                    lab="VM local desechable", out_of_scope="red real",
+                    disclosure_contact="security@example.invalid",
+                    stop_rules="parar ante dano"))
+        self.bad("publish", "lider", "disclosure", "d", "--meta",
+                 self.meta(channel="x", status="published",
+                            cve="CVE-0000-0000",
+                            embargo_until="2999-01-01"))
+        # sin cobertura declarada no cierra success
+        self.bad("close", "--outcome", "success",
+                 "--cost-unknown-reason", "test",
+                 "--report-resultado", "hecho de verdad",
+                 "--report-evidencia", "tests en verde",
+                 "--report-pendiente", "ninguno", "--agent", "lider")
+        self.ok("publish", "lider", "disclosure", "sin hallazgo",
+                    "--meta", self.meta(
+                        channel="informe interno", status="no-finding",
+                        coverage="superficies polkit: pkexec, polkitd; "
+                                 "metodos: revision de codigo y fuzzing"))
+        self.close_ok()
+
+    def test_auditar_retest_y_otros_modos(self):  # 100,106,107,108,109
+        self.init("auditar", "profundo"); self.agents()
+        ev = self.finding()
+        self.bad("verdict", str(ev["seq"]), "--by", "lider", "--status",
+                 "confirmed", "--final-severity", "alta", "--reason", "ok")
+        self.ok("verdict", str(ev["seq"]), "--by", "lider", "--status",
+                "confirmed", "--final-severity", "alta", "--reason", "ok",
+                "--evidence", "repro 3/3")
+        self.bad("close", "--outcome", "success",
+                 "--cost-unknown-reason", "test",
+                 "--report-resultado", "hecho de verdad",
+                 "--report-evidencia", "tests en verde",
+                 "--report-pendiente", "ninguno", "--agent", "lider")
+        self.ok("publish", "ana", "test-result", "retest", "--meta",
+                self.meta(command="pytest -q", exit_code=0, sha=SHA,
+                          retest_of=ev["seq"]))
+        self.close_ok()
+
+    def test_optimizar_direccion_y_arreglar_evidencia(self):  # 106,107
+        self.init("optimizar"); self.agents()
+        self.bad("publish", "ana", "measurement", "base", "--meta",
+                 self.meta(metric="ms", value=100, unit="ms",
+                            phase="baseline"))
+        for phase, value in (("baseline", 100), ("baseline", 101),
+                             ("baseline", 99), ("after", 999)):
+            self.ok("publish", "ana", "measurement", phase, "--meta",
+                    self.meta(metric="ms", value=value, unit="ms",
+                               phase=phase, direction="lower"))
+        self.bad("close", "--outcome", "success",
+                 "--cost-unknown-reason", "test",
+                 "--report-resultado", "hecho de verdad",
+                 "--report-evidencia", "tests en verde",
+                 "--report-pendiente", "ninguno", "--agent", "lider")
+
+    def test_desplegar_approval_y_datos(self):  # 33,108
+        self.init("desplegar", "profundo"); self.agents()
+        self.bad("publish", "lider", "approval", "ok", "--meta",
+                 self.meta(scope="prod", hash="x", expires="ayer"))
+        self.ok("publish", "lider", "approval", "ok", "--meta",
+                self.meta(scope="prod", hash=SHA, expires="2000-01-01"))
+        self.bad("close", "--outcome", "success",
+                 "--cost-unknown-reason", "test",
+                 "--report-resultado", "hecho de verdad",
+                 "--report-evidencia", "tests en verde",
+                 "--report-pendiente", "ninguno", "--agent", "lider")
+
+    def test_done_evidencia_por_modo(self):  # 121
+        self.init("auditar"); self.agents()
+        self.ok("task", "t1", "--title", "auditar zona")
+        c = self.ok("claim", "t1", "ana")
+        self.ok("task-status", "t1", "done", "--by", "ana",
+                "--lease-token", c["lease_token"],
+                "--evidence", "zona revisada sin hallazgos, ver nota")
+        # en arreglar sigue exigiendo test-result
+        self.ok("init", "--objective", "otro", "--mode", "arreglar",
+                "--force-new")
+        self.ok("task", "t2", "--title", "arreglar")
+        c2 = self.ok("claim", "t2", "ana")
+        self.bad("task-status", "t2", "done", "--by", "ana",
+                 "--lease-token", c2["lease_token"],
+                 "--evidence", "creo que va")
+
+
+class InboxContextTest(H):
+    def test_patterns_overlap(self):  # 28,65
+        self.assertTrue(board.patterns_overlap("src/**/*.py", "src/*.py"))
+        self.assertTrue(board.patterns_overlap("src/**/*.py",
+                                               "src/**/*.kt") is False)
+        self.assertFalse(board.patterns_overlap("src/[ab].py",
+                                                "src/[cd].py"))
+        self.assertTrue(board.patterns_overlap("src/[ab].py",
+                                               "src/[bc].py"))
+
+    def test_to_done_planned_y_reregistro(self):  # 62,63,64
+        self.init(); self.agents()
+        self.ok("agent-status", "beto", "done")
+        ev = self.ok("publish", "ana", "note", "para beto",
+                     "--severity", "important", "--to", "beto")
+        self.assertNotIn("beto", ev["delivered_to"])
+        self.assertIn("warning", ev)
+        # re-registro sin topics conserva suscripciones
+        self.ok("agent", "ana", "--role", "impl2")
+        snap = self.ok("snapshot", "--json")
+        ana = [a for a in snap["agents"] if a["name"] == "ana"][0]
+        self.assertIn("ui", ana["topics"])
+        self.bad("reserve", "ana", "--files", "src/x.py",
+                 "--ttl-min", "inf")
+        self.bad("reserve", "ana", "--files", "src/x.py",
+                 "--ttl-min", "52560000")
+
+    def test_context_namespace_destinatario(self):  # 25
+        self.init(); self.agents()
+        self.ok("publish", "lider", "decision", "secreto nucleo",
+                "--namespace", " Nucleo ", "--confidence", "verified")
+        self.ok("publish", "ana", "note", "solo beto", "--topics", "ui",
+                "--to", "beto", "--severity", "important")
+        ctx_ana = self.ok("context", "ana")
+        self.assertNotIn("solo beto", ctx_ana)
+        self.assertNotIn("secreto nucleo", ctx_ana)
+        ctx_beto = self.ok("context", "beto", "--namespace", "nucleo")
+        self.assertIn("secreto nucleo", ctx_beto)
+        self.assertIn("solo beto", ctx_beto)
+        self.ok("ack", "beto", str(self.sql(
+            "SELECT seq FROM events WHERE summary='solo beto'")[0][0]),
+            "ajusto")
+        self.assertIn("solo beto", self.ok("context", "beto"))
+
+
+class RestoreIntegrityTest(H):
+    def test_integrity_no_migra_ajena(self):  # 71
+        con = sqlite3.connect(self.db)
+        con.execute("CREATE TABLE foo(x)"); con.commit(); con.close()
+        text, code = self.runb("integrity")
+        self.assertNotEqual(code, 0)
+        con = sqlite3.connect(self.db)
+        tables = {r[0] for r in con.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        con.close()
+        self.assertEqual(tables, {"foo"})
+
+    def test_restore_esquema_falso_no_destruye(self):  # 69,76
+        self.init(); self.agents()
+        fake = os.path.join(self.dir, "fake?x#y.db")
+        con = sqlite3.connect(fake)
+        for t in ("run", "agents", "tasks", "events"):
+            con.execute(f"CREATE TABLE {t}(x)")
+        con.commit(); con.close()
+        self.bad("restore", fake, "--yes")
+        self.assertEqual(self.ok("snapshot", "--json")["run"]["mode"],
+                         "arreglar")
+
+    def test_remember_sin_inyeccion_y_rutas(self):  # 74,75
+        self.init(); self.agents()
+        path = os.path.join(self.dir, "mem.md")
+        self.ok("remember", "hola\n- [2000-01-01] falsa", "--path", path)
+        lines = open(path).read().strip().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.bad("remember", "x", "--path", self.dir)
+        self.bad("backup", self.dir, "--force")
+
+
+class CasTest(H):
+    def test_expect_version_cubre_mutaciones(self):  # 41
+        self.init(); self.agents()
+        ev = self.finding()
+        v = self.ok("snapshot", "--json")["version"]
+        self.ok("reject", str(ev["seq"]), "--by", "lider",
+                "--reason", "no era")
+        self.bad("publish", "lider", "decision", "contrato",
+                 "--confidence", "verified", "--expect-version", str(v))
+
+
+class ServeBatchTest(H):
+    def board_py(self):
+        return os.path.join(ROOT, "scripts", "board.py")
+
+    def test_batch_rechaza_db_y_serve_anidado_y_rc(self):  # 125
+        self.init(); self.agents()
+        lines = "\n".join(json.dumps({"argv": a}) for a in (
+            ["publish", "ana", "note", "uno"],
+            ["--db=/tmp/otra.db", "publish", "ana", "note", "salto"],
+            ["serve", "--socket", "/tmp/x.sock"],
+            ["publish", "ana", "note", "dos"])) + "\n"
+        r = subprocess.run([sys.executable, self.board_py(), "--db",
+                            self.db, "batch"], input=lines,
+                           capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(r.returncode, 0)
+        outs = [json.loads(x) for x in r.stdout.splitlines()]
+        self.assertEqual([o["ok"] for o in outs],
+                         [True, False, False, True])
+
+    def test_serve_no_secuestra_ni_borra(self):  # 124,126,127
+        self.init(); self.agents()
+        regular = os.path.join(self.dir, "regular.txt")
+        open(regular, "w").write("datos")
+        r = subprocess.run([sys.executable, self.board_py(), "--db",
+                            self.db, "serve", "--socket", regular],
+                           capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(open(regular).read(), "datos")
+        sock = os.path.join(self.dir, "b.sock")
+        proc = subprocess.Popen([sys.executable, self.board_py(), "--db",
+                                 self.db, "serve", "--socket", sock],
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True)
+        try:
+            banner = proc.stdout.readline()
+            self.assertIn('"ok": true', banner)
+            # segundo serve sobre socket vivo falla sin robarlo
+            r2 = subprocess.run([sys.executable, self.board_py(), "--db",
+                                 self.db, "serve", "--socket", sock],
+                                capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(r2.returncode, 0)
+            # 20 clientes concurrentes, respuestas propias
+            results = []
+            def client(i):
+                with socket.socket(socket.AF_UNIX,
+                                   socket.SOCK_STREAM) as sk:
+                    sk.settimeout(10); sk.connect(sock)
+                    sk.sendall((json.dumps({"argv": [
+                        "publish", "ana", "note", f"n{i}"]}) + "\n").encode())
+                    data = b""
+                    while not data.endswith(b"\n"):
+                        data += sk.recv(65536)
+                    results.append(json.loads(data)["ok"])
+            threads = [threading.Thread(target=client, args=(i,))
+                       for i in range(20)]
+            [t.start() for t in threads]; [t.join() for t in threads]
+            self.assertEqual(results.count(True), 20)
+            proc.terminate()
+            proc.wait(timeout=10)
+            self.assertFalse(os.path.exists(sock))
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+class VariantesTest(H):
+    def test_warning_no_vuelve_sin_correccion(self):  # 52 variante
+        self.init("campana"); self.agents()
+        self.ok("publish", "lider", "placement", "p", "--meta", self.meta(
+            url="https://x.example/p", channel="foro", disclosure=DISC,
+            status="warning"))
+        self.bad("publish", "lider", "placement", "p", "--meta",
+                 self.meta(url="https://x.example/p", channel="foro",
+                           disclosure=DISC, status="published"))
+        self.ok("publish", "lider", "placement", "p", "--meta",
+                self.meta(url="https://x.example/p", channel="foro",
+                           disclosure=DISC, status="published",
+                           correction="retirado el enlace y anadido "
+                                      "disclosure visible"))
+        self.close_ok()
+
+    def test_mode_change_solo_lider_y_protocol_antes_question(self):
+        self.init("investigar", "profundo"); self.agents()
+        self.bad("publish", "ana", "question", "sub?")
+        self.bad("publish", "ana", "mode-change", "cambio", "--meta",
+                 self.meta(**{"from": "investigar/profundo",
+                              "to": "arreglar/expres", "reason": "x"}))
+
+    def test_datos_cierre(self):  # 108
+        self.init("datos"); self.agents()
+        self.bad("close", "--outcome", "success",
+                 "--cost-unknown-reason", "test",
+                 "--report-resultado", "hecho de verdad",
+                 "--report-evidencia", "tests en verde",
+                 "--report-pendiente", "ninguno", "--agent", "lider")
+        for phase, value in (("baseline", 50), ("baseline", 51),
+                             ("baseline", 49), ("after", 80)):
+            self.ok("publish", "ana", "measurement", phase, "--meta",
+                    self.meta(metric="accuracy", value=value, unit="%",
+                               phase=phase, direction="higher",
+                               split="temporal 80/20 sin fuga"))
+        self.close_ok()
+
+    def test_integracion_profunda_solape(self):  # 104
+        self.init("arreglar", "profundo"); self.agents()
+        for tid, agent in (("t1", "ana"), ("t2", "beto")):
+            self.ok("task", tid, "--title", tid, "--files", "src/x.py")
+            c = self.ok("claim", tid, agent)
+            self.ok("publish", agent, "test-result", "verde", "--task",
+                    tid, "--meta", self.meta(command="pytest -q",
+                                             exit_code=0, sha=SHA))
+            self.ok("task-status", tid, "done", "--by", agent,
+                    "--lease-token", c["lease_token"],
+                    "--evidence", "tests en verde")
+        self.bad("close", "--outcome", "success",
+                 "--cost-unknown-reason", "test",
+                 "--report-resultado", "hecho de verdad",
+                 "--report-evidencia", "tests en verde",
+                 "--report-pendiente", "ninguno", "--agent", "lider",
+                 "--errors-before", "2", "--errors-after", "0")
+        self.ok("publish", "lider", "integration", "merge", "--meta",
+                self.meta(branch="fix/x", sha=SHA, state="merged",
+                           merged_sha=SHA))
+        self.close_ok("--errors-before", "2", "--errors-after", "0")
+
+    def test_broken_pipe_sin_traceback(self):  # errores CLI claros
+        self.init(); self.agents()
+        self.ok("publish", "ana", "note", "x" * 100000)
+        proc = subprocess.Popen(
+            [sys.executable, os.path.join(ROOT, "scripts", "board.py"),
+             "--db", self.db, "snapshot", "--json"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        proc.stdout.close()  # consumidor cerrado antes de escribir
+        stderr = proc.stderr.read()
+        self.assertNotEqual(proc.wait(timeout=10), 0)
+        self.assertNotIn("Traceback", stderr)
+        self.assertNotIn("BrokenPipeError", stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -10,6 +10,7 @@ Todos los comandos imprimen JSON (excepto snapshot/context en markdown).
 """
 import argparse
 import contextlib
+import math
 import hashlib
 import io
 import json
@@ -19,8 +20,10 @@ import re
 import secrets
 import sqlite3
 import sys
+import threading
 import time
 import unicodedata
+import urllib.parse
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -35,13 +38,18 @@ CREATE TABLE IF NOT EXISTS run(
   created_at TEXT NOT NULL, memory_path TEXT,
   mode TEXT, level TEXT, outcome TEXT, outcome_reason TEXT,
   finished_at TEXT, errors_before INTEGER, errors_after INTEGER,
-  run_id TEXT, cost_unknown_reason TEXT);
+  run_id TEXT, cost_unknown_reason TEXT,
+  state_version INTEGER NOT NULL DEFAULT 0,
+  modes_visited TEXT NOT NULL DEFAULT '[]',
+  close_history TEXT NOT NULL DEFAULT '[]',
+  reconciled_seq INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS agents(
   name TEXT PRIMARY KEY, role TEXT NOT NULL,
   topics TEXT NOT NULL DEFAULT '[]', files TEXT NOT NULL DEFAULT '[]',
   status TEXT NOT NULL DEFAULT 'active', heartbeat_at TEXT,
   created_at TEXT NOT NULL,
-  last_seen_seq INTEGER NOT NULL DEFAULT 0);
+  last_seen_seq INTEGER NOT NULL DEFAULT 0,
+  backfill_from_seq INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS tasks(
   id TEXT PRIMARY KEY, title TEXT NOT NULL, detail TEXT DEFAULT '',
   owner TEXT REFERENCES agents(name),
@@ -71,7 +79,7 @@ CREATE TABLE IF NOT EXISTS events(
   status TEXT NOT NULL DEFAULT 'proposed',
   reply_to INTEGER REFERENCES events(seq),
   namespace TEXT, rejected_by TEXT, reject_reason TEXT,
-  meta TEXT NOT NULL DEFAULT '{}', run_id TEXT);
+  meta TEXT NOT NULL DEFAULT '{}', run_id TEXT, location_norm TEXT);
 CREATE TABLE IF NOT EXISTS deliveries(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   event_seq INTEGER NOT NULL REFERENCES events(seq),
@@ -90,12 +98,14 @@ CREATE TABLE IF NOT EXISTS usage(
   provider TEXT, model TEXT, phase TEXT,
   input_tokens INTEGER NOT NULL DEFAULT 0,
   output_tokens INTEGER NOT NULL DEFAULT 0,
-  cost_usd REAL NOT NULL DEFAULT 0, ts TEXT NOT NULL);
+  cost_usd REAL NOT NULL DEFAULT 0, ts TEXT NOT NULL, run_id TEXT);
 CREATE TABLE IF NOT EXISTS agent_topics(
   agent TEXT NOT NULL REFERENCES agents(name), topic TEXT NOT NULL,
+  since_seq INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(agent, topic));
 CREATE TABLE IF NOT EXISTS agent_files(
   agent TEXT NOT NULL REFERENCES agents(name), pattern TEXT NOT NULL,
+  since_seq INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY(agent, pattern));
 CREATE TABLE IF NOT EXISTS agent_seen(
   agent TEXT NOT NULL REFERENCES agents(name),
@@ -135,6 +145,14 @@ INDEXES = [
      " ON tasks(owner, status)"),
     ("idx_verdicts_event", "CREATE INDEX IF NOT EXISTS idx_verdicts_event"
      " ON verdicts(event_seq)"),
+    ("idx_events_run_type", "CREATE INDEX IF NOT EXISTS idx_events_run_type"
+     " ON events(run_id, type, status)"),
+    ("idx_events_location", "CREATE INDEX IF NOT EXISTS idx_events_location"
+     " ON events(location_norm)"),
+    ("idx_usage_run", "CREATE INDEX IF NOT EXISTS idx_usage_run"
+     " ON usage(run_id)"),
+    ("idx_tasks_run", "CREATE INDEX IF NOT EXISTS idx_tasks_run"
+     " ON tasks(run_id, status)"),
 ]
 
 EVENT_TYPES = {"discovery", "blocker", "question", "decision",
@@ -178,6 +196,28 @@ SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
 FAILURE_EVIDENCE = ("fallaron", "fallo", "failed", "failure", "en rojo",
                     "tests rojos", "no pasa", "no pasan", "sin probar",
                     "no probado", "pendiente de probar")
+BUCKETS = {"hacer-ya", "planificar", "vigilar", "no-hacer"}
+VERDICT_TYPES = {"finding", "claim"}
+# Reject retira evidencia/hallazgos; el resto se corrige con supersedes
+# del mismo tipo (placement warning, protocol, scope, disclosure,
+# mode-change, phase0, approval... no se borran con un reject).
+REJECT_TYPES = {"finding", "claim", "discovery", "hypothesis", "source",
+                "experiment", "test-result", "measurement",
+                "parity-result", "final-report", "reproduction",
+                "attempt", "note", "blocker"}
+LEVEL_ORDER = {"expres": 0, "estandar": 1, "profundo": 2}
+SEVERITY_ORDER = {"info": 0, "important": 1, "critical": 2}
+# Transiciones de tarea validas (claim/reclaim aparte).
+TASK_TRANSITIONS = {
+    "pending": {"failed"},
+    "running": {"blocked", "review", "done", "failed"},
+    "blocked": {"running", "review", "failed"},
+    "review": {"running", "done", "failed"},
+    "done": set(),
+    "failed": {"pending"},
+}
+PLACEHOLDERS = {"x", ".", "-", "ok", "si", "no", "ninguno", "n/a", "na",
+                "todo", "tbd", "placeholder"}
 
 
 def now():
@@ -218,6 +258,13 @@ def write_txn(db, attempts=5):
             delay = min(delay * 2, 1.0)
     try:
         yield
+        # Version de estado CAS: toda mutacion la avanza, tambien las
+        # que no crean evento (verdict/reject/task/agent/ack...).
+        try:
+            db.execute("UPDATE run SET state_version=state_version+1"
+                       " WHERE id=1")
+        except sqlite3.Error:
+            pass
         db.execute("COMMIT")
     except Exception:
         with contextlib.suppress(sqlite3.Error):
@@ -254,7 +301,26 @@ MIGRATION_COLUMNS = [
     ("run", "cost_unknown_reason", "TEXT"),
     ("reservations", "task_id", "TEXT"),
     ("reservations", "expires_at", "TEXT"),
+    ("usage", "run_id", "TEXT"),
+    ("run", "state_version", "INTEGER NOT NULL DEFAULT 0"),
+    ("run", "modes_visited", "TEXT NOT NULL DEFAULT '[]'"),
+    ("run", "close_history", "TEXT NOT NULL DEFAULT '[]'"),
+    ("run", "reconciled_seq", "INTEGER NOT NULL DEFAULT 0"),
+    ("agents", "backfill_from_seq", "INTEGER NOT NULL DEFAULT 0"),
+    ("events", "location_norm", "TEXT"),
+    ("agent_topics", "since_seq", "INTEGER NOT NULL DEFAULT 0"),
+    ("agent_files", "since_seq", "INTEGER NOT NULL DEFAULT 0"),
 ]
+# Columnas minimas de una pizarra legada reconocible.
+CORE_COLUMNS = {
+    "run": {"id", "objective", "created_at"},
+    "agents": {"name", "role", "topics", "files", "status", "created_at"},
+    "tasks": {"id", "title", "status", "created_at"},
+    "events": {"seq", "ts", "author", "type", "severity", "confidence",
+               "summary"},
+    "deliveries": {"id", "event_seq", "recipient", "created_at"},
+    "reservations": {"pattern", "owner", "created_at"},
+}
 SCHEMA_TABLES = {"run", "agents", "tasks", "events", "deliveries",
                  "reservations", "agent_topics", "agent_files", "agent_seen",
                  "usage", "verdicts"}
@@ -285,6 +351,66 @@ def csv(s):
 def _norm_word(s):
     t = unicodedata.normalize("NFKD", (s or "").strip().lower())
     return "".join(c for c in t if not unicodedata.combining(c))
+
+
+def norm_agent(name):
+    """Identidad de agente: strip + casefold (y espacios internos
+    colapsados). ' ANA ', 'Ana' y 'ana' son el mismo agente."""
+    return " ".join(str(name or "").strip().casefold().split())
+
+
+def _finite_number(v):
+    return (isinstance(v, (int, float)) and not isinstance(v, bool)
+            and math.isfinite(v))
+
+
+def _clean_text(v, minimum=2):
+    return (isinstance(v, str) and len(v.strip()) >= minimum
+            and v.strip().casefold() not in PLACEHOLDERS)
+
+
+def norm_url(url):
+    """URL normalizada para identidad de placement/source: scheme y
+    host en minusculas, puerto por defecto fuera, fragmento fuera,
+    slash final fuera (salvo raiz), query ordenada."""
+    if not isinstance(url, str):
+        return ""
+    u = url.strip()
+    try:
+        parts = urllib.parse.urlsplit(u)
+        port = parts.port
+    except ValueError:
+        return u.casefold()
+    scheme = parts.scheme.casefold()
+    host = (parts.hostname or "").casefold()
+    if not scheme or not host:
+        return u.casefold()
+    if (scheme, port) in (("http", 80), ("https", 443)):
+        port = None
+    netloc = host + (f":{port}" if port else "")
+    if parts.username:
+        netloc = parts.username + "@" + netloc
+    path = urllib.parse.unquote(parts.path or "/")
+    if len(path) > 1:
+        path = path.rstrip("/")
+    query = urllib.parse.urlencode(sorted(
+        urllib.parse.parse_qsl(parts.query, keep_blank_values=True)))
+    return urllib.parse.urlunsplit((scheme, netloc, path, query, ""))
+
+
+def valid_http_url(url):
+    if not isinstance(url, str) or any(c.isspace() for c in url.strip()):
+        return False
+    try:
+        parts = urllib.parse.urlsplit(url.strip())
+        _ = parts.port
+    except ValueError:
+        return False
+    host = parts.hostname or ""
+    return (parts.scheme.casefold() in ("http", "https")
+            and bool(host) and ("." in host or host == "localhost")
+            and not host.startswith((".", "-"))
+            and not host.endswith((".", "-")))
 
 
 def norm_topic(t):
@@ -400,14 +526,45 @@ def match_any(patterns, values, kind="file"):
     return any(pattern_match(p, v, kind) for p in patterns for v in values)
 
 
+def _class_chars(seg):
+    """Conjunto de caracteres de un segmento que es solo una clase
+    [ab]/[a-c]/[!a], o None si no es expandible de forma segura."""
+    m = re.fullmatch(r"\[(!|\^)?([^\]]+)\]", seg)
+    if not m:
+        return None
+    neg, body = bool(m.group(1)), m.group(2)
+    chars, i = set(), 0
+    while i < len(body):
+        if i + 2 < len(body) and body[i + 1] == "-":
+            lo, hi = ord(body[i]), ord(body[i + 2])
+            if hi - lo > 128:
+                return None
+            chars.update(chr(c) for c in range(lo, hi + 1))
+            i += 3
+        else:
+            chars.add(body[i]); i += 1
+    if neg:
+        return ("neg", frozenset(chars))
+    return ("pos", frozenset(chars))
+
+
 def _segment_overlap(a, b):
     if a == b or a == "*" or b == "*":
         return True
+    ca, cb = _class_chars(a), _class_chars(b)
+    if ca and cb:
+        if ca[0] == cb[0] == "pos":
+            return bool(ca[1] & cb[1])
+        if ca[0] == cb[0] == "neg":
+            return True  # dos complementos siempre comparten algo
+        pos, neg = (ca, cb) if ca[0] == "pos" else (cb, ca)
+        return bool(pos[1] - neg[1])
     if not _has_glob(a):
         return bool(_glob_regex(b, "file").match(a))
     if not _has_glob(b):
         return bool(_glob_regex(a, "file").match(b))
-    # Ambos glob: prefijos/sufijos literales deben ser compatibles.
+    # Ambos glob: prefijos/sufijos literales compatibles y, si el
+    # segmento es clase+literal, la clase debe poder casar.
     def parts(p):
         pre = re.split(r"[*?\[]", p, maxsplit=1)[0]
         suf = re.split(r"[*?\]]", p)[-1] if not p.endswith(("]", "*")) else ""
@@ -418,12 +575,22 @@ def _segment_overlap(a, b):
         return False
     if sa and sb and not (sa.endswith(sb) or sb.endswith(sa)):
         return False
+    # Sufijo literal tras clase: [ab].py vs [cd].py ya cubierto arriba;
+    # [ab]x vs [cd]x: clases disjuntas con mismo resto no solapan.
+    ma = re.match(r"(\[[^\]]+\])(.*)$", a)
+    mb = re.match(r"(\[[^\]]+\])(.*)$", b)
+    if ma and mb and ma.group(2) == mb.group(2):
+        ka, kb = _class_chars(ma.group(1)), _class_chars(mb.group(1))
+        if ka and kb and ka[0] == kb[0] == "pos" and not (ka[1] & kb[1]):
+            return False
     return True
 
 
 def patterns_overlap(p1, p2):
     """Solape entre dos patrones de ruta (reservas/suscripciones):
-    glob-glob, directorio y rutas equivalentes incluidos."""
+    glob-glob, directorio y rutas equivalentes incluidos. DP con
+    memoizacion: ** consume cero segmentos de su lado o uno del otro,
+    nunca se llama a si mismo con el mismo (i,j)."""
     a, b = norm_path(p1), norm_path(p2)
     if not a or not b:
         return False
@@ -434,16 +601,20 @@ def patterns_overlap(p1, p2):
     if not _has_glob(b):
         return pattern_match(a, b) or pattern_match(b, _static_prefix(a))
     sa, sb = a.split("/"), b.split("/")
+    from functools import lru_cache
 
+    @lru_cache(maxsize=None)
     def rec(i, j):
         if i == len(sa) and j == len(sb):
             return True
         if i < len(sa) and sa[i] == "**":
-            return any(rec(k, j) for k in range(i, len(sa) + 1)) or \
-                (j < len(sb) and rec(i, j + 1))
+            if rec(i + 1, j):
+                return True
+            return j < len(sb) and rec(i, j + 1)
         if j < len(sb) and sb[j] == "**":
-            return any(rec(i, k) for k in range(j, len(sb) + 1)) or \
-                (i < len(sa) and rec(i + 1, j))
+            if rec(i, j + 1):
+                return True
+            return i < len(sa) and rec(i + 1, j)
         if i >= len(sa) or j >= len(sb):
             return False
         return _segment_overlap(sa[i], sb[j]) and rec(i + 1, j + 1)
@@ -475,20 +646,124 @@ def _cols(db, table):
     return [r[1] for r in db.execute(f"PRAGMA table_info({table})")]
 
 
+def _superseded_by_vigente(db, run_id=None):
+    """Seqs superados por un evento vigente (no rechazado). Si el
+    superseding se rechaza, el original resucita: deja de estar aqui."""
+    q = ("SELECT supersedes FROM events WHERE supersedes IS NOT NULL"
+         " AND status<>'rejected'")
+    params = ()
+    if run_id is not None:
+        q += " AND (run_id IS NULL OR run_id=?)"
+        params = (run_id,)
+    return {r[0] for r in db.execute(q, params)}
+
+
+def _subscriptions(db):
+    subs = {}
+    for ag in db.execute("SELECT name,status,backfill_from_seq FROM agents"):
+        subs[ag["name"]] = {"status": ag["status"], "topics": [],
+                            "files": [], "topic_since": {},
+                            "file_since": {},
+                            "backfill_from": ag["backfill_from_seq"] or 0}
+    for r in db.execute("SELECT agent,topic,since_seq FROM agent_topics"):
+        if r["agent"] in subs:
+            subs[r["agent"]]["topics"].append(r["topic"])
+            subs[r["agent"]]["topic_since"][r["topic"]] = r["since_seq"] or 0
+    for r in db.execute("SELECT agent,pattern,since_seq FROM agent_files"):
+        if r["agent"] in subs:
+            subs[r["agent"]]["files"].append(r["pattern"])
+            subs[r["agent"]]["file_since"][r["pattern"]] = \
+                r["since_seq"] or 0
+    return subs
+
+
+def _event_recipients(db, e, subs):
+    """Destinatarios que deberia tener un evento ya publicado, segun su
+    routing registrado (meta._board) o, en legado, suscripciones.
+    Solo agentes activos; el backfill respeta since_seq de cada
+    suscripcion y backfill_from_seq del agente (done reactivado)."""
+    meta = meta_of(e)
+    routing = (meta.get("_board") or {}) if isinstance(
+        meta.get("_board"), dict) else {}
+    explicit = routing.get("recipients")
+    if explicit is not None:
+        return {r for r in explicit if r in subs and r != e["author"]
+                and subs[r]["status"] == "active"
+                and e["seq"] > subs[r]["backfill_from"]}
+    if e["severity"] == "info":
+        return set()
+    topics, files = jlist(e["topics"]), jlist(e["files"])
+    out = set()
+    for name, s in subs.items():
+        if name == e["author"] or s["status"] != "active":
+            continue
+        if e["seq"] <= s["backfill_from"]:
+            continue
+        if not topics and not files:
+            out.add(name)
+            continue
+        topic_hit = any(
+            pattern_match(p, t, "topic")
+            and e["seq"] > s["topic_since"].get(p, 0)
+            for p in s["topics"] for t in topics)
+        file_hit = any(
+            (patterns_overlap(p, f) if _has_glob(f)
+             else pattern_match(p, f))
+            and e["seq"] > s["file_since"].get(p, 0)
+            for p in s["files"] for f in files)
+        if topic_hit or file_hit:
+            out.add(name)
+    return out
+
+
+def _backfill_deliveries(db, only_agent=None):
+    """Entregas que faltan SOLO del run vigente. Idempotente.
+    Carga entregas existentes en un set: sin N+1 por evento."""
+    run = db.execute("SELECT run_id FROM run WHERE id=1").fetchone()
+    rid = run["run_id"] if run else None
+    subs = _subscriptions(db)
+    superseded = _superseded_by_vigente(db, rid)
+    have = {(r[0], r[1]) for r in db.execute(
+        "SELECT event_seq,recipient FROM deliveries")}
+    created = 0
+    rows = db.execute(
+        "SELECT * FROM events WHERE status<>'rejected'"
+        " AND (run_id IS NULL OR run_id=?) ORDER BY seq", (rid,))
+    for e in rows:
+        if e["seq"] in superseded:
+            continue
+        if e["severity"] == "info" and '"recipients"' not in (e["meta"] or ""):
+            continue
+        for name in sorted(_event_recipients(db, e, subs)):
+            if only_agent and name != only_agent:
+                continue
+            if (e["seq"], name) in have:
+                continue
+            cur = db.execute(
+                "INSERT OR IGNORE INTO deliveries(event_seq,recipient,"
+                "created_at) VALUES(?,?,?)", (e["seq"], name, now()))
+            created += cur.rowcount
+    return created
+
+
 def _reconcile_needed(db):
-    """Deriva de versiones mezcladas: suscripciones JSON sin normalizar,
-    agent_seen por detras, reservas inmortales, lease sin token,
-    entregas duplicadas o criticas perdidas."""
+    """Deriva barata de versiones mezcladas. La parte cara (entregas
+    perdidas) solo mira eventos posteriores al watermark
+    run.reconciled_seq: una version vieja que publique no lo avanza,
+    asi que sus eventos se reconcilian al conectar; el historial ya
+    reconciliado no se reescanea en cada comando."""
     try:
+        subs_topics = {}
+        for r in db.execute("SELECT agent,topic FROM agent_topics"):
+            subs_topics.setdefault(r[0], set()).add(r[1])
+        subs_files = {}
+        for r in db.execute("SELECT agent,pattern FROM agent_files"):
+            subs_files.setdefault(r[0], set()).add(r[1])
         for ag in db.execute("SELECT name,topics,files FROM agents"):
             want_t = set(norm_topics(jlist(ag["topics"])))
-            have_t = {r[0] for r in db.execute(
-                "SELECT topic FROM agent_topics WHERE agent=?", (ag["name"],))}
             want_f = set(norm_files(jlist(ag["files"])))
-            have_f = {r[0] for r in db.execute(
-                "SELECT pattern FROM agent_files WHERE agent=?",
-                (ag["name"],))}
-            if want_t != have_t or want_f != have_f:
+            if want_t != subs_topics.get(ag["name"], set()) or \
+                    want_f != subs_files.get(ag["name"], set()):
                 return True
             if jlist(ag["topics"]) != sorted(want_t) or \
                     jlist(ag["files"]) != sorted(want_f):
@@ -502,33 +777,50 @@ def _reconcile_needed(db):
         if db.execute("SELECT 1 FROM reservations WHERE expires_at IS NULL"
                       " LIMIT 1").fetchone():
             return True
-        if db.execute("SELECT 1 FROM tasks WHERE status='running'"
+        if db.execute("SELECT 1 FROM tasks WHERE status IN"
+                      " ('running','blocked','review')"
                       " AND owner IS NOT NULL AND (lease_token IS NULL"
                       " OR lease_token='') LIMIT 1").fetchone():
             return True
         if db.execute("SELECT 1 FROM deliveries GROUP BY event_seq,recipient"
                       " HAVING COUNT(*)>1 LIMIT 1").fetchone():
             return True
-        # Entrega important/critical (o explicita) que falta a un suscrito
-        # activo: se reconcilia en _migrate/backfill.
+        if db.execute("SELECT 1 FROM events WHERE type='finding'"
+                      " AND location_norm IS NULL LIMIT 1").fetchone():
+            return True
+        run = db.execute("SELECT run_id,reconciled_seq FROM run"
+                         " WHERE id=1").fetchone()
+        if not run:
+            return False
+        watermark = run["reconciled_seq"] or 0
+        max_seq = db.execute("SELECT COALESCE(MAX(seq),0) FROM events"
+                             ).fetchone()[0]
+        if max_seq <= watermark:
+            return False
+        # Solo el tramo nuevo: entregas que falten ahi.
         subs = _subscriptions(db)
-        superseded = {r[0] for r in db.execute(
-            "SELECT supersedes FROM events WHERE supersedes IS NOT NULL")}
+        superseded = _superseded_by_vigente(db, run["run_id"])
+        have = {(r[0], r[1]) for r in db.execute(
+            "SELECT event_seq,recipient FROM deliveries"
+            " WHERE event_seq>?", (watermark,))}
         for e in db.execute(
-                "SELECT * FROM events WHERE status<>'rejected'"
+                "SELECT * FROM events WHERE seq>? AND status<>'rejected'"
+                " AND (run_id IS NULL OR run_id=?)"
                 " AND (severity IN ('important','critical')"
-                " OR meta LIKE '%\"recipients\"%')"):
+                " OR meta LIKE '%\"recipients\"%')",
+                (watermark, run["run_id"])):
             if e["seq"] in superseded:
                 continue
             want = _event_recipients(db, e, subs)
-            have = {r[0] for r in db.execute(
-                "SELECT recipient FROM deliveries WHERE event_seq=?",
-                (e["seq"],))}
-            if want - have:
+            if any((e["seq"], name) not in have for name in want):
                 return True
+        # Sin entregas perdidas en el tramo: avanzar watermark es
+        # escritura; se marca necesario solo si hay tramo grande o
+        # deriva previa. Para no escribir en cada connect, el
+        # watermark avanza en _migrate y en publish.
+        return False
     except sqlite3.Error:
         return True
-    return False
 
 
 def _migration_needed(db):
@@ -540,76 +832,39 @@ def _migration_needed(db):
         "SELECT name FROM sqlite_master WHERE type='index'")}
     if not {name for name, _ in INDEXES} <= indexes:
         return True
+    cols = {t: set(_cols(db, t)) for t in SCHEMA_TABLES}
     for table, col, _ddl in MIGRATION_COLUMNS:
-        if col not in _cols(db, table):
+        if col not in cols.get(table, set()):
             return True
     return _reconcile_needed(db)
 
 
-def _subscriptions(db):
-    subs = {}
-    for ag in db.execute("SELECT name,status FROM agents"):
-        subs[ag["name"]] = {"status": ag["status"], "topics": [],
-                            "files": []}
-    for r in db.execute("SELECT agent,topic FROM agent_topics"):
-        if r["agent"] in subs:
-            subs[r["agent"]]["topics"].append(r["topic"])
-    for r in db.execute("SELECT agent,pattern FROM agent_files"):
-        if r["agent"] in subs:
-            subs[r["agent"]]["files"].append(r["pattern"])
-    return subs
+def _is_board_schema(db):
+    """True si es pizarra (legada o actual) o db vacia; False si es
+    una db ajena con tablas que no son de pizarra."""
+    tables = _tables(db)
+    if not tables:
+        return True
+    for table, cols in CORE_COLUMNS.items():
+        if table not in tables:
+            return False
+        if not cols <= set(_cols(db, table)):
+            return False
+    return True
 
 
-def _event_recipients(db, e, subs):
-    """Destinatarios que deberia tener un evento ya publicado, segun su
-    routing registrado (meta._board) o, en legado, suscripciones."""
-    meta = meta_of(e)
-    routing = (meta.get("_board") or {}) if isinstance(
-        meta.get("_board"), dict) else {}
-    explicit = routing.get("recipients")
-    if explicit is not None:
-        return {r for r in explicit if r in subs and r != e["author"]}
-    if e["severity"] == "info":
-        return set()  # info sin destinatarios explicitos no se entrega
-    topics, files = jlist(e["topics"]), jlist(e["files"])
-    out = set()
-    for name, s in subs.items():
-        if name == e["author"] or s["status"] != "active":
-            continue
-        if not topics and not files:
-            out.add(name)  # broadcast important/critical sin routing
-        elif match_any(s["topics"], topics, "topic") or \
-                any(patterns_overlap(p, f) if _has_glob(f)
-                    else pattern_match(p, f) for p in s["files"]
-                    for f in files):
-            out.add(name)
-    return out
-
-
-def _backfill_deliveries(db, only_agent=None):
-    """Entregas que faltan (suscriptor tardio, publish interrumpido,
-    version mezclada). Idempotente por indice unico. Devuelve cuantas."""
-    subs = _subscriptions(db)
-    superseded = {r[0] for r in db.execute(
-        "SELECT supersedes FROM events WHERE supersedes IS NOT NULL")}
-    created = 0
-    for e in db.execute(
-            "SELECT * FROM events WHERE status<>'rejected' ORDER BY seq"):
-        if e["seq"] in superseded:
-            continue
-        for name in sorted(_event_recipients(db, e, subs)):
-            if only_agent and name != only_agent:
-                continue
-            cur = db.execute(
-                "INSERT OR IGNORE INTO deliveries(event_seq,recipient,"
-                "created_at) VALUES(?,?,?)", (e["seq"], name, now()))
-            created += cur.rowcount
-    return created
+def norm_location(loc):
+    """Ubicacion de finding normalizada para dedup: ruta normalizada
+    + linea, o dependencia@version en minusculas sin espacios."""
+    t = str(loc or "").strip()
+    m = re.match(r"^(.*?)\s*:\s*(\d+)(?:\s*[-:]\s*\d+)?$", t)
+    if m and ("/" in m.group(1) or "." in m.group(1)):
+        return f"{norm_path(m.group(1))}:{m.group(2)}"
+    return re.sub(r"\s+", "", t).casefold()
 
 
 def _migrate(db):
-    """Migracion idempotente y reconciliada; dentro de BEGIN IMMEDIATE.
-    Se puede repetir: cada paso comprueba antes de escribir."""
+    """Migracion aditiva idempotente; dentro de BEGIN IMMEDIATE."""
     for stmt in SCHEMA.split(";"):
         if stmt.strip():
             db.execute(stmt)
@@ -621,30 +876,30 @@ def _migrate(db):
     if status_added:
         db.execute("UPDATE events SET status='verified'"
                    " WHERE confidence='verified' AND status='proposed'")
-    # Suscripciones: union JSON legado + normalizadas, normalizada.
+    # Suscripciones: union JSON legado + normalizadas, conservando
+    # since_seq de las que ya existian.
     for ag in db.execute("SELECT name,topics,files FROM agents").fetchall():
-        topics = set(norm_topics(jlist(ag["topics"]))) | {
-            norm_topic(r[0]) for r in db.execute(
-                "SELECT topic FROM agent_topics WHERE agent=?",
-                (ag["name"],))}
-        files = set(norm_files(jlist(ag["files"]))) | {
-            norm_path(r[0]) for r in db.execute(
-                "SELECT pattern FROM agent_files WHERE agent=?",
-                (ag["name"],))}
-        topics.discard("")
-        files.discard("")
+        old_t = {norm_topic(r[0]): r[1] for r in db.execute(
+            "SELECT topic,since_seq FROM agent_topics WHERE agent=?",
+            (ag["name"],))}
+        old_f = {norm_path(r[0]): r[1] for r in db.execute(
+            "SELECT pattern,since_seq FROM agent_files WHERE agent=?",
+            (ag["name"],))}
+        topics = (set(norm_topics(jlist(ag["topics"]))) | set(old_t)) - {""}
+        files = (set(norm_files(jlist(ag["files"]))) | set(old_f)) - {""}
         db.execute("UPDATE agents SET topics=?,files=? WHERE name=?",
                    (json.dumps(sorted(topics)), json.dumps(sorted(files)),
                     ag["name"]))
         db.execute("DELETE FROM agent_topics WHERE agent=?", (ag["name"],))
         db.execute("DELETE FROM agent_files WHERE agent=?", (ag["name"],))
         for t in sorted(topics):
-            db.execute("INSERT OR IGNORE INTO agent_topics VALUES(?,?)",
-                       (ag["name"], t))
+            db.execute("INSERT OR IGNORE INTO agent_topics"
+                       "(agent,topic,since_seq) VALUES(?,?,?)",
+                       (ag["name"], t, old_t.get(t, 0)))
         for f in sorted(files):
-            db.execute("INSERT OR IGNORE INTO agent_files VALUES(?,?)",
-                       (ag["name"], f))
-    # agent_seen hereda el marcador legado agents.last_seen_seq.
+            db.execute("INSERT OR IGNORE INTO agent_files"
+                       "(agent,pattern,since_seq) VALUES(?,?,?)",
+                       (ag["name"], f, old_f.get(f, 0)))
     for ag in db.execute(
             "SELECT name,last_seen_seq FROM agents"
             " WHERE last_seen_seq>0").fetchall():
@@ -653,26 +908,35 @@ def _migrate(db):
             " VALUES(?,'',?) ON CONFLICT(agent,namespace) DO UPDATE SET"
             " last_seen_seq=MAX(last_seen_seq,excluded.last_seen_seq)",
             (ag["name"], ag["last_seen_seq"]))
-    # Reservas inmortales legadas reciben TTL; leases sin token, token.
     db.execute("UPDATE reservations SET expires_at=? WHERE expires_at IS NULL",
                (_plus_minutes(RESERVATION_TTL_MINUTES),))
     for t in db.execute(
-            "SELECT id FROM tasks WHERE status='running' AND owner IS NOT NULL"
+            "SELECT id FROM tasks WHERE status IN"
+            " ('running','blocked','review') AND owner IS NOT NULL"
             " AND (lease_token IS NULL OR lease_token='')").fetchall():
         db.execute("UPDATE tasks SET lease_token=? WHERE id=?",
                    (new_token(), t["id"]))
-    run = db.execute("SELECT run_id FROM run WHERE id=1").fetchone()
+    run = db.execute("SELECT * FROM run WHERE id=1").fetchone()
     if run and not run["run_id"]:
         rid = uuid.uuid4().hex[:12]
         db.execute("UPDATE run SET run_id=? WHERE id=1", (rid,))
-        run = db.execute("SELECT run_id FROM run WHERE id=1").fetchone()
+        run = db.execute("SELECT * FROM run WHERE id=1").fetchone()
     if run and run["run_id"]:
         db.execute("UPDATE events SET run_id=? WHERE run_id IS NULL",
                    (run["run_id"],))
         db.execute("UPDATE tasks SET run_id=? WHERE run_id IS NULL",
                    (run["run_id"],))
-    # Entregas duplicadas fuera antes del indice unico (queda la primera,
-    # o la confirmada si alguna lo esta).
+        db.execute("UPDATE usage SET run_id=? WHERE run_id IS NULL",
+                   (run["run_id"],))
+        if not jlist(run["modes_visited"]) and run["mode"]:
+            db.execute("UPDATE run SET modes_visited=? WHERE id=1",
+                       (json.dumps([f"{run['mode']}/"
+                                    f"{run['level'] or 'estandar'}"]),))
+    for e in db.execute("SELECT seq,meta FROM events"
+                        " WHERE type='finding'"
+                        " AND location_norm IS NULL").fetchall():
+        db.execute("UPDATE events SET location_norm=? WHERE seq=?",
+                   (norm_location(meta_of(e).get("location")), e["seq"]))
     db.execute(
         "DELETE FROM deliveries WHERE id NOT IN"
         " (SELECT COALESCE(MIN(CASE WHEN ack_at IS NOT NULL THEN id END),"
@@ -680,6 +944,9 @@ def _migrate(db):
     for _name, ddl in INDEXES:
         db.execute(ddl)
     _backfill_deliveries(db)
+    max_seq = db.execute("SELECT COALESCE(MAX(seq),0) FROM events"
+                         ).fetchone()[0]
+    db.execute("UPDATE run SET reconciled_seq=? WHERE id=1", (max_seq,))
     db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
 
@@ -701,12 +968,15 @@ def _write_marker(path):
         pass
 
 
-def connect(path, allow_create=False):
-    """Abre la pizarra. Una db borrada/vaciada NO renace en silencio:
-    si hay marcador y falta el archivo (o esta vacio) solo `init`
-    explicito la recrea. Corrupta o de version futura: error claro."""
+def connect(path, allow_create=False, read_only=False):
+    """Abre la pizarra. Una db borrada/vaciada NO renace en silencio;
+    una db ajena (tablas que no son de pizarra) se rechaza sin
+    migrarla ni adoptarla; corrupta o de version futura: error claro.
+    read_only: sin migrar, sin marcador, sin WAL (integrity)."""
     recreated = False
     if path != ":memory:":
+        if os.path.isdir(path):
+            raise SystemExit(f"la ruta de pizarra es un directorio: {path}")
         exists = os.path.exists(path)
         empty = exists and os.path.getsize(path) == 0
         marker = os.path.exists(_marker_path(path))
@@ -719,16 +989,28 @@ def connect(path, allow_create=False):
             raise SystemExit(
                 f"pizarra no existe: {path}; crea una con init --mode <modo>")
         recreated = bool(allow_create and marker and (not exists or empty))
-        parent = os.path.dirname(os.path.abspath(path))
-        os.makedirs(parent, exist_ok=True)
+        if not read_only:
+            parent = os.path.dirname(os.path.abspath(path))
+            try:
+                os.makedirs(parent, exist_ok=True)
+            except OSError as e:
+                raise SystemExit(f"no se puede crear el directorio de la"
+                                 f" pizarra {parent}: {e}")
     try:
-        db = sqlite3.connect(path, timeout=5, isolation_level=None,
-                             factory=BoardConn)
+        if read_only and path != ":memory:":
+            uri = "file:" + urllib.parse.quote(
+                os.path.abspath(path)) + "?mode=ro"
+            db = sqlite3.connect(uri, uri=True, timeout=5,
+                                 isolation_level=None, factory=BoardConn)
+        else:
+            db = sqlite3.connect(path, timeout=5, isolation_level=None,
+                                 factory=BoardConn)
         db.row_factory = sqlite3.Row
         db.db_path = path
         db.recreated = recreated
-        db.execute("PRAGMA journal_mode=WAL")
-        db.execute("PRAGMA synchronous=NORMAL")
+        if not read_only:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
         db.execute("PRAGMA busy_timeout=1000")
         db.execute("PRAGMA foreign_keys=ON")
         version = db.execute("PRAGMA user_version").fetchone()[0]
@@ -737,7 +1019,12 @@ def connect(path, allow_create=False):
             raise SystemExit(
                 f"pizarra de version futura (user_version={version} >"
                 f" {SCHEMA_VERSION}); downgrade rechazado, actualiza board.py")
-        if _migration_needed(db):
+        if not _is_board_schema(db):
+            db.close()
+            raise SystemExit(
+                f"no es una pizarra: {path} (faltan tablas/columnas del"
+                " esquema); no se migra ni se adopta una db ajena")
+        if not read_only and _migration_needed(db):
             with write_txn(db):
                 if _migration_needed(db):
                     _migrate(db)
@@ -745,27 +1032,62 @@ def connect(path, allow_create=False):
         raise SystemExit(
             f"pizarra ilegible/corrupta: {path}: {e}; restaura un backup"
             " con restore --yes <backup> o recreala con init en otra ruta")
-    if path != ":memory:" and not os.path.exists(_marker_path(path)):
+    if not read_only and path != ":memory:" and \
+            not os.path.exists(_marker_path(path)):
         _write_marker(path)
     return db
 
 
+_OUT_TLS = threading.local()
+
+
+def _emit(text=""):
+    stream = getattr(_OUT_TLS, "stream", None)
+    if stream is not None:
+        stream.write(text + "\n")
+    else:
+        print(text, flush=True)
+
+
 def out(obj):
-    print(json.dumps(obj, ensure_ascii=False, indent=1))
+    _emit(json.dumps(obj, ensure_ascii=False, indent=1,
+                     allow_nan=False))
+
+
+def _check_clean(value, what):
+    """Meta sin NaN/Infinity ni surrogates: eso envenena la pizarra
+    (JSON invalido / UnicodeEncodeError tras el commit)."""
+    if isinstance(value, float) and not math.isfinite(value):
+        raise SystemExit(f"{what}: numero no finito no permitido")
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise SystemExit(f"{what}: texto con surrogates no permitido")
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            _check_clean(k, what)
+            _check_clean(v, what)
+    elif isinstance(value, (list, tuple)):
+        for v in value:
+            _check_clean(v, what)
+    return value
 
 
 def parse_meta(raw, what="--meta"):
     if raw is None or raw == "":
         return {}
     if isinstance(raw, dict):
-        return dict(raw)
+        return _check_clean(dict(raw), what)
+    def _reject_const(c):
+        raise ValueError(f"constante no JSON: {c}")
     try:
-        meta = json.loads(raw)
+        meta = json.loads(raw, parse_constant=_reject_const)
     except (ValueError, TypeError):
         raise SystemExit(f"{what} no es JSON valido: {raw!r}")
     if not isinstance(meta, dict):
         raise SystemExit(f"{what} debe ser un objeto JSON, no {type(meta).__name__}")
-    return meta
+    return _check_clean(meta, what)
 
 
 def strip_reserved(meta):
@@ -795,13 +1117,49 @@ def require_run(db):
     return run
 
 
+def require_open_run(db, action="mutar"):
+    """Tras close no se muta: la historia cerrada no se reescribe.
+    Reabrir = init --force-new (run nuevo) o close --force."""
+    run = require_run(db)
+    if run["finished_at"]:
+        raise SystemExit(
+            f"run cerrado ({run['outcome']} en {run['finished_at']}):"
+            f" no se puede {action}; abre un run nuevo con"
+            " init --force-new o re-cierra con close --force --reason")
+    return run
+
+
+def find_agent(db, name):
+    target = norm_agent(name)
+    if not target:
+        return None
+    for row in db.execute("SELECT * FROM agents"):
+        if norm_agent(row["name"]) == target:
+            return row
+    return None
+
+
 def require_agent(db, name, what="agente"):
     if not name or not str(name).strip():
         raise SystemExit(f"{what} vacio")
-    row = db.execute("SELECT * FROM agents WHERE name=?", (name,)).fetchone()
+    row = find_agent(db, name)
     if not row:
         raise SystemExit(f"{what} no registrado: {name} (registralo con agent)")
     return row
+
+
+def canon_agent(db, name, what="agente"):
+    return require_agent(db, name, what)["name"]
+
+
+def is_lead(row):
+    if row is None:
+        return False
+    role = _norm_word(row["role"] or "")
+    return (norm_agent(row["name"]) in ("lider", "coordinador",
+                                        "coordinator", "lead")
+            or any(w in role for w in
+                   ("lead", "lider", "coordin", "jefe", "principal")))
 
 
 def require_task(db, task_id):
@@ -816,6 +1174,16 @@ def require_event(db, seq, what="evento"):
     if not row:
         raise SystemExit(f"{what} no existe: #{seq}")
     return row
+
+
+def board_version(db):
+    """Version CAS monotona: avanza con eventos y con mutaciones sin
+    evento (state_version)."""
+    seq = db.execute("SELECT COALESCE(MAX(seq),0) v FROM events"
+                     ).fetchone()["v"]
+    run = current_run(db)
+    state = (run["state_version"] or 0) if run else 0
+    return seq + state
 
 
 def _req_str(meta, type_, *keys):
@@ -867,12 +1235,62 @@ def _opt_wave(meta, type_):
                 f"evento {type_}: meta.wave entero >=1 obligatorio si viene")
 
 
+def _parse_mode_level(value, what):
+    parts = str(value or "").split("/")
+    mode = _norm_word(parts[0]) if parts else ""
+    level = _norm_word(parts[1]) if len(parts) > 1 and parts[1].strip() \
+        else None
+    if mode not in MODES:
+        raise SystemExit(f"{what}: modo invalido: {value}"
+                         f" (validos: {sorted(MODES)})")
+    if level is not None and level not in LEVELS:
+        raise SystemExit(f"{what}: nivel invalido: {value}"
+                         f" (validos: {sorted(LEVELS)})")
+    if len(parts) > 2:
+        raise SystemExit(f"{what}: formato modo/nivel: {value}")
+    return mode, level
+
+
 def validate_event(type_, meta, reply_to):
-    """Validacion por tipo, falla cerrado."""
+    """Validacion por tipo, falla cerrado. Normaliza en meta lo que
+    tiene forma canonica (bucket, grupo, URL, cve, location)."""
     if type_ == "finding":
-        _req_str(meta, type_, "location", "scenario", "evidence", "fix", "check")
+        _req_str(meta, type_, "location", "scenario", "evidence", "fix",
+                 "check")
+        loc = meta["location"].strip()
+        if not (re.search(r":\s*\d+\s*$", loc)
+                or re.match(r"^[\w.\-]+@[\w.\-+]+$", loc)):
+            raise SystemExit(
+                "evento finding: meta.location debe ser ruta:linea o"
+                " dependencia@version")
+        if "bucket" in meta and meta["bucket"] is not None:
+            bucket = _norm_word(str(meta["bucket"])).replace(" ", "-")
+            if bucket not in BUCKETS:
+                raise SystemExit(
+                    f"evento finding: meta.bucket invalido:"
+                    f" {meta['bucket']} (validos: {sorted(BUCKETS)})")
+            meta["bucket"] = bucket
+        for key in ("impact", "risk", "exposure", "effort"):
+            if key in meta and meta[key] is not None:
+                v = meta[key]
+                if not _finite_number(v) or not (0 <= v <= 10):
+                    raise SystemExit(
+                        f"evento finding: meta.{key} numerico 0-10"
+                        " obligatorio si viene")
     elif type_ == "source":
         _req_str(meta, type_, "url", "date", "independence_group")
+        if not valid_http_url(meta["url"]):
+            raise SystemExit("evento source: meta.url debe ser URL"
+                             " http(s) completa con host valido")
+        meta["url"] = norm_url(meta["url"])
+        if _expiry_dt(meta["date"]) is None:
+            raise SystemExit("evento source: meta.date fecha ISO valida"
+                             " obligatoria")
+        meta["independence_group"] = _norm_word(
+            meta["independence_group"])
+        if not meta["independence_group"]:
+            raise SystemExit("evento source: meta.independence_group"
+                             " no vacio")
         if not isinstance(meta.get("primary"), bool):
             raise SystemExit("evento source: meta.primary obligatorio (true/false)")
         if not reply_to:
@@ -889,14 +1307,21 @@ def validate_event(type_, meta, reply_to):
         _req_str(meta, type_, "command", "rate")
     elif type_ == "measurement":
         _req_str(meta, type_, "metric", "unit")
-        v = meta.get("value")
-        if isinstance(v, bool) or not isinstance(v, (int, float)):
-            raise SystemExit("evento measurement: meta.value numerico obligatorio")
+        if not _finite_number(meta.get("value")):
+            raise SystemExit("evento measurement: meta.value numerico"
+                             " finito obligatorio")
         if meta.get("phase") not in {"baseline", "aa", "after"}:
             raise SystemExit("evento measurement: meta.phase debe ser "
                              "baseline|aa|after")
-        if meta.get("direction") not in (None, "lower", "higher"):
-            raise SystemExit("evento measurement: meta.direction lower|higher")
+        if meta.get("direction") not in {"lower", "higher"}:
+            raise SystemExit("evento measurement: meta.direction"
+                             " lower|higher obligatoria (sin direccion"
+                             " no hay mejora comprobable)")
+        if "dispersion" in meta and not (
+                _finite_number(meta["dispersion"])
+                and meta["dispersion"] >= 0):
+            raise SystemExit("evento measurement: meta.dispersion"
+                             " numerica finita >=0 si viene")
     elif type_ == "attempt":
         _req_str(meta, type_, "change")
         if meta.get("verdict") not in {"keep", "revert"}:
@@ -917,15 +1342,32 @@ def validate_event(type_, meta, reply_to):
         if isinstance(code, bool) or not isinstance(code, int):
             raise SystemExit("evento test-result: meta.exit_code entero obligatorio")
         _valid_sha(meta, type_)
+        if "retest_of" in meta and not (
+                isinstance(meta["retest_of"], int)
+                and not isinstance(meta["retest_of"], bool)
+                and meta["retest_of"] > 0):
+            raise SystemExit("evento test-result: meta.retest_of seq"
+                             " entero >0 si viene")
     elif type_ == "final-report":
-        _req_str(meta, type_, "resultado", "evidencia", "pendiente")
+        for key in ("resultado", "evidencia", "pendiente"):
+            if not _clean_text(meta.get(key), 2) and not (
+                    key == "pendiente"
+                    and str(meta.get(key, "")).strip().casefold()
+                    in ("ninguno", "ninguna", "nada")):
+                raise SystemExit(
+                    f"evento final-report: meta.{key} texto real"
+                    " obligatorio (no placeholder)")
+        if "coverage" in meta and not _clean_text(meta["coverage"], 10):
+            raise SystemExit("evento final-report: meta.coverage texto"
+                             " de cobertura real si viene")
     elif type_ == "phase0":
         _req_str(meta, type_, "scope", "decision")
         _req_list(meta, type_, "options", minimum=2)
         if meta.get("kind") not in {"existente", "desde-cero", "hibrido"}:
             raise SystemExit("evento phase0: meta.kind debe ser "
                              "existente|desde-cero|hibrido")
-        _req_list(meta, type_, "reuse", minimum=0) if "reuse" in meta else None
+        if "reuse" in meta:
+            _req_list(meta, type_, "reuse", minimum=0)
     elif type_ == "contract":
         _req_str(meta, type_, "interface", "version")
         _req_list(meta, type_, "parties", minimum=1)
@@ -944,8 +1386,9 @@ def validate_event(type_, meta, reply_to):
         if not (isinstance(meta.get("sha"), str)
                 and SHA_RE.match(meta["sha"].strip())) and \
                 not (isinstance(meta.get("hash"), str)
-                     and meta["hash"].strip()):
-            raise SystemExit("evento delivery: meta.sha o meta.hash obligatorio")
+                     and len(meta["hash"].strip()) >= 16):
+            raise SystemExit("evento delivery: meta.sha hex 7-64 o"
+                             " meta.hash >=16 obligatorio")
     elif type_ == "interface-change":
         _req_str(meta, type_, "interface")
         if not isinstance(meta.get("breaking"), bool):
@@ -953,6 +1396,12 @@ def validate_event(type_, meta, reply_to):
                              "obligatorio (true/false)")
     elif type_ == "approval":
         _req_str(meta, type_, "scope", "hash", "expires")
+        if not SHA_RE.match(meta["hash"].strip()):
+            raise SystemExit("evento approval: meta.hash debe ser hash"
+                             " hex de 7-64 (no trivial)")
+        if _expiry_dt(meta["expires"]) is None:
+            raise SystemExit("evento approval: meta.expires fecha ISO"
+                             " valida obligatoria")
     elif type_ == "approval-request":
         _req_str(meta, type_, "scope")
     elif type_ == "incident":
@@ -961,26 +1410,25 @@ def validate_event(type_, meta, reply_to):
                              "open|mitigated|resolved")
     elif type_ == "mode-change":
         _req_str(meta, type_, "from", "to", "reason")
-        for key in ("from", "to"):
-            parts = str(meta[key]).split("/")
-            if _norm_word(parts[0]) not in MODES:
-                raise SystemExit(f"evento mode-change: meta.{key} modo invalido:"
-                                 f" {meta[key]} (validos: {sorted(MODES)})")
-            if len(parts) > 1 and parts[1].strip() and \
-                    _norm_word(parts[1]) not in LEVELS:
-                raise SystemExit(f"evento mode-change: meta.{key} nivel invalido:"
-                                 f" {meta[key]} (validos: {sorted(LEVELS)})")
+        if not _clean_text(meta["reason"], 3):
+            raise SystemExit("evento mode-change: meta.reason real"
+                             " obligatorio")
+        _parse_mode_level(meta["from"], "evento mode-change meta.from")
+        to_mode, to_level = _parse_mode_level(
+            meta["to"], "evento mode-change meta.to")
+        if to_mode == "seguridad" and to_level == "expres":
+            raise SystemExit("seguridad nunca es expres: usa profundo")
     elif type_ == "placement":
-        # Registro maestro de campana: sin disclosure textual (el que va
-        # junto al codigo/enlace) no entra; falla cerrado.
         _req_str(meta, type_, "url", "channel", "disclosure")
-        url = meta["url"].strip()
-        host = url.split("://", 1)[1].split("/", 1)[0] \
-            if "://" in url else ""
-        if not url.startswith(("http://", "https://")) or not host \
-                or any(c.isspace() for c in url):
+        if not valid_http_url(meta["url"]):
             raise SystemExit("evento placement: meta.url debe ser una URL"
-                             " http(s) completa, sin espacios")
+                             " http(s) completa con host valido, sin"
+                             " espacios")
+        meta["url"] = norm_url(meta["url"])
+        if not _clean_text(meta["disclosure"], 10):
+            raise SystemExit("evento placement: meta.disclosure texto"
+                             " real del aviso publicado (>=10, no"
+                             " placeholder)")
         if meta.get("status") not in PLACEMENT_STATUSES:
             raise SystemExit("evento placement: meta.status debe ser "
                              + "|".join(sorted(PLACEMENT_STATUSES)))
@@ -998,8 +1446,6 @@ def validate_event(type_, meta, reply_to):
         if "asset" in meta:
             _req_str(meta, type_, "asset")
     elif type_ == "redemption":
-        # Canjes medidos: count = total acumulado observado, delta =
-        # incremento desde la ultima medicion. Exactamente uno.
         has_count, has_delta = "count" in meta, "delta" in meta
         if has_count == has_delta:
             raise SystemExit("evento redemption: meta.count o meta.delta,"
@@ -1011,16 +1457,13 @@ def validate_event(type_, meta, reply_to):
                              " obligatorio")
         _opt_wave(meta, type_)
     elif type_ == "security-scope":
-        # Alcance autorizado escrito antes de tocar nada: objetivo y
-        # version exactos, base de autorizacion, laboratorio local,
-        # fuera de alcance, contacto de divulgacion y reglas de parada.
-        _req_str(meta, type_, "target", "version", "authorization",
-                 "lab", "out_of_scope", "disclosure_contact",
-                 "stop_rules")
+        for key in ("target", "version", "authorization", "lab",
+                    "out_of_scope", "disclosure_contact", "stop_rules"):
+            if not _clean_text(meta.get(key), 3):
+                raise SystemExit(
+                    f"evento security-scope: meta.{key} texto real"
+                    " obligatorio (no placeholder)")
     elif type_ == "poc":
-        # PoC segura enlazada al finding: comando, entorno de laboratorio,
-        # resultado e impacto demostrado. safe_poc debe ser true: sin
-        # dano ni exfiltracion real, o no entra en la pizarra.
         if not reply_to:
             raise SystemExit("evento poc: --reply-to al finding obligatorio")
         _req_str(meta, type_, "command", "environment", "impact")
@@ -1035,29 +1478,56 @@ def validate_event(type_, meta, reply_to):
         if meta.get("status") not in DISCLOSURE_STATUSES:
             raise SystemExit("evento disclosure: meta.status debe ser "
                              + "|".join(sorted(DISCLOSURE_STATUSES)))
-        if "cve" in meta and not (isinstance(meta["cve"], str)
-                                  and CVE_RE.match(meta["cve"].strip())):
-            raise SystemExit("evento disclosure: meta.cve debe ser "
-                             "CVE-AAAA-NNNN si viene")
+        if "cve" in meta:
+            cve = str(meta["cve"]).strip().upper()
+            m = re.fullmatch(r"CVE-(\d{4})-(\d{4,})", cve)
+            year = int(m.group(1)) if m else 0
+            if not m or not (1999 <= year <=
+                             datetime.now(timezone.utc).year + 1) \
+                    or int(m.group(2)) == 0:
+                raise SystemExit("evento disclosure: meta.cve debe ser"
+                                 " CVE-AAAA-NNNN plausible si viene")
+            meta["cve"] = cve
         if meta.get("status") == "cve-assigned" and "cve" not in meta:
             raise SystemExit("evento disclosure: cve-assigned exige meta.cve")
-        if "embargo_until" in meta and \
-                _expiry_dt(meta["embargo_until"]) is None:
-            raise SystemExit("evento disclosure: meta.embargo_until debe "
-                             "ser fecha ISO valida si viene")
+        if "embargo_until" in meta:
+            embargo = _expiry_dt(meta["embargo_until"])
+            if embargo is None:
+                raise SystemExit("evento disclosure: meta.embargo_until debe "
+                                 "ser fecha ISO valida si viene")
+            if meta.get("status") == "published" and \
+                    embargo > datetime.now(timezone.utc):
+                raise SystemExit("evento disclosure: published con"
+                                 " embargo futuro es contradictorio")
+        if "coverage" in meta and not _clean_text(meta["coverage"], 10):
+            raise SystemExit("evento disclosure: meta.coverage texto de"
+                             " cobertura real si viene")
+        if "findings" in meta and not (
+                isinstance(meta["findings"], list)
+                and meta["findings"]
+                and all(isinstance(x, int) and not isinstance(x, bool)
+                        and x > 0 for x in meta["findings"])):
+            raise SystemExit("evento disclosure: meta.findings lista de"
+                             " seqs de findings si viene")
     elif type_ == "protocol":
-        # Protocolo pre-registrado de investigacion: pregunta, umbral que
-        # cambiaria la decision y regla de decision, antes de buscar.
-        _req_str(meta, type_, "question", "decision")
+        # Completo o no es protocolo: pregunta, umbral, regla de
+        # decision, queries, inclusion, exclusion, corte y parada.
+        for key in ("question", "decision", "cutoff", "stop_rule"):
+            if not _clean_text(meta.get(key), 3):
+                raise SystemExit(
+                    f"evento protocol: meta.{key} texto real obligatorio"
+                    " (protocolo completo)")
+        if _expiry_dt(meta["cutoff"]) is None:
+            raise SystemExit("evento protocol: meta.cutoff fecha ISO"
+                             " valida obligatoria")
         th = meta.get("threshold")
-        if not ((isinstance(th, str) and th.strip())
-                or (isinstance(th, (int, float))
-                    and not isinstance(th, bool))):
+        if not ((isinstance(th, str) and th.strip()
+                 and th.strip().casefold() not in PLACEHOLDERS)
+                or _finite_number(th)):
             raise SystemExit("evento protocol: meta.threshold obligatorio"
-                             " (texto no vacio o numero)")
+                             " (texto no vacio o numero finito)")
         for key in ("queries", "inclusion", "exclusion"):
-            if key in meta:
-                _req_list(meta, type_, key, minimum=1)
+            _req_list(meta, type_, key, minimum=1)
 
 
 def _norm_summary(text):
@@ -1068,16 +1538,26 @@ def _norm_summary(text):
     return " ".join(t.split())
 
 
-def publish(db, author, type_, summary, severity="info", confidence="suspected",
-            detail="", evidence="", topics=None, files=None, task_id=None,
-            recipients=None, supersedes=None, namespace=None,
-            expect_version=None, reply_to=None, meta=None):
-    """Dos fases: (1) fanout calculado FUERA del lock de escritura con
-    lecturas agrupadas (sin N+1); (2) insercion corta evento+entregas.
-    Referencias validadas: autor/destinatarios registrados, tarea,
-    reply-to y supersedes existentes."""
-    run = require_run(db)
-    require_agent(db, author, "autor")
+REPLY_TYPES = {
+    "claim": {"question"},
+    "source": {"claim"},
+    "experiment": {"hypothesis"},
+    "poc": {"finding"},
+}
+
+
+def publish(db, author, type_, summary, severity="info",
+            confidence="suspected", detail="", evidence="", topics=None,
+            files=None, task_id=None, recipients=None, supersedes=None,
+            namespace=None, expect_version=None, reply_to=None, meta=None,
+            _internal=False):
+    """Publica con identidad canonica, referencias por tipo,
+    supersedes del mismo tipo sin branching, y escritura en una
+    transaccion que revalida run abierto/CAS/supersedes dentro del
+    lock. _internal: solo close (final-report dentro de su txn no
+    pasa por aqui; ver cmd_close)."""
+    run = require_open_run(db, "publicar")
+    author = canon_agent(db, author, "autor")
     if type_ not in EVENT_TYPES:
         raise SystemExit(f"tipo invalido: {type_} (validos: {sorted(EVENT_TYPES)})")
     if severity not in SEVERITIES:
@@ -1086,57 +1566,185 @@ def publish(db, author, type_, summary, severity="info", confidence="suspected",
         raise SystemExit(f"confianza invalida: {confidence}")
     if not summary or not summary.strip():
         raise SystemExit("summary vacio")
+    _check_clean(summary, "summary")
+    _check_clean(detail or "", "detail")
+    _check_clean(evidence or "", "evidence")
     topics = norm_topics(topics or [])
     files = norm_files(files or [])
-    recipients = sorted({r.strip() for r in (recipients or []) if r.strip()})
-    for r in recipients:
-        require_agent(db, r, "destinatario")
+    namespace = norm_topic(namespace) if namespace else None
+    recipients = sorted({canon_agent(db, r, "destinatario")
+                         for r in (recipients or []) if str(r).strip()})
     if task_id:
-        require_task(db, task_id)
+        task = require_task(db, task_id)
+        if task["run_id"] and task["run_id"] != run["run_id"]:
+            raise SystemExit(f"tarea {task_id} es de otro run")
+    reply_event = None
     if reply_to:
-        require_event(db, reply_to, "reply-to")
+        reply_event = require_event(db, reply_to, "reply-to")
+        if reply_event["run_id"] and reply_event["run_id"] != run["run_id"]:
+            raise SystemExit("reply-to es de otro run")
+        allowed = REPLY_TYPES.get(type_)
+        if allowed and reply_event["type"] not in allowed:
+            raise SystemExit(
+                f"evento {type_}: --reply-to debe ser"
+                f" {'/'.join(sorted(allowed))}, no"
+                f" {reply_event['type']} #{reply_to}")
+        if type_ == "poc" and reply_event["status"] == "rejected":
+            raise SystemExit("poc sobre finding rechazado no cuenta")
+    raw_meta = parse_meta(meta)
+    meta = strip_reserved(raw_meta)
+    if type_ == "attempt" and "verdict" in raw_meta:
+        meta["verdict"] = raw_meta["verdict"]
+    if type_ in ("placement", "disclosure") and "status" in raw_meta:
+        meta["status"] = raw_meta["status"]
+    validate_event(type_, meta, reply_to)
+
+    old = None
     if supersedes:
         old = require_event(db, supersedes, "supersedes")
         if reply_to and supersedes == reply_to:
             raise SystemExit("supersedes y reply-to no pueden ser el mismo evento")
-        # Cadena de supersedes sin ciclos (solo apunta al pasado, pero un
-        # legado corrupto podria ciclar).
-        seen, cur = set(), old
-        while cur is not None and cur["supersedes"]:
-            if cur["supersedes"] in seen:
-                raise SystemExit("ciclo en cadena supersedes")
-            seen.add(cur["supersedes"])
-            cur = db.execute("SELECT * FROM events WHERE seq=?",
-                             (cur["supersedes"],)).fetchone()
-    raw_meta = parse_meta(meta)
-    meta = strip_reserved(raw_meta)
-    if type_ == "attempt" and "verdict" in raw_meta:
-        meta["verdict"] = raw_meta["verdict"]  # keep|revert, no es verdict de finding
-    if type_ in ("placement", "disclosure") and "status" in raw_meta:
-        # Estado del placement (published/warning/...), no el status del
-        # evento: la validacion lo acota a PLACEMENT_STATUSES.
-        meta["status"] = raw_meta["status"]
-    validate_event(type_, meta, reply_to)
+        if old["run_id"] and old["run_id"] != run["run_id"]:
+            raise SystemExit("supersedes es de otro run")
+        if old["type"] != type_:
+            raise SystemExit(
+                f"supersedes exige mismo tipo: {type_} no puede"
+                f" superseder {old['type']} #{supersedes}")
+        if norm_topic(old["namespace"] or "") != (namespace or ""):
+            raise SystemExit("supersedes exige mismo namespace")
+        if SEVERITY_ORDER[severity] < SEVERITY_ORDER[old["severity"]]:
+            raise SystemExit(
+                "supersedes no puede bajar la severidad del original"
+                f" ({old['severity']} -> {severity}): el reemplazo debe"
+                " llegar al menos igual de fuerte")
+        if type_ == "placement" and norm_url(
+                meta_of(old).get("url")) != meta["url"]:
+            raise SystemExit("supersedes de placement solo desde la"
+                             " misma URL normalizada")
+        if type_ == "protocol" and not (
+                _clean_text(meta.get("amendment_reason"), 3)
+                and _expiry_dt(meta.get("amendment_date"))):
+            raise SystemExit(
+                "enmienda de protocolo exige meta.amendment_reason y"
+                " meta.amendment_date ISO")
+        # Sin branching: un solo superseding vigente por evento.
+        branch = db.execute(
+            "SELECT seq FROM events WHERE supersedes=?"
+            " AND status<>'rejected'", (supersedes,)).fetchone()
+        if branch:
+            raise SystemExit(
+                f"#{supersedes} ya esta superado por #{branch['seq']};"
+                " supersede ese, no ramifiques")
+    # Reglas de orden por modo/tipo (antes de tocar nada).
+    if type_ == "protocol" and not supersedes:
+        existing = [e for e in _current_events(
+            db, "type='protocol' AND status<>'rejected'")
+            if e["seq"] not in _superseded_seqs(db)]
+        if existing:
+            raise SystemExit(
+                "ya hay un protocolo vigente"
+                f" (#{existing[-1]['seq']}): enmiendalo con"
+                " --supersedes + amendment_reason/date, no coexistan"
+                " protocolos contradictorios")
+    if type_ in ("claim", "source", "question") \
+            and run["mode"] == "investigar" \
+            and run["level"] == "profundo":
+        protocols = [e for e in _current_events(
+            db, "type='protocol' AND status<>'rejected'")
+            if e["seq"] not in _superseded_seqs(db)]
+        if not protocols:
+            raise SystemExit(
+                "investigar profundo: protocolo completo pre-registrado"
+                " antes de la primera question/claim/source")
+    if type_ == "finding" and run["mode"] == "seguridad":
+        scopes = [e for e in _current_events(
+            db, "type='security-scope' AND status<>'rejected'")
+            if e["seq"] not in _superseded_seqs(db)]
+        if not scopes:
+            raise SystemExit(
+                "seguridad: security-scope autorizado antes del primer"
+                " finding (alcance antes de tocar nada)")
+        target = meta.get("target")
+        if target and _norm_word(str(target)) not in (
+                _norm_word(str(meta_of(sc).get("target", "")))
+                for sc in scopes):
+            raise SystemExit(
+                f"finding target {target!r} fuera del alcance"
+                " autorizado registrado")
+    if type_ == "poc":
+        scopes = _current_events(
+            db, "type='security-scope' AND status<>'rejected'").fetchone()
+        if run["mode"] == "seguridad" and scopes is None:
+            raise SystemExit("seguridad: poc sin security-scope previo")
+    if type_ == "disclosure" and meta.get("findings"):
+        for seq in meta["findings"]:
+            f = require_event(db, seq, "disclosure finding")
+            if f["type"] != "finding":
+                raise SystemExit("meta.findings solo seqs de findings")
+    if type_ == "mode-change":
+        if not is_lead(find_agent(db, author)):
+            raise SystemExit(
+                "mode-change solo lo registra lider/coordinador")
+        from_mode, from_level = _parse_mode_level(meta["from"], "from")
+        to_mode, to_level = _parse_mode_level(meta["to"], "to")
+        to_level = to_level or run["level"] or "estandar"
+        if from_mode != run["mode"] or (
+                from_level and from_level != run["level"]):
+            raise SystemExit(
+                f"mode-change from no coincide con el vigente"
+                f" ({run['mode']}/{run['level']}): from={meta['from']}")
+        if to_mode == "seguridad" and to_level == "expres":
+            raise SystemExit("seguridad nunca es expres")
+        if (to_mode, to_level) == (run["mode"], run["level"]):
+            raise SystemExit("mode-change sin cambio de modo/nivel")
+    if type_ == "placement":
+        prev = None
+        for e in _vigente_events(db, "placement"):
+            if norm_url(meta_of(e).get("url")) == meta["url"]:
+                prev = e
+        if prev and meta_of(prev).get("status") == "warning" \
+                and meta.get("status") in ("published", "pending",
+                                           "planned") \
+                and not _clean_text(meta.get("correction"), 10):
+            raise SystemExit(
+                "placement en warning no vuelve a published/pending"
+                " sin meta.correction real (que se corrigio segun la"
+                " regla infringida) o retirada removed/expired")
     if type_ in {"finding", "claim"}:
-        confidence = "suspected"  # nadie se autoverifica
+        confidence = "suspected"
     if type_ == "test-result" and meta.get("exit_code") != 0:
-        confidence = "suspected"  # en rojo no nace verified
+        confidence = "suspected"
     duplicates = []
+    location_norm = None
     if type_ == "finding":
+        location_norm = norm_location(meta.get("location"))
         huella = _norm_summary(summary)
-        for e in db.execute("SELECT seq,summary,meta FROM events"
-                            " WHERE type='finding' AND status<>'rejected'"):
-            if (meta_of(e).get("location") == meta.get("location")
-                    and _norm_summary(e["summary"]) == huella):
+        for e in db.execute(
+                "SELECT seq,summary FROM events WHERE type='finding'"
+                " AND status<>'rejected' AND location_norm=?"
+                " AND (run_id IS NULL OR run_id=?)",
+                (location_norm, run["run_id"])):
+            if _norm_summary(e["summary"]) == huella:
                 duplicates.append(e["seq"])
-    # --- Fase 1: fanout fuera del lock ---
+    # Fanout: destinatarios explicitos solo activos (done/planned no
+    # reciben ni bloquean; se avisa). Suscripcion/broadcast activos.
     subs = _subscriptions(db)
+    warnings = []
     if recipients:
         routing = "explicit"
-        delivered = [r for r in recipients if r != author]
+        delivered = []
+        for r in recipients:
+            if r == author:
+                continue
+            if subs[r]["status"] != "active":
+                warnings.append(
+                    f"destinatario {r} esta {subs[r]['status']}: no se"
+                    " le entrega ni bloquea el cierre")
+                continue
+            delivered.append(r)
     elif severity == "info":
         routing = "info-sin-destinatarios"
-        delivered = []  # info no se entrega salvo destinatarios explicitos
+        delivered = []
     elif not topics and not files:
         routing = "broadcast"
         delivered = sorted(n for n, s in subs.items()
@@ -1153,58 +1761,104 @@ def publish(db, author, type_, summary, severity="info", confidence="suspected",
                         for p in s["files"] for f in files):
                 delivered.append(name)
         delivered.sort()
+    # Critical/important sin nadie: va al lider si existe y no es el
+    # autor; si tampoco, la puerta de cierre lo bloquea (ver close).
+    if severity in ("important", "critical") and not delivered:
+        leaders = [n for n, s in subs.items()
+                   if s["status"] == "active" and n != author
+                   and is_lead(find_agent(db, n))]
+        if leaders:
+            delivered = sorted(leaders)[:1]
+            routing = routing + "+lider"
+            warnings.append(
+                "sin suscriptores: entregado al lider para que no se"
+                " pierda el aviso")
     stored_meta = dict(meta)
     stored_meta["_board"] = {"routing": routing,
-                             "recipients": recipients or None}
+                             "recipients": recipients or None,
+                             "delivered_to": delivered}
     status = "verified" if confidence == "verified" else "proposed"
-    # --- Fase 2: escritura corta ---
     with write_txn(db):
+        run_now = require_open_run(db, "publicar")
+        if run_now["run_id"] != run["run_id"]:
+            raise SystemExit("el run cambio durante la publicacion")
         if expect_version is not None:
-            version = db.execute(
-                "SELECT COALESCE(MAX(seq),0) v FROM events").fetchone()["v"]
+            version = board_version(db)
             if version != expect_version:
                 raise SystemExit(
                     f"compare-and-set: version actual {version} != "
                     f"esperada {expect_version}; no se publica")
+        if supersedes:
+            branch = db.execute(
+                "SELECT seq FROM events WHERE supersedes=?"
+                " AND status<>'rejected'", (supersedes,)).fetchone()
+            if branch:
+                raise SystemExit(
+                    f"#{supersedes} ya esta superado por"
+                    f" #{branch['seq']}")
         cur = db.execute(
             "INSERT INTO events(ts,author,type,severity,confidence,summary,"
-            "detail,evidence,topics,files,task_id,supersedes,status,reply_to,"
-            "namespace,meta,run_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "detail,evidence,topics,files,task_id,supersedes,status,"
+            "reply_to,namespace,meta,run_id,location_norm)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (now(), author, type_, severity, confidence, summary.strip(),
-             detail, evidence, json.dumps(topics), json.dumps(files), task_id,
-             supersedes, status, reply_to, namespace,
-             json.dumps(stored_meta), run["run_id"]))
+             detail, evidence, json.dumps(topics), json.dumps(files),
+             task_id, supersedes, status, reply_to, namespace,
+             json.dumps(stored_meta, allow_nan=False), run["run_id"],
+             location_norm))
         seq = cur.lastrowid
         if type_ == "mode-change":
-            to = str(meta["to"]).split("/")
-            db.execute("UPDATE run SET mode=? WHERE id=1",
-                       (_norm_word(to[0]),))
-            if len(to) > 1 and to[1].strip():
-                db.execute("UPDATE run SET level=? WHERE id=1",
-                           (_norm_word(to[1]),))
+            to_mode, to_level = _parse_mode_level(meta["to"], "to")
+            to_level = to_level or run["level"] or "estandar"
+            visited = jlist(run_now["modes_visited"]) or [
+                f"{run_now['mode']}/{run_now['level'] or 'estandar'}"]
+            entry = f"{to_mode}/{to_level}"
+            if entry not in visited:
+                visited.append(entry)
+            db.execute("UPDATE run SET mode=?,level=?,modes_visited=?"
+                       " WHERE id=1", (to_mode, to_level,
+                                       json.dumps(visited)))
         if supersedes:
-            db.execute("UPDATE deliveries SET ack_at=?,ack_impact='superado' "
-                       "WHERE event_seq=? AND ack_at IS NULL",
-                       (now(), supersedes))
+            # Auto-ack solo si el reemplazo llega a los mismos
+            # destinatarios pendientes con severidad >= (ya validada).
+            pending = [r[0] for r in db.execute(
+                "SELECT recipient FROM deliveries WHERE event_seq=?"
+                " AND (ack_at IS NULL OR ack_impact='bloqueado')",
+                (supersedes,))]
+            covered = [r for r in pending if r in delivered]
+            if covered:
+                db.executemany(
+                    "UPDATE deliveries SET ack_at=?,"
+                    "ack_impact='superado' WHERE event_seq=?"
+                    " AND recipient=? AND (ack_at IS NULL"
+                    " OR ack_impact='bloqueado')",
+                    [(now(), supersedes, r) for r in covered])
         db.executemany(
-            "INSERT OR IGNORE INTO deliveries(event_seq,recipient,created_at)"
-            " VALUES(?,?,?)", [(seq, name, now()) for name in delivered])
+            "INSERT OR IGNORE INTO deliveries(event_seq,recipient,"
+            "created_at) VALUES(?,?,?)",
+            [(seq, name, now()) for name in delivered])
+        db.execute("UPDATE run SET reconciled_seq=? WHERE id=1", (seq,))
     result = {"seq": seq, "delivered_to": delivered, "severity": severity,
               "status": status, "meta": meta, "routing": routing,
               "run_id": run["run_id"]}
     if severity in ("important", "critical") and not delivered:
-        result["warning"] = ("evento important/critical sin destinatarios:"
-                             " nadie suscrito a esos temas/archivos")
+        warnings.append(
+            "evento important/critical sin destinatarios: nadie activo"
+            " suscrito ni lider; bloquea el cierre success")
     if duplicates:
         result["possible_duplicates"] = duplicates
-        result["warning"] = (f"posible hallazgo duplicado de {duplicates} "
-                             "(misma ubicacion y resumen); no bloquea")
+        warnings.append(
+            f"posible hallazgo duplicado de {duplicates}"
+            " (misma ubicacion normalizada y resumen); no bloquea")
+    if warnings:
+        result["warning"] = "; ".join(warnings)
     return result
 
 
 def cmd_init(db, a):
-    """init exige modo (nivel por defecto estandar, registrado): un run
-    sin modo no se puede medir ni cerrar con criterio."""
+    """init no pisa un run activo ni cerrado: mismo objetivo/modo/
+    nivel = idempotente; distinto exige --force-new explicito, que
+    archiva el run anterior en close_history y aisla el nuevo."""
     mode = _norm_word(a.mode)
     level = _norm_word(a.level) or "estandar"
     if not mode:
@@ -1218,20 +1872,78 @@ def cmd_init(db, a):
                          "(alcance autorizado y verificacion independiente)")
     if not a.objective or not a.objective.strip():
         raise SystemExit("init exige --objective no vacio")
-    existing = current_run(db)
-    same = (existing and not a.force_new and not existing["finished_at"]
-            and existing["objective"] == a.objective.strip()
-            and existing["mode"] == mode and existing["level"] == level
-            and existing["run_id"])
-    run_id = existing["run_id"] if same else uuid.uuid4().hex[:12]
     with write_txn(db):
+        existing = current_run(db)
+        if existing and not a.force_new:
+            same = (not existing["finished_at"]
+                    and existing["objective"] == a.objective.strip()
+                    and existing["mode"] == mode
+                    and existing["level"] == level
+                    and existing["run_id"])
+            if not same:
+                state = (f"cerrado ({existing['outcome']})"
+                         if existing["finished_at"] else "activo")
+                raise SystemExit(
+                    f"ya hay un run {state}: {existing['objective']!r}"
+                    f" ({existing['mode']}/{existing['level']},"
+                    f" run {existing['run_id']}); init no lo pisa:"
+                    " cierra con close o abre otro con --force-new")
+            out({"ok": True, "objective": existing["objective"],
+                 "memory": existing["memory_path"], "mode": mode,
+                 "level": level, "run_id": existing["run_id"],
+                 "recreated": bool(getattr(db, "recreated", False)),
+                 "idempotent": True})
+            return
+        history = []
+        state_version = 0
+        if existing:
+            try:
+                history = json.loads(existing["close_history"] or "[]")
+                if not isinstance(history, list):
+                    history = []
+            except ValueError:
+                history = []
+            history.append({
+                "run_id": existing["run_id"],
+                "objective": existing["objective"],
+                "mode": existing["mode"], "level": existing["level"],
+                "outcome": existing["outcome"] or "abandoned",
+                "outcome_reason": existing["outcome_reason"]
+                or "reemplazado con init --force-new sin cierre",
+                "finished_at": existing["finished_at"] or now(),
+                "archived_at": now()})
+            state_version = existing["state_version"] or 0
+            # Lo legado sin run_id pertenece al run saliente.
+            if existing["run_id"]:
+                db.execute("UPDATE events SET run_id=? WHERE run_id IS NULL",
+                           (existing["run_id"],))
+                db.execute("UPDATE tasks SET run_id=? WHERE run_id IS NULL",
+                           (existing["run_id"],))
+                db.execute("UPDATE usage SET run_id=? WHERE run_id IS NULL",
+                           (existing["run_id"],))
+            db.execute("DELETE FROM reservations")
+        run_id = uuid.uuid4().hex[:12]
+        max_seq = db.execute("SELECT COALESCE(MAX(seq),0) FROM events"
+                             ).fetchone()[0]
         db.execute(
             "INSERT OR REPLACE INTO run(id,objective,repo,acceptance,"
             "created_at,memory_path,mode,level,outcome,outcome_reason,"
-            "finished_at,errors_before,errors_after,run_id)"
-            " VALUES(1,?,?,?,?,?,?,?,NULL,NULL,NULL,NULL,NULL,?)",
+            "finished_at,errors_before,errors_after,run_id,"
+            "cost_unknown_reason,state_version,modes_visited,"
+            "close_history,reconciled_seq)"
+            " VALUES(1,?,?,?,?,?,?,?,NULL,NULL,NULL,NULL,NULL,?,NULL,?,?,?,?)",
             (a.objective.strip(), a.repo, a.acceptance, now(),
-             a.memory or None, mode, level, run_id))
+             a.memory or None, mode, level, run_id, state_version,
+             json.dumps([f"{mode}/{level}"]), json.dumps(history),
+             max_seq))
+        if not existing:
+            # Primera pizarra legada: eventos/tareas sin run son de este.
+            db.execute("UPDATE events SET run_id=? WHERE run_id IS NULL",
+                       (run_id,))
+            db.execute("UPDATE tasks SET run_id=? WHERE run_id IS NULL",
+                       (run_id,))
+            db.execute("UPDATE usage SET run_id=? WHERE run_id IS NULL",
+                       (run_id,))
     out({"ok": True, "objective": a.objective.strip(),
          "memory": a.memory or None, "mode": mode, "level": level,
          "run_id": run_id, "recreated": bool(getattr(db, "recreated", False))})
@@ -1240,221 +1952,499 @@ def cmd_init(db, a):
 def _current_events(db, where="", params=()):
     run = current_run(db)
     rid = run["run_id"] if run else None
-    sql = "SELECT * FROM events WHERE (run_id IS NULL OR run_id=?)"
+    if rid:
+        sql = "SELECT * FROM events WHERE run_id=?"
+        base = (rid,)
+    else:
+        sql = "SELECT * FROM events WHERE run_id IS NULL"
+        base = ()
     if where:
         sql += " AND " + where
-    return db.execute(sql + " ORDER BY seq", (rid, *params))
+    return db.execute(sql + " ORDER BY seq", (*base, *params))
 
 
-def success_criteria(db, run, errors_after=None):
-    """Criterio de exito por modo, comprobable en la pizarra."""
-    mode = run["mode"] if run else None
+def _vigente_events(db, type_=None):
+    """Eventos del run vigente, no rechazados ni superados."""
+    where = "status<>'rejected'"
+    params = ()
+    if type_:
+        where += " AND type=?"
+        params = (type_,)
+    superseded = _superseded_seqs(db)
+    return [e for e in _current_events(db, where, params)
+            if e["seq"] not in superseded]
+
+
+def _visited_modes(run):
+    """[(mode, max_level)] visitados, incluido el vigente."""
+    seen = {}
+    entries = jlist(run["modes_visited"]) if run else []
+    if run and run["mode"]:
+        entries.append(f"{run['mode']}/{run['level'] or 'estandar'}")
+    for entry in entries:
+        try:
+            mode, level = _parse_mode_level(entry, "modes_visited")
+        except SystemExit:
+            continue
+        level = level or "estandar"
+        if mode not in seen or LEVEL_ORDER[level] > LEVEL_ORDER[seen[mode]]:
+            seen[mode] = level
+    return seen
+
+
+def _mode_criteria(db, run, mode, level, errors_after, errors_before,
+                   hard_only=False):
+    """Criterios de un modo. hard_only: solo puertas con pendientes
+    reales (para modos visitados y abandonados por mode-change)."""
     checks = {}
-    open_tasks = db.execute(
-        "SELECT COUNT(*) c FROM tasks WHERE status IN"
-        " ('pending','running','blocked','review')").fetchone()["c"]
-    checks["sin_tareas_abiertas"] = open_tasks == 0
     if mode == "crear":
-        checks["phase0"] = _current_events(
-            db, "type='phase0' AND status<>'rejected'").fetchone() is not None
+        has = bool(_vigente_events(db, "phase0"))
+        if not hard_only or db.execute(
+                "SELECT 1 FROM tasks WHERE run_id=? LIMIT 1",
+                (run["run_id"],)).fetchone():
+            checks["phase0"] = has
     elif mode == "auditar":
         fv = findings_view(db)
-        checks["findings_con_verdict"] = not fv["pending"] and not fv["uncertain"]
+        if not hard_only or fv["confirmed"] or fv["pending"] \
+                or fv["uncertain"]:
+            checks["findings_con_verdict"] = \
+                not fv["pending"] and not fv["uncertain"]
+            # Confirmado exige retest verde enlazado o excepcion
+            # declarada con caducidad en el propio finding/verdict.
+            retests = {meta_of(e).get("retest_of")
+                       for e in _vigente_events(db, "test-result")
+                       if meta_of(e).get("exit_code") == 0}
+            missing = []
+            for d in fv["confirmed"]:
+                m = d["meta"]
+                exc = m.get("retest_exception")
+                exc_ok = _clean_text(exc, 10) and _expiry_dt(
+                    m.get("retest_exception_expires")) is not None and \
+                    _expiry_dt(m["retest_exception_expires"]) > \
+                    datetime.now(timezone.utc)
+                if d["seq"] not in retests and not exc_ok:
+                    missing.append(d["seq"])
+            checks["confirmados_con_retest"] = not missing
     elif mode == "refactorizar":
         zv = zones_view(db)
-        checks["paridad_completa"] = zv["total"] >= 1 and \
-            zv["migrated"] == zv["total"]
+        exempt = [t for t in db.execute(
+            "SELECT * FROM tasks WHERE run_id=?", (run["run_id"],))
+            if _parity_exempt_reason(t)]
+        if not hard_only or zv["total"] or exempt:
+            checks["paridad_completa"] = \
+                (zv["total"] + len(exempt)) >= 1 and \
+                zv["migrated"] == zv["total"]
     elif mode == "optimizar":
-        checks["baseline_y_after"] = _measurement_pair(db, None) is not None
+        pair = _measurement_pair(db, None)
+        if not hard_only or _vigente_events(db, "measurement"):
+            checks["baseline_y_after"] = pair is not None
     elif mode == "arreglar":
         ok_test = any(meta_of(e).get("exit_code") == 0
-                      for e in _current_events(db, "type='test-result'"))
-        checks["evidencia_test_o_errores"] = bool(
-            ok_test or errors_after is not None
-            or (run and run["errors_after"] is not None))
+                      for e in _vigente_events(db, "test-result"))
+        eb = errors_before if errors_before is not None else \
+            (run["errors_before"] if run else None)
+        ea = errors_after if errors_after is not None else \
+            (run["errors_after"] if run else None)
+        errors_ok = eb is not None and ea is not None and ea < eb
+        checks["evidencia_test_o_errores"] = bool(ok_test or errors_ok)
     elif mode == "investigar":
         rv = research_view(db)
-        checks["claims_con_2_fuentes"] = bool(rv["claims"]) and all(
-            c["independent_sources"] >= 2 or c["state"] == "rejected"
-            for c in rv["claims"])
-        if run and run["level"] == "profundo":
-            # Profundo sin protocolo pre-registrado no cierra success:
-            # sin umbral fijado antes, cualquier resultado "convence".
-            checks["protocol"] = bool(rv["protocols"])
+        if not hard_only or rv["claims"] or level == "profundo":
+            confirmed = [c for c in rv["claims"]
+                         if c["state"] == "confirmed"]
+            checks["claims_con_2_fuentes"] = bool(confirmed) and all(
+                c["independent_sources"] >= 2 and c["primary_sources"] >= 1
+                for c in confirmed) and all(
+                c["state"] in ("confirmed", "rejected")
+                for c in rv["claims"])
+            checks["preguntas_respondidas"] = \
+                rv["questions_total"] > 0 and \
+                rv["questions_answered"] == rv["questions_total"]
+            if level == "profundo":
+                checks["protocol"] = bool(rv["protocols"]) and \
+                    rv["protocol_pre_registered"]
     elif mode == "campana":
         cv = campaign_view(db)
-        checks["placements_con_disclosure"] = bool(cv["placements"]) and \
-            not cv["without_disclosure"]
-        checks["placements_realizados"] = any(
-            p["meta"].get("status") in PLACEMENT_REALIZED
-            for p in cv["placements"])
-        checks["sin_warning_sin_resolver"] = not cv["warnings"]
+        if not hard_only or cv["placements"]:
+            checks["placements_con_disclosure"] = \
+                bool(cv["placements"]) and not cv["without_disclosure"]
+            checks["placements_publicados"] = cv["published_ever"]
+            checks["sin_warning_sin_resolver"] = not cv["warnings"]
+            checks["sin_caducados_sin_resolver"] = not cv["expired"]
+            checks["sin_regresion_canjes"] = not cv["count_regressions"]
     elif mode == "seguridad":
         sv = security_view(db)
-        checks["alcance_autorizado"] = sv["scope"]
-        checks["findings_con_verdict"] = not sv["pending"] and \
-            not sv["uncertain"]
-        # Confirmado sin PoC independiente reproducida no cierra; y sin
-        # ningun confirmado solo cierra como busqueda negativa declarada.
-        checks["poc_independiente"] = not sv["poc_missing"] and bool(
-            sv["confirmed"] or sv["disclosure_status"] == "no-finding")
-        checks["divulgacion"] = sv["disclosure_done"] and not (
-            sv["confirmed"]
-            and sv["disclosure_status"] == "no-finding")
+        if not hard_only or sv["scope"] or sv["confirmed"] \
+                or sv["pending"] or sv["disclosures"]:
+            checks["alcance_autorizado"] = sv["scope"]
+            checks["alcance_previo"] = sv["scope_before_findings"]
+            checks["findings_con_verdict"] = \
+                not sv["pending"] and not sv["uncertain"]
+            checks["poc_independiente"] = not sv["poc_missing"] and bool(
+                sv["confirmed"] or sv["disclosure_status"] == "no-finding")
+            checks["divulgacion"] = sv["disclosure_done"] and not (
+                sv["confirmed"]
+                and sv["disclosure_status"] == "no-finding")
+            if not sv["confirmed"]:
+                checks["cobertura_no_finding"] = sv["coverage_declared"]
     elif mode == "desplegar":
         incidents = {}
-        for e in _current_events(db, "type='incident'"):
+        for e in _vigente_events(db, "incident"):
             m = meta_of(e)
             incidents[m.get("incident_id") or m.get("id")
                       or e["summary"]] = m.get("state")
-        checks["sin_incidentes_abiertos"] = all(
-            s != "open" for s in incidents.values())
-        checks["aprobacion"] = _current_events(
-            db, "type='approval'").fetchone() is not None
+        approvals = [e for e in _vigente_events(db, "approval")
+                     if _expiry_dt(meta_of(e).get("expires"))
+                     and _expiry_dt(meta_of(e)["expires"])
+                     > datetime.now(timezone.utc)
+                     and SHA_RE.match(str(meta_of(e).get("hash", "")))]
+        if not hard_only or incidents or approvals or \
+                _vigente_events(db, "approval"):
+            checks["sin_incidentes_abiertos"] = all(
+                s != "open" for s in incidents.values())
+            checks["aprobacion_vigente"] = bool(approvals)
+    elif mode == "datos":
+        pair = _measurement_pair(db, None)
+        split = any(_clean_text(meta_of(e).get("split"), 5)
+                    for e in _vigente_events(db))
+        if not hard_only or _vigente_events(db, "measurement"):
+            checks["baseline_y_after"] = pair is not None
+            checks["split_declarado"] = split
+    # Integracion profunda: dos done sobre el mismo archivo exigen
+    # integration merged cuyo merged_sha casa un test-result verde.
+    if level == "profundo" and mode in ("arreglar", "crear",
+                                        "refactorizar"):
+        done = [dict(t) for t in db.execute(
+            "SELECT * FROM tasks WHERE run_id=? AND status='done'",
+            (run["run_id"],))]
+        overlap = False
+        for i, t1 in enumerate(done):
+            for t2 in done[i + 1:]:
+                if set(jlist(t1["files"])) & set(jlist(t2["files"])):
+                    overlap = True
+        if overlap:
+            test_shas = {str(meta_of(e).get("sha", "")).casefold()
+                         for e in _vigente_events(db, "test-result")
+                         if meta_of(e).get("exit_code") == 0}
+            merged = [e for e in _vigente_events(db, "integration")
+                      if meta_of(e).get("state") == "merged"
+                      and str(meta_of(e).get("merged_sha", ""))
+                      .casefold() in test_shas]
+            checks["integracion_profunda"] = bool(merged)
     return checks
 
 
+def _parity_exempt_reason(task):
+    m = meta_of(task)
+    v = m.get("parity_exempt")
+    if _clean_text(v, 10):
+        return v
+    if v is True and _clean_text(m.get("parity_exempt_reason"), 10):
+        return m["parity_exempt_reason"]
+    return None
+
+
+def success_criteria(db, run, errors_after=None, errors_before=None):
+    """Criterio de exito: modo vigente completo + puertas duras con
+    pendientes de modos visitados (mode-change no escapa)."""
+    if not run or not run["mode"]:
+        return {}
+    checks = {}
+    open_tasks = db.execute(
+        "SELECT COUNT(*) c FROM tasks WHERE run_id=? AND status IN"
+        " ('pending','running','blocked','review')",
+        (run["run_id"],)).fetchone()["c"]
+    checks["sin_tareas_abiertas"] = open_tasks == 0
+    visited = _visited_modes(run)
+    for mode, level in visited.items():
+        hard = mode != run["mode"]
+        for key, value in _mode_criteria(
+                db, run, mode, level, errors_after, errors_before,
+                hard_only=hard).items():
+            checks[key if not hard else f"{mode}:{key}"] = value
+    return checks
+
+
+def _valid_final_report(db, run):
+    """Ultimo final-report vigente del run, no rechazado/superado,
+    de lider/coordinador. None si no hay valido."""
+    for e in reversed(_vigente_events(db, "final-report")):
+        if is_lead(find_agent(db, e["author"])):
+            return e
+    return None
+
+
+def _ack_gate(db, run):
+    """Pendientes de ack del run + important/critical sin entrega.
+    ack bloqueado sigue pendiente (desbloqueable con re-ack)."""
+    pending = [dict(r) for r in db.execute(
+        "SELECT d.recipient, d.event_seq, e.severity FROM deliveries d"
+        " JOIN events e ON e.seq=d.event_seq WHERE e.run_id=?"
+        " AND e.severity IN ('important','critical')"
+        " AND e.status<>'rejected'"
+        " AND (d.ack_at IS NULL OR d.ack_impact='bloqueado')"
+        " ORDER BY d.id", (run["run_id"],))]
+    superseded = _superseded_seqs(db)
+    undelivered = []
+    for e in _current_events(
+            db, "severity IN ('important','critical')"
+            " AND status<>'rejected'"):
+        if e["seq"] in superseded:
+            continue
+        n = db.execute("SELECT COUNT(*) c FROM deliveries"
+                       " WHERE event_seq=?", (e["seq"],)).fetchone()["c"]
+        if n == 0:
+            undelivered.append({"recipient": "(sin destinatarios)",
+                                "event_seq": e["seq"],
+                                "severity": e["severity"]})
+    return pending + undelivered
+
+
+def _run_usage(db, run):
+    return db.execute(
+        "SELECT COUNT(*) c, COALESCE(SUM(input_tokens),0) i,"
+        " COALESCE(SUM(output_tokens),0) o,"
+        " COALESCE(SUM(cost_usd),0) u FROM usage WHERE run_id=?",
+        (run["run_id"],)).fetchone()
+
+
+def _cost_known(db, run):
+    u = _run_usage(db, run)
+    return u["c"] > 0 and (u["i"] + u["o"] > 0 or u["u"] > 0)
+
+
 def cmd_close(db, a):
-    run = require_run(db)
+    """Cierre atomico: una sola write_txn relee run, recalcula
+    criterios/ack/coste/informe dentro del lock e inserta informe +
+    coste + outcome. Re-cierre --force exige reason, conserva campos
+    no pasados, no duplica coste identico y deja historial."""
     if a.outcome not in OUTCOMES:
         raise SystemExit(f"outcome invalido: {a.outcome} "
                          f"(validos: {sorted(OUTCOMES)})")
-    if run["finished_at"] and not a.force:
-        raise SystemExit(
-            f"run ya cerrado ({run['outcome']} en {run['finished_at']});"
-            " re-cerrar exige --force con --reason")
-    if a.outcome != "success" and not (a.reason or "").strip():
-        raise SystemExit("close no-success exige --reason")
-    if not run["mode"]:
-        raise SystemExit("run sin modo registrado: init --mode o mode-change"
-                         " antes de cerrar")
-    for name, val in (("errors-before", a.errors_before),
-                      ("errors-after", a.errors_after)):
-        if val is not None and val < 0:
-            raise SystemExit(f"--{name} no puede ser negativo")
-    criteria = success_criteria(db, run, a.errors_after)
     rep = [getattr(a, "report_resultado", "") or "",
            getattr(a, "report_evidencia", "") or "",
            getattr(a, "report_pendiente", "") or ""]
-    # Coste capturado en el propio cierre: sin paso manual aparte.
-    in_tok = getattr(a, "input_tokens", None)
-    out_tok = getattr(a, "output_tokens", None)
-    usd = getattr(a, "cost_usd", None)
-    for name, val in (("input-tokens", in_tok), ("output-tokens", out_tok),
-                      ("cost-usd", usd)):
+    rep_given = [x for x in rep if x.strip()]
+    if rep_given and len(rep_given) != 3:
+        raise SystemExit(
+            "informe parcial: --report-resultado, --report-evidencia y"
+            " --report-pendiente van juntos o ninguno (no se descarta"
+            " en silencio)")
+    for name, val in (("errors-before", a.errors_before),
+                      ("errors-after", a.errors_after),
+                      ("input-tokens", a.input_tokens),
+                      ("output-tokens", a.output_tokens)):
         if val is not None and val < 0:
             raise SystemExit(f"--{name} no puede ser negativo")
-    cost_reason = (getattr(a, "cost_unknown_reason", "") or "").strip()
-    usage_n = db.execute("SELECT COUNT(*) c FROM usage").fetchone()["c"]
-    has_cost = usage_n > 0 or in_tok is not None or out_tok is not None \
-        or usd is not None
-    if a.outcome == "success":
-        # Puerta ack: ningun important/critical sin confirmar.
-        pending = [dict(r) for r in db.execute(
-            "SELECT d.recipient, d.event_seq, e.severity FROM deliveries d"
-            " JOIN events e ON e.seq=d.event_seq WHERE d.ack_at IS NULL"
-            " AND e.severity IN ('important','critical')"
-            " AND (e.run_id IS NULL OR e.run_id=?)"
-            " AND COALESCE(d.ack_impact,'')<>'bloqueado'"
-            " ORDER BY d.id", (run["run_id"],))]
-        blocked = [dict(r) for r in db.execute(
-            "SELECT d.recipient, d.event_seq FROM deliveries d"
-            " JOIN events e ON e.seq=d.event_seq"
-            " WHERE d.ack_impact='bloqueado'"
-            " AND (e.run_id IS NULL OR e.run_id=?)", (run["run_id"],))]
-        pending += blocked  # ack bloqueado no satisface success
-        criteria["acks_important"] = not pending
-        criteria["coste_registrado_o_motivo"] = has_cost or bool(cost_reason)
-        # Puerta informe: sin reporte final en la pizarra no hay success.
-        # El reporte vive en la pizarra, no en el mensaje final del agente:
-        # aunque el coordinador termine sin responder, el padre lo lee aqui.
-        has_report = db.execute(
-            "SELECT COUNT(*) c FROM events WHERE type='final-report'"
-            " AND (run_id IS NULL OR run_id=?)", (run["run_id"],)
-        ).fetchone()["c"] > 0
-        criteria["informe_final"] = has_report or all(
-            x.strip() for x in rep)
-        failed = [k for k, v in criteria.items() if not v]
-        if failed:
-            extra = ""
-            if pending:
-                extra = ("; sin ack: " + ", ".join(
-                    f"{x['recipient']} #{x['event_seq']} ({x['severity']})"
-                    for x in pending[:10])
-                    + " -> inbox + ack <agente> <seq> <impacto>")
-            if not criteria["coste_registrado_o_motivo"]:
-                extra += ("; coste desconocido sin motivo -> close"
-                          " --input-tokens/--output-tokens o"
-                          " --cost-unknown-reason '<motivo>'")
-            if not criteria["informe_final"]:
-                extra += ("; sin informe final -> close"
-                          " --report-resultado '<que quedo hecho>'"
-                          " --report-evidencia '<tests/CI/enlaces>'"
-                          " --report-pendiente '<lo que falta o ninguno>'"
-                          " --agent <coordinador>")
-            raise SystemExit(
-                f"close success bloqueado en modo {run['mode']}: criterios"
-                f" sin cumplir {failed}{extra} (cierra failed/abandoned con"
-                " --reason si no se cumplieron)")
-    if a.outcome == "success" and all(x.strip() for x in rep):
-        author = getattr(a, "agent", None) or "lider"
-        publish(db, author, "final-report",
-                "Informe final: " + rep[0].strip()[:200],
-                severity="info", confidence="verified",
-                detail=rep[0].strip(), evidence=rep[1].strip(),
-                meta={"resultado": rep[0].strip(),
-                      "evidencia": rep[1].strip(),
-                      "pendiente": rep[2].strip()})
+    if a.cost_usd is not None and not _finite_number(a.cost_usd):
+        raise SystemExit("--cost-usd debe ser finito (no nan/inf)")
+    if a.cost_usd is not None and a.cost_usd < 0:
+        raise SystemExit("--cost-usd no puede ser negativo")
+    cost_reason = (a.cost_unknown_reason or "").strip()
+    agent = getattr(a, "agent", None)
     with write_txn(db):
-        if in_tok is not None or out_tok is not None or usd is not None:
-            agent = getattr(a, "agent", None)
-            if agent:
-                require_agent(db, agent)
-            db.execute(
-                "INSERT INTO usage(task_id,agent,provider,model,phase,"
-                "input_tokens,output_tokens,cost_usd,ts)"
-                " VALUES(NULL,?,?,NULL,?,?,?,?,?)",
-                (agent, _norm_word(getattr(a, "provider", "claude"))
-                 or "claude", run["mode"], in_tok or 0, out_tok or 0,
-                 usd or 0, now()))
+        run = require_run(db)
+        if not run["mode"]:
+            raise SystemExit("run sin modo registrado: init --mode o"
+                             " mode-change antes de cerrar")
+        reclose = bool(run["finished_at"])
+        if reclose and not a.force:
+            raise SystemExit(
+                f"run ya cerrado ({run['outcome']} en"
+                f" {run['finished_at']}); re-cerrar exige --force"
+                " con --reason")
+        if a.force and reclose and not (a.reason or "").strip():
+            raise SystemExit("re-cierre --force exige --reason siempre")
+        if a.outcome != "success" and not (a.reason or "").strip():
+            raise SystemExit("close no-success exige --reason")
+        if agent:
+            agent = canon_agent(db, agent)
+        # Coste capturado en el cierre: >0 real o motivo desconocido.
+        in_tok, out_tok, usd = a.input_tokens, a.output_tokens, a.cost_usd
+        close_cost = (in_tok or 0) + (out_tok or 0) > 0 or (usd or 0) > 0
+        if (in_tok is not None or out_tok is not None
+                or usd is not None) and not close_cost:
+            raise SystemExit(
+                "coste cero no es coste conocido: pasa tokens/usd >0 o"
+                " --cost-unknown-reason")
+        if close_cost and cost_reason:
+            raise SystemExit(
+                "coste real y --cost-unknown-reason a la vez: elige uno")
+        criteria = success_criteria(db, run, a.errors_after,
+                                    a.errors_before)
+        pending = []
+        if a.outcome == "success":
+            pending = _ack_gate(db, run)
+            criteria["acks_important"] = not pending
+            criteria["coste_registrado_o_motivo"] = bool(
+                close_cost or _cost_known(db, run) or cost_reason
+                or (reclose and run["cost_unknown_reason"]))
+            has_report = _valid_final_report(db, run) is not None
+            criteria["informe_final"] = has_report or len(rep_given) == 3
+            failed = [k for k, v in criteria.items() if not v]
+            if failed:
+                extra = ""
+                if pending:
+                    extra = ("; sin ack: " + ", ".join(
+                        f"{x['recipient']} #{x['event_seq']}"
+                        f" ({x['severity']})" for x in pending[:10])
+                        + " -> inbox + ack <agente> <seq> <impacto>")
+                if not criteria["coste_registrado_o_motivo"]:
+                    extra += ("; coste desconocido sin motivo -> close"
+                              " --input-tokens/--output-tokens o"
+                              " --cost-unknown-reason '<motivo>'")
+                if not criteria["informe_final"]:
+                    extra += ("; sin informe final vigente de"
+                              " lider/coordinador -> close"
+                              " --report-resultado '<que quedo hecho>'"
+                              " --report-evidencia '<tests/CI/enlaces>'"
+                              " --report-pendiente '<lo que falta o"
+                              " ninguno>' --agent <coordinador>")
+                raise SystemExit(
+                    f"close success bloqueado en modo {run['mode']}:"
+                    f" criterios sin cumplir {failed}{extra} (cierra"
+                    " failed/abandoned con --reason si no se cumplieron)")
+        # Informe en la pizarra en cualquier outcome si viene completo.
+        report_seq = None
+        if len(rep_given) == 3:
+            author = agent or "lider"
+            author_row = find_agent(db, author)
+            if not author_row:
+                raise SystemExit(
+                    f"autor del informe no registrado: {author}"
+                    " (registra al coordinador o pasa --agent)")
+            if not is_lead(author_row):
+                raise SystemExit(
+                    "informe final solo de lider/coordinador:"
+                    f" {author} tiene rol {author_row['role']!r}")
+            meta = {"resultado": rep[0].strip(),
+                    "evidencia": rep[1].strip(),
+                    "pendiente": rep[2].strip()}
+            validate_event("final-report", meta, None)
+            cur = db.execute(
+                "INSERT INTO events(ts,author,type,severity,confidence,"
+                "summary,detail,evidence,topics,files,status,meta,run_id)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (now(), author_row["name"], "final-report", "info",
+                 "verified", "Informe final: " + rep[0].strip()[:200],
+                 rep[0].strip(), rep[1].strip(), "[]", "[]", "verified",
+                 json.dumps({"_board": {"routing": "close",
+                                        "recipients": None,
+                                        "delivered_to": []}, **meta}),
+                 run["run_id"]))
+            report_seq = cur.lastrowid
+            db.execute("UPDATE run SET reconciled_seq=? WHERE id=1",
+                       (report_seq,))
+        # Coste: en re-cierre, el mismo coste ya registrado no se
+        # duplica (idempotencia por valores+agente+run).
+        cost_inserted = False
+        if close_cost:
+            duplicate = False
+            if reclose:
+                duplicate = db.execute(
+                    "SELECT 1 FROM usage WHERE run_id=? AND"
+                    " input_tokens=? AND output_tokens=? AND cost_usd=?"
+                    " AND COALESCE(agent,'')=COALESCE(?,'') LIMIT 1",
+                    (run["run_id"], in_tok or 0, out_tok or 0, usd or 0,
+                     agent)).fetchone() is not None
+            if not duplicate:
+                db.execute(
+                    "INSERT INTO usage(task_id,agent,provider,model,"
+                    "phase,input_tokens,output_tokens,cost_usd,ts,run_id)"
+                    " VALUES(NULL,?,?,NULL,?,?,?,?,?,?)",
+                    (agent, _norm_word(a.provider) or "claude",
+                     run["mode"], in_tok or 0, out_tok or 0, usd or 0,
+                     now(), run["run_id"]))
+                cost_inserted = True
+        try:
+            history = json.loads(run["close_history"] or "[]")
+            if not isinstance(history, list):
+                history = []
+        except ValueError:
+            history = []
+        history.append({
+            "run_id": run["run_id"], "outcome": a.outcome,
+            "previous_outcome": run["outcome"],
+            "reason": a.reason or None, "agent": agent,
+            "at": now(), "reclose": reclose,
+            "report_seq": report_seq})
         db.execute(
             "UPDATE run SET outcome=?,outcome_reason=?,finished_at=?,"
-            "errors_before=?,errors_after=?,cost_unknown_reason=?"
-            " WHERE id=1",
-            (a.outcome, a.reason or None, now(), a.errors_before,
-             a.errors_after, cost_reason or None))
-    run = current_run(db)
-    usage_n = db.execute("SELECT COUNT(*) c FROM usage").fetchone()["c"]
-    out({"ok": True, "mode": run["mode"], "level": run["level"],
-         "run_id": run["run_id"], "outcome": a.outcome,
-         "reason": a.reason or None, "finished_at": run["finished_at"],
-         "errors_before": a.errors_before, "errors_after": a.errors_after,
-         "success_criteria": criteria, "cost_known": usage_n > 0,
-         "cost_unknown_reason": run["cost_unknown_reason"]})
+            "errors_before=COALESCE(?,errors_before),"
+            "errors_after=COALESCE(?,errors_after),"
+            "cost_unknown_reason=CASE WHEN ? THEN NULL"
+            " WHEN ?<>'' THEN ? ELSE cost_unknown_reason END,"
+            "close_history=? WHERE id=1",
+            (a.outcome,
+             a.reason if (a.reason or "").strip()
+             else run["outcome_reason"],
+             now(), a.errors_before, a.errors_after,
+             1 if close_cost else 0, cost_reason, cost_reason,
+             json.dumps(history)))
+        run = current_run(db)
+        result = {"ok": True, "mode": run["mode"], "level": run["level"],
+                  "run_id": run["run_id"], "outcome": a.outcome,
+                  "reason": run["outcome_reason"],
+                  "finished_at": run["finished_at"],
+                  "errors_before": run["errors_before"],
+                  "errors_after": run["errors_after"],
+                  "success_criteria": criteria,
+                  "cost_known": _cost_known(db, run),
+                  "cost_inserted": cost_inserted,
+                  "cost_unknown_reason": run["cost_unknown_reason"],
+                  "report_seq": report_seq,
+                  "close_history": history}
+    out(result)
 
 
 def cmd_remember(db, a):
-    import os
+    require_open_run(db, "remember")
     run = current_run(db)
     path = a.path or (run["memory_path"] if run else None)
     if not path:
         raise SystemExit("sin ruta de memoria: init --memory o remember --path")
+    # Una sola entrada: newlines colapsados, no inyecta lineas falsas.
+    text = " ".join(str(a.text or "").split())
+    if not text:
+        raise SystemExit("remember exige texto no vacio")
+    _check_clean(text, "remember")
     path = os.path.expanduser(path)
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(f"- [{now()[:10]}] {a.text}\n")
-    out({"ok": True, "memory": path})
+    if os.path.isdir(path):
+        raise SystemExit(f"remember --path es un directorio: {path}")
+    parent = os.path.dirname(os.path.abspath(path))
+    try:
+        os.makedirs(parent, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"- [{now()[:10]}] {text}\n")
+    except OSError as e:
+        raise SystemExit(f"remember no puede escribir en {path}: {e}")
+    result = {"ok": True, "memory": path}
+    if a.path and run and run["memory_path"] and \
+            os.path.abspath(path) != os.path.abspath(
+                os.path.expanduser(run["memory_path"])):
+        result["warning"] = ("--path distinto del memory_path del run"
+                             f" ({run['memory_path']})")
+    out(result)
+
+
+def _valid_seconds(value, what="--seconds"):
+    if value is None or not _finite_number(value) or value < 0:
+        raise SystemExit(f"{what} debe ser finito >=0 (no nan/inf)")
+    return float(value)
 
 
 def cmd_wait(db, a):
-    require_agent(db, a.agent)
-    with write_txn(db):
-        _backfill_deliveries(db, only_agent=a.agent)
+    agent = canon_agent(db, a.agent)
+    _valid_seconds(a.seconds)
+    run = current_run(db)
+    if run and not run["finished_at"]:
+        with write_txn(db):
+            _backfill_deliveries(db, only_agent=agent)
     severities = ("important", "critical", "info") if a.include_info \
         else ("important", "critical")
     deadline = time.time() + a.seconds
     while True:
-        rows = [r for r in unacked(db, a.agent, severities)
+        rows = [r for r in unacked(db, agent, severities)
                 if r["event_seq"] > a.since]
         if rows:
             out({"avisos": rows})
@@ -1465,94 +2455,151 @@ def cmd_wait(db, a):
         time.sleep(0.05)
 
 
+def _set_subscriptions(db, name, topics, files):
+    """Suscripciones con since_seq: las nuevas solo reciben desde
+    ahora (backfill no entrega lo anterior a suscribirse); las que
+    ya estaban conservan su since."""
+    max_seq = db.execute("SELECT COALESCE(MAX(seq),0) FROM events"
+                         ).fetchone()[0]
+    old_t = {r[0]: r[1] for r in db.execute(
+        "SELECT topic,since_seq FROM agent_topics WHERE agent=?", (name,))}
+    old_f = {r[0]: r[1] for r in db.execute(
+        "SELECT pattern,since_seq FROM agent_files WHERE agent=?", (name,))}
+    db.execute("DELETE FROM agent_topics WHERE agent=?", (name,))
+    db.execute("DELETE FROM agent_files WHERE agent=?", (name,))
+    for t in topics:
+        db.execute("INSERT OR IGNORE INTO agent_topics"
+                   "(agent,topic,since_seq) VALUES(?,?,?)",
+                   (name, t, old_t.get(t, max_seq if old_t else 0)))
+    for f in files:
+        db.execute("INSERT OR IGNORE INTO agent_files"
+                   "(agent,pattern,since_seq) VALUES(?,?,?)",
+                   (name, f, old_f.get(f, max_seq if old_f else 0)))
+
+
 def cmd_agent(db, a):
+    require_open_run(db, "registrar agentes")
     if a.status not in {"planned", "active"}:
         raise SystemExit("estado de agente invalido: planned | active")
     if not a.name.strip() or not a.role.strip():
         raise SystemExit("agente y rol no vacios")
-    topics, files = norm_topics(csv(a.topics)), norm_files(csv(a.files))
     with write_txn(db):
+        existing = find_agent(db, a.name)
+        name = existing["name"] if existing else a.name.strip()
+        # Sin --topics/--files en re-registro: conservar, no borrar
+        # en silencio. Para limpiar: --topics "" explicito no basta;
+        # se conserva y se avisa (ver warning).
+        if existing and not a.topics and not a.files:
+            topics = jlist(existing["topics"])
+            files = jlist(existing["files"])
+            kept = bool(topics or files)
+        else:
+            topics = norm_topics(csv(a.topics)) if a.topics else \
+                (jlist(existing["topics"]) if existing else [])
+            files = norm_files(csv(a.files)) if a.files else \
+                (jlist(existing["files"]) if existing else [])
+            kept = False
         db.execute(
-            "INSERT INTO agents(name,role,topics,files,status,heartbeat_at,"
-            "created_at) VALUES(?,?,?,?,?,?,?)"
+            "INSERT INTO agents(name,role,topics,files,status,"
+            "heartbeat_at,created_at) VALUES(?,?,?,?,?,?,?)"
             " ON CONFLICT(name) DO UPDATE SET role=excluded.role,"
             " topics=excluded.topics, files=excluded.files,"
-            " status=excluded.status, heartbeat_at=excluded.heartbeat_at",
-            (a.name, a.role, json.dumps(topics), json.dumps(files),
+            " status=excluded.status,"
+            " heartbeat_at=excluded.heartbeat_at",
+            (name, a.role.strip(), json.dumps(topics), json.dumps(files),
              a.status, now(), now()))
-        db.execute("DELETE FROM agent_topics WHERE agent=?", (a.name,))
-        db.execute("DELETE FROM agent_files WHERE agent=?", (a.name,))
-        db.executemany("INSERT OR IGNORE INTO agent_topics VALUES(?,?)",
-                       [(a.name, t) for t in topics])
-        db.executemany("INSERT OR IGNORE INTO agent_files VALUES(?,?)",
-                       [(a.name, f) for f in files])
-        # Suscriptor tardio: recibe important/critical previos que le tocan.
-        backfilled = _backfill_deliveries(db, only_agent=a.name) \
+        _set_subscriptions(db, name, topics, files)
+        backfilled = _backfill_deliveries(db, only_agent=name) \
             if a.status == "active" else 0
-    out({"ok": True, "agent": a.name, "status": a.status,
-         "topics": topics, "files": files, "backfilled": backfilled})
+    result = {"ok": True, "agent": name, "status": a.status,
+              "topics": topics, "files": files, "backfilled": backfilled}
+    if kept:
+        result["warning"] = ("re-registro sin --topics/--files:"
+                             " suscripciones conservadas")
+    out(result)
 
 
 def cmd_agent_status(db, a):
-    require_agent(db, a.name)
+    require_open_run(db, "cambiar estado de agente")
+    row = require_agent(db, a.name)
+    name = row["name"]
     if a.status not in {"planned", "active", "done"}:
         raise SystemExit("estado de agente invalido: planned | active | done")
     with write_txn(db):
-        db.execute("UPDATE agents SET status=?,heartbeat_at=? WHERE name=?",
-                   (a.status, now(), a.name))
-        backfilled = _backfill_deliveries(db, only_agent=a.name) \
+        if a.status == "done":
+            max_seq = db.execute(
+                "SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
+            db.execute("UPDATE agents SET status=?,heartbeat_at=?,"
+                       "backfill_from_seq=? WHERE name=?",
+                       (a.status, now(), max_seq, name))
+        else:
+            db.execute("UPDATE agents SET status=?,heartbeat_at=?"
+                       " WHERE name=?", (a.status, now(), name))
+        backfilled = _backfill_deliveries(db, only_agent=name) \
             if a.status == "active" else 0
-    out({"ok": True, "agent": a.name, "status": a.status,
-         "backfilled": backfilled})
+        running = [r[0] for r in db.execute(
+            "SELECT id FROM tasks WHERE owner=? AND status IN"
+            " ('running','blocked','review')", (name,))]
+    result = {"ok": True, "agent": name, "status": a.status,
+              "backfilled": backfilled}
+    if a.status == "done" and running:
+        result["warning"] = (f"agente done con tareas vivas {running}:"
+                             " next-actions lo marca")
+    out(result)
 
 
 def cmd_heartbeat(db, a):
-    """Renueva leases SOLO con fencing token vigente y antes de caducar:
-    un heartbeat tardio no resucita una tarea caducada (hay que reclamar)
-    y un zombie con token viejo no renueva nada."""
-    require_agent(db, a.name)
+    """Renueva leases (running/blocked/review) solo con fencing token
+    vigente y antes de caducar. Sin token NO refresca heartbeat_at
+    si hay tareas vivas: cualquiera podria enmascarar un agente
+    caido invocando heartbeat por el."""
+    require_open_run(db, "heartbeat")
+    name = canon_agent(db, a.name)
     with write_txn(db):
-        db.execute("UPDATE agents SET heartbeat_at=? WHERE name=?",
-                   (now(), a.name))
-        running = db.execute(
-            "SELECT * FROM tasks WHERE owner=? AND status='running'",
-            (a.name,)).fetchall()
+        live = db.execute(
+            "SELECT * FROM tasks WHERE owner=? AND status IN"
+            " ('running','blocked','review')", (name,)).fetchall()
         if a.task:
-            running = [t for t in running if t["id"] == a.task]
-            if not running:
-                raise SystemExit(f"tarea no corriendo por {a.name}: {a.task}")
-        renewed, expired = 0, []
+            live = [t for t in live if t["id"] == a.task]
+            if not live:
+                raise SystemExit(f"tarea no viva por {name}: {a.task}")
+        renewed, expired, reservations = 0, [], 0
         if a.token:
-            matched = [t for t in running if t["lease_token"] == a.token]
+            matched = [t for t in live if t["lease_token"] == a.token]
             if not matched:
                 raise SystemExit(
                     "fencing: token no vigente para ninguna tarea de"
-                    f" {a.name} (lease reclamado por otro o token viejo)")
+                    f" {name} (lease reclamado por otro o token viejo)")
             for t in matched:
                 if t["lease_expires_at"] and t["lease_expires_at"] < now():
-                    expired.append(t["id"])  # caducada: no resucita
+                    expired.append(t["id"])
                 else:
-                    db.execute(
+                    cur = db.execute(
                         "UPDATE tasks SET lease_expires_at=? WHERE id=?"
-                        " AND lease_token=?",
-                        (lease_until(), t["id"], a.token))
-                    renewed += 1
-            reservations = db.execute(
-                "UPDATE reservations SET expires_at=MAX(expires_at,?)"
-                " WHERE owner=? AND expires_at>=?",
-                (_plus_minutes(RESERVATION_TTL_MINUTES), a.name, now())
-            ).rowcount if renewed else 0
+                        " AND lease_token=? AND owner=?",
+                        (lease_until(), t["id"], a.token, name))
+                    renewed += cur.rowcount
+            if renewed:
+                db.execute("UPDATE agents SET heartbeat_at=? WHERE name=?",
+                           (now(), name))
+                reservations = db.execute(
+                    "UPDATE reservations SET expires_at=MAX(expires_at,?)"
+                    " WHERE owner=? AND expires_at>=?",
+                    (_plus_minutes(RESERVATION_TTL_MINUTES), name,
+                     now())).rowcount
         else:
-            reservations = 0
-            expired = [t["id"] for t in running
+            expired = [t["id"] for t in live
                        if t["lease_expires_at"]
                        and t["lease_expires_at"] < now()]
+            if not live:
+                db.execute("UPDATE agents SET heartbeat_at=? WHERE name=?",
+                           (now(), name))
     result = {"ok": True, "leases_renewed": renewed,
               "reservations_renewed": reservations,
               "expired_tasks": expired}
-    if not a.token and running:
-        result["warning"] = ("sin --token no se renuevan leases ni reservas"
-                             " (fencing); usa el token de claim")
+    if not a.token and live:
+        result["warning"] = ("sin --token no se renuevan leases ni"
+                             " heartbeat (fencing); usa el token de claim")
     out(result)
 
 
@@ -1573,48 +2620,85 @@ def _dep_cycle(db, task_id, depends):
 
 
 def cmd_task(db, a):
-    run = require_run(db)
+    """Crear tarea libre; REDEFINIR una existente exige --by y, si
+    tiene dueno o esta done/running, ser dueno con token o lider.
+    Cambiar depends/meta de una viva no se hace en silencio."""
+    run = require_open_run(db, "crear/redefinir tareas")
     if not a.id.strip() or not a.title.strip():
         raise SystemExit("tarea y titulo no vacios")
     meta = strip_reserved(parse_meta(a.meta))
+    _check_clean(meta, "meta")
     depends = sorted(set(csv(a.depends)))
     if a.id in depends:
         raise SystemExit("tarea no puede depender de si misma")
-    for dep in depends:
-        require_task(db, dep)
-    if _dep_cycle(db, a.id, depends):
-        raise SystemExit(f"ciclo de dependencias con {a.id}: {depends}")
-    if a.parent:
-        if a.parent == a.id:
-            raise SystemExit("tarea no puede ser su propio padre")
-        require_task(db, a.parent)
-        cur, seen = a.parent, set()
-        while cur:
-            if cur == a.id or cur in seen:
-                raise SystemExit("ciclo en cadena de padres")
-            seen.add(cur)
-            row = db.execute("SELECT parent_id FROM tasks WHERE id=?",
-                             (cur,)).fetchone()
-            cur = row["parent_id"] if row else None
     files = norm_files(csv(a.files))
     with write_txn(db):
+        existing = db.execute("SELECT * FROM tasks WHERE id=?",
+                              (a.id,)).fetchone()
+        if existing and existing["run_id"] and \
+                existing["run_id"] != run["run_id"]:
+            raise SystemExit(f"tarea {a.id} es de otro run")
+        if existing:
+            by = getattr(a, "by", None)
+            if not by:
+                raise SystemExit(
+                    f"tarea {a.id} ya existe: redefinirla exige"
+                    " --by <agente> (y token si tiene dueno)")
+            by_row = require_agent(db, by)
+            by = by_row["name"]
+            owner = existing["owner"]
+            if owner and norm_agent(owner) != norm_agent(by) \
+                    and not is_lead(by_row):
+                raise SystemExit(
+                    f"redefinir {a.id}: {by} no es el dueno ({owner})"
+                    " ni lider")
+            if owner and norm_agent(owner) == norm_agent(by) \
+                    and existing["status"] in ("running", "blocked",
+                                               "review"):
+                token = getattr(a, "lease_token", None)
+                if not token or token != existing["lease_token"]:
+                    raise SystemExit(
+                        "redefinir tarea viva exige --lease-token"
+                        " vigente del dueno")
+            if existing["status"] == "done" and not is_lead(by_row):
+                raise SystemExit(
+                    f"tarea {a.id} done: solo lider la redefine")
+        for dep in depends:
+            dep_row = require_task(db, dep)
+            if dep_row["run_id"] and dep_row["run_id"] != run["run_id"]:
+                raise SystemExit(f"dependencia {dep} es de otro run")
+        if _dep_cycle(db, a.id, depends):
+            raise SystemExit(f"ciclo de dependencias con {a.id}: {depends}")
+        if a.parent:
+            if a.parent == a.id:
+                raise SystemExit("tarea no puede ser su propio padre")
+            require_task(db, a.parent)
+            cur, seen = a.parent, set()
+            while cur:
+                if cur == a.id or cur in seen:
+                    raise SystemExit("ciclo en cadena de padres")
+                seen.add(cur)
+                row = db.execute("SELECT parent_id FROM tasks WHERE id=?",
+                                 (cur,)).fetchone()
+                cur = row["parent_id"] if row else None
         db.execute(
-            "INSERT INTO tasks(id,title,detail,depends_on,files,created_at,"
-            "namespace,parent_id,meta,run_id) VALUES(?,?,?,?,?,?,?,?,?,?)"
+            "INSERT INTO tasks(id,title,detail,depends_on,files,"
+            "created_at,namespace,parent_id,meta,run_id)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?)"
             " ON CONFLICT(id) DO UPDATE SET"
             " title=excluded.title, detail=excluded.detail,"
             " depends_on=excluded.depends_on, files=excluded.files,"
-            " namespace=excluded.namespace, parent_id=excluded.parent_id,"
-            " meta=excluded.meta, run_id=excluded.run_id",
+            " namespace=excluded.namespace,"
+            " parent_id=excluded.parent_id, meta=excluded.meta",
             (a.id, a.title.strip(), a.detail, json.dumps(depends),
-             json.dumps(files), now(), a.namespace, a.parent,
-             json.dumps(meta), run["run_id"]))
+             json.dumps(files), now(),
+             norm_topic(a.namespace) if a.namespace else None,
+             a.parent, json.dumps(meta), run["run_id"]))
     out({"ok": True, "task": a.id, "parent": a.parent, "meta": meta,
          "depends_on": depends})
 
 
 def deps_done(db, task):
-    """Dependencias solo desbloquean en done (review ya no basta)."""
     pending = []
     for dep in jlist(task["depends_on"]):
         row = db.execute("SELECT status FROM tasks WHERE id=?",
@@ -1633,103 +2717,154 @@ def _release_task_reservations(db, owner, task_id):
 
 
 def cmd_claim(db, a):
-    run = require_run(db)
-    require_agent(db, a.agent)
+    """Claim solo pending/failed o viva con lease caducado. Done no
+    se reabre por claim; blocked/review con lease vivo no se roban."""
+    run = require_open_run(db, "claim")
+    agent = canon_agent(db, a.agent)
     with write_txn(db):
         task = require_task(db, a.task)
+        if task["run_id"] and task["run_id"] != run["run_id"]:
+            raise SystemExit(f"tarea {a.task} es de otro run")
         if run["mode"] == "crear" and not meta_of(task).get("phase0"):
-            if _current_events(db, "type='phase0' AND status<>'rejected'"
-                               ).fetchone() is None:
+            if not _vigente_events(db, "phase0"):
                 raise SystemExit(
-                    "modo crear: sin evento phase0 no se reclama trabajo de"
-                    " implementacion (publica phase0 o marca la tarea"
-                    " meta.phase0=true)")
+                    "modo crear: sin evento phase0 no se reclama trabajo"
+                    " de implementacion (publica phase0 o marca la"
+                    " tarea meta.phase0=true)")
         pending = deps_done(db, task)
         if pending:
             raise SystemExit(f"dependencias sin terminar (done): {pending}")
         owner, status = task["owner"], task["status"]
         lease = task["lease_expires_at"]
         expired = bool(lease and lease < now())
-        if owner and owner != a.agent and status == "running" and not expired:
-            raise SystemExit(f"tarea ya reclamada por {owner}")
-        if owner == a.agent and status == "running" and not expired \
-                and task["lease_token"]:
-            token = task["lease_token"]  # idempotente: mismo fencing token
-            db.execute("UPDATE tasks SET lease_expires_at=? WHERE id=?",
-                       (lease_until(), a.task))
-            released = 0
-        else:
-            token = new_token()
-            released = _release_task_reservations(db, owner, a.task) \
-                if owner and owner != a.agent else 0
-            reopen = 1 if status in ("review", "done") else 0
-            db.execute(
-                "UPDATE tasks SET owner=?,status='running',started_at=?,"
-                "lease_expires_at=?,lease_token=?,reopens=reopens+?,"
-                "evidence=CASE WHEN ? THEN '' ELSE evidence END,"
-                "result=CASE WHEN ? THEN '' ELSE result END,"
-                "finished_at=NULL WHERE id=?",
-                (a.agent, now(), lease_until(), token, reopen, reopen,
-                 reopen, a.task))
+        if status == "done":
+            raise SystemExit(
+                f"tarea {a.task} done: claim no la reabre (lider puede"
+                " redefinirla o crear otra)")
+        if status in ("running", "blocked", "review") and not expired:
+            if owner and norm_agent(owner) == norm_agent(agent) \
+                    and task["lease_token"]:
+                token = task["lease_token"]
+                db.execute("UPDATE tasks SET lease_expires_at=?"
+                           " WHERE id=? AND lease_token=?",
+                           (lease_until(), a.task, token))
+                released = 0
+                db.execute("UPDATE agents SET status='active',"
+                           "heartbeat_at=? WHERE name=?", (now(), agent))
+                backfilled = _backfill_deliveries(db, only_agent=agent)
+                out({"ok": True, "task": a.task, "owner": agent,
+                     "lease_token": token,
+                     "lease_expires_at": lease_until(),
+                     "released_reservations": released,
+                     "backfilled": backfilled})
+                return
+            raise SystemExit(
+                f"tarea ya reclamada por {owner} ({status}, lease"
+                " vivo); no se roba")
+        token = new_token()
+        released = _release_task_reservations(db, owner, a.task) \
+            if owner and norm_agent(owner) != norm_agent(agent) else 0
+        cur = db.execute(
+            "UPDATE tasks SET owner=?,status='running',started_at=?,"
+            "lease_expires_at=?,lease_token=?,finished_at=NULL"
+            " WHERE id=? AND status=?",
+            (agent, now(), lease_until(), token, a.task, status))
+        if not cur.rowcount:
+            raise SystemExit(f"tarea {a.task} cambio durante el claim")
         db.execute("UPDATE agents SET status='active',heartbeat_at=?"
-                   " WHERE name=?", (now(), a.agent))
-        backfilled = _backfill_deliveries(db, only_agent=a.agent)
-    out({"ok": True, "task": a.task, "owner": a.agent,
+                   " WHERE name=?", (now(), agent))
+        backfilled = _backfill_deliveries(db, only_agent=agent)
+    out({"ok": True, "task": a.task, "owner": agent,
          "lease_token": token, "lease_expires_at": lease_until(),
          "released_reservations": released, "backfilled": backfilled})
 
 
 def unacked(db, agent, severities=("important", "critical")):
-    q = ("SELECT d.id, d.event_seq, e.severity, e.summary, e.author, e.type "
-         "FROM deliveries d JOIN events e ON e.seq=d.event_seq "
-         "WHERE d.recipient=? AND d.ack_at IS NULL AND e.severity IN (%s) "
+    run = current_run(db)
+    rid = run["run_id"] if run else None
+    q = ("SELECT d.id, d.event_seq, e.severity, e.summary, e.author,"
+         " e.type FROM deliveries d JOIN events e ON e.seq=d.event_seq "
+         "WHERE d.recipient=? AND d.ack_at IS NULL"
+         " AND e.severity IN (%s) AND e.run_id IS ? "
          "ORDER BY d.id" % ",".join("?" * len(severities)))
-    return [dict(r) for r in db.execute(q, (agent, *severities))]
+    # run_id IS ? no casa texto en sqlite; usar = con fallback.
+    q = q.replace("e.run_id IS ?", "e.run_id = ?" if rid
+                  else "e.run_id IS NULL")
+    params = (agent, *severities, rid) if rid else (agent, *severities)
+    return [dict(r) for r in db.execute(q, params)]
 
 
 def _measurement_pair(db, task_id):
+    """Baseline(s)+after misma metrica/unidad/direccion, after mejor
+    que la media baseline mas dispersion, >=3 baselines o excepcion
+    declarada (meta.baseline_exception) en una medicion."""
     phases = {}
-    for e in _current_events(db, "type='measurement'"):
+    for e in _vigente_events(db, "measurement"):
         if task_id is not None and e["task_id"] != task_id:
-            continue  # mediciones globales no cierran una tarea
+            continue
         m = meta_of(e)
+        if not _finite_number(m.get("value")):
+            continue
         phases.setdefault((m.get("metric"), m.get("unit")), {}) \
             .setdefault(m.get("phase"), []).append((e["seq"], m))
     for (metric, unit), ph in phases.items():
-        if "baseline" in ph and "after" in ph:
-            base = ph["baseline"][0]
-            after = [x for x in ph["after"] if x[0] > base[0]]
-            if not after:
-                continue
-            direction = base[1].get("direction") or after[-1][1].get("direction")
-            if direction == "lower" and not after[-1][1]["value"] < base[1]["value"]:
-                continue
-            if direction == "higher" and not after[-1][1]["value"] > base[1]["value"]:
-                continue
-            return {"metric": metric, "unit": unit}
+        bases = ph.get("baseline", [])
+        afters = ph.get("after", [])
+        if not bases or not afters:
+            continue
+        direction = bases[0][1].get("direction")
+        if direction not in ("lower", "higher"):
+            continue
+        if any(m.get("direction") != direction
+               for _, m in bases + afters):
+            continue
+        after = [x for x in afters if x[0] > bases[-1][0]]
+        if not after:
+            continue
+        exception = any(_clean_text(m.get("baseline_exception"), 10)
+                        for _, m in bases + after)
+        if len(bases) < 3 and not exception:
+            continue
+        base_mean = sum(m["value"] for _, m in bases) / len(bases)
+        dispersion = 0.0
+        for _, m in bases + ph.get("aa", []):
+            if _finite_number(m.get("dispersion")):
+                dispersion = max(dispersion, float(m["dispersion"]))
+        value = after[-1][1]["value"]
+        if direction == "lower" and not value < base_mean - dispersion:
+            continue
+        if direction == "higher" and not value > base_mean + dispersion:
+            continue
+        return {"metric": metric, "unit": unit, "baselines": len(bases),
+                "baseline_mean": base_mean, "after": value}
     return None
 
 
 def done_gates(db, task):
     run = current_run(db)
     mode = run["mode"] if run else None
+    if mode == "optimizar" and _measurement_pair(db, task["id"]) is None \
+            and _measurement_pair(db, None) is None:
+        raise SystemExit(
+            "modo optimizar: cerrar exige measurements baseline x3 (o"
+            " excepcion) y after mejor, misma metrica/unidad/direccion")
     if mode == "optimizar" and _measurement_pair(db, task["id"]) is None:
         raise SystemExit(
-            "modo optimizar: cerrar exige measurement baseline y after de la"
-            " misma metrica/unidad ligados a ESTA tarea (no globales)")
+            "modo optimizar: mediciones ligadas a ESTA tarea (no"
+            " globales) para cerrar la tarea")
     if mode == "crear" and not meta_of(task).get("phase0"):
-        if _current_events(db, "type='phase0' AND status<>'rejected'"
-                           ).fetchone() is None:
+        if not _vigente_events(db, "phase0"):
             raise SystemExit("modo crear: sin phase0 no se cierra tarea")
     zone = meta_of(task).get("zone")
     if mode == "refactorizar" and not zone and \
-            not meta_of(task).get("parity_exempt"):
+            not _parity_exempt_reason(task):
         raise SystemExit(
-            "modo refactorizar: tarea sin meta.zone no se cierra (paridad no"
-            " evadible; o meta.parity_exempt con motivo)")
+            "modo refactorizar: tarea sin meta.zone no se cierra"
+            " (paridad no evadible; o meta.parity_exempt con motivo"
+            " real >=10 caracteres)")
     if zone:
         latest = None
-        for e in _current_events(db, "type='parity-result'"):
+        for e in _vigente_events(db, "parity-result"):
             if meta_of(e).get("zone") == zone:
                 latest = meta_of(e)
         if latest is None:
@@ -1744,16 +2879,16 @@ def done_gates(db, task):
 
 
 def _check_actor(db, task, by, token, action):
-    """--by dueno + fencing token vigente para tocar una tarea con dueno."""
     if not by:
         raise SystemExit(f"{action} exige --by <agente>")
-    require_agent(db, by)
+    by_row = require_agent(db, by)
+    by = by_row["name"]
     owner = task["owner"]
     if owner:
-        if by != owner:
+        if norm_agent(by) != norm_agent(owner):
             raise SystemExit(
                 f"{action}: {by} no es el dueno de {task['id']} ({owner})")
-        if task["status"] == "running":
+        if task["status"] in ("running", "blocked", "review"):
             if not token or token != task["lease_token"]:
                 raise SystemExit(
                     "fencing: --lease-token no vigente (usa el token de"
@@ -1761,97 +2896,142 @@ def _check_actor(db, task, by, token, action):
             if task["lease_expires_at"] and \
                     task["lease_expires_at"] < now():
                 raise SystemExit(
-                    "lease caducado: reclama la tarea de nuevo (claim) antes"
-                    " de cerrarla; el heartbeat no la resucita")
+                    "lease caducado: reclama la tarea de nuevo (claim)"
+                    " antes de tocarla; el heartbeat no la resucita")
+    return by
 
 
 def _structured_evidence(db, task, by):
-    """test-result estructurado y fresco de la tarea: command/exit_code=0/
-    sha validados al publicar, posterior al inicio, del dueno/actor."""
-    rows = [e for e in _current_events(
-        db, "type='test-result' AND task_id=?", (task["id"],))]
+    """Evidencia de done por modo: test-result+sha solo donde hay
+    codigo que probar; auditar/investigar/campana/seguridad cierran
+    con evidencia textual real o evento ligado, sin forzar sha falso."""
+    run = current_run(db)
+    mode = run["mode"] if run else None
+    if mode in ("auditar", "investigar", "campana", "seguridad"):
+        return None
+    rows = [e for e in _vigente_events(db, "test-result")
+            if e["task_id"] == task["id"]]
     ok = []
     for e in rows:
         m = meta_of(e)
         if m.get("exit_code") != 0 or not SHA_RE.match(str(m.get("sha", ""))):
             continue
-        if e["author"] not in {by, task["owner"]}:
+        if norm_agent(e["author"]) not in (norm_agent(by),
+                                           norm_agent(task["owner"] or "")):
             continue
         if task["started_at"] and e["ts"] < task["started_at"]:
-            continue  # evidencia heredada de antes de reclamar
+            continue
         ok.append(e)
     if not ok:
         raise SystemExit(
-            "done exige evidencia estructurada: publica test-result ligado a"
-            " la tarea con meta command, exit_code=0 y sha (fresco, del"
-            " dueno) antes de cerrar")
+            "done exige evidencia estructurada: publica test-result"
+            " ligado a la tarea con meta command, exit_code=0 y sha"
+            " (fresco, del dueno) antes de cerrar")
     return ok[-1]
 
 
 def cmd_task_status(db, a):
-    require_run(db)
+    """Maquina de estados + todo dentro de write_txn con UPDATE
+    condicionado a owner+token+status (sin TOCTOU zombie)."""
+    run = require_open_run(db, "task-status")
     if a.status not in TASK_STATUSES:
         raise SystemExit(f"estado invalido: {a.status}")
-    task = require_task(db, a.task)
-    _check_actor(db, task, a.by, a.lease_token, "task-status")
-    if a.status == "done":
-        evidence = (a.evidence or "").strip()
-        if len(evidence) < 2 or not any(c.isalnum() for c in evidence):
-            raise SystemExit("no se puede cerrar sin evidencia (texto real,"
-                             " no ' ' ni 'x')")
-        if any(w in _norm_word(evidence) for w in FAILURE_EVIDENCE):
+    with write_txn(db):
+        task = require_task(db, a.task)
+        if task["run_id"] and task["run_id"] != run["run_id"]:
+            raise SystemExit(f"tarea {a.task} es de otro run")
+        by = _check_actor(db, task, a.by, a.lease_token, "task-status")
+        current = task["status"]
+        if a.status == current and a.status != "running":
+            raise SystemExit(f"tarea ya esta en {current}")
+        allowed = TASK_TRANSITIONS.get(current, set())
+        if a.status == "running" and current in ("blocked", "review"):
+            allowed = allowed | {"running"}
+        if a.status not in allowed:
             raise SystemExit(
-                f"evidencia declara fallo ({evidence!r}); no se cierra done")
-        ev_event = _structured_evidence(db, task, a.by)
-        owner = task["owner"] or a.by
-        pending = unacked(db, owner)
-        if pending:
+                f"transicion invalida {current} -> {a.status}"
+                f" (validas desde {current}: {sorted(allowed)};"
+                " pending solo via claim/reclaim, done no se reabre)")
+        if a.status in ("done", "review", "blocked", "failed") \
+                and not task["owner"]:
             raise SystemExit(
-                "avisos importantes/criticos sin confirmar por %s: %s"
-                % (owner, [p["event_seq"] for p in pending]))
-        done_gates(db, task)
-        with write_txn(db):
-            db.execute(
+                f"{a.status} exige tarea reclamada (claim primero)")
+        owner = task["owner"] or by
+        token_guard = task["lease_token"]
+        if a.status == "done":
+            evidence = (a.evidence or "").strip()
+            if len(evidence) < 2 or not any(c.isalnum()
+                                            for c in evidence):
+                raise SystemExit("no se puede cerrar sin evidencia"
+                                 " (texto real, no ' ' ni 'x')")
+            if any(w in _norm_word(evidence) for w in FAILURE_EVIDENCE):
+                raise SystemExit(
+                    f"evidencia declara fallo ({evidence!r}); no se"
+                    " cierra done")
+            ev_event = _structured_evidence(db, task, by)
+            pending = unacked(db, owner)
+            if pending:
+                raise SystemExit(
+                    "avisos importantes/criticos sin confirmar por %s: %s"
+                    % (owner, [p["event_seq"] for p in pending]))
+            done_gates(db, task)
+            cur = db.execute(
                 "UPDATE tasks SET status='done',evidence=?,result=?,"
-                "finished_at=?,lease_expires_at=NULL WHERE id=?",
-                (evidence, a.result, now(), a.task))
+                "finished_at=?,lease_expires_at=NULL WHERE id=?"
+                " AND owner=? AND lease_token IS ? AND status=?",
+                (evidence, a.result, now(), a.task, owner, token_guard,
+                 current))
+            if not cur.rowcount:
+                raise SystemExit("la tarea cambio durante el cierre"
+                                 " (fencing); reintenta con token vigente")
             released = _release_task_reservations(db, owner, a.task)
             running = db.execute(
                 "SELECT COUNT(*) c FROM tasks WHERE owner=?"
                 " AND status='running'", (owner,)).fetchone()["c"]
             if not running:
-                db.execute("UPDATE agents SET status='done' WHERE name=?",
-                           (owner,))
-        out({"ok": True, "task": a.task, "status": "done", "by": a.by,
-             "evidence_event": ev_event["seq"],
-             "released_reservations": released})
-        return
-    if a.status == "running":
-        if not task["owner"]:
-            raise SystemExit("tarea sin dueno: usa claim, no task-status running")
-        reopen = 1 if task["status"] in ("review", "done") else 0
-        token = new_token() if reopen else task["lease_token"]
-        with write_txn(db):
-            db.execute(
-                "UPDATE tasks SET status='running',reopens=reopens+?,"
-                "started_at=?,lease_expires_at=?,lease_token=?,"
-                "finished_at=NULL,"
-                "evidence=CASE WHEN ? THEN '' ELSE evidence END,"
-                "result=CASE WHEN ? THEN '' ELSE result END WHERE id=?",
-                (reopen, now(), lease_until(), token, reopen, reopen,
-                 a.task))
-        out({"ok": True, "task": a.task, "status": "running", "by": a.by,
-             "lease_token": token})
-        return
-    if a.status == "review" and len((a.evidence or "").strip()) < 2:
-        raise SystemExit("review exige --evidence (que se revisa)")
-    with write_txn(db):
-        db.execute(
-            "UPDATE tasks SET status=?,"
-            "evidence=CASE WHEN ?<>'' THEN ? ELSE evidence END,"
-            "result=CASE WHEN ?<>'' THEN ? ELSE result END WHERE id=?",
-            (a.status, a.evidence, a.evidence, a.result, a.result, a.task))
-    out({"ok": True, "task": a.task, "status": a.status, "by": a.by})
+                db.execute("UPDATE agents SET status='done',"
+                           "backfill_from_seq=(SELECT COALESCE(MAX(seq),0)"
+                           " FROM events) WHERE name=?", (owner,))
+            out({"ok": True, "task": a.task, "status": "done", "by": by,
+                 "evidence_event": ev_event["seq"] if ev_event else None,
+                 "released_reservations": released})
+            return
+        if a.status == "running":
+            reopen = 1 if current == "review" else 0
+            token = new_token()
+            cur = db.execute(
+                "UPDATE tasks SET status='running',"
+                "reopens=reopens+?,started_at=?,lease_expires_at=?,"
+                "lease_token=?,finished_at=NULL WHERE id=? AND owner=?"
+                " AND lease_token IS ? AND status=?",
+                (reopen, now(), lease_until(), token, a.task, owner,
+                 token_guard, current))
+            if not cur.rowcount:
+                raise SystemExit("la tarea cambio durante la reapertura")
+            out({"ok": True, "task": a.task, "status": "running",
+                 "by": by, "lease_token": token})
+            return
+        if a.status == "review" and len((a.evidence or "").strip()) < 2:
+            raise SystemExit("review exige --evidence (que se revisa)")
+        if a.status == "pending":  # solo desde failed
+            cur = db.execute(
+                "UPDATE tasks SET status='pending',owner=NULL,"
+                "lease_token=NULL,lease_expires_at=NULL,finished_at=NULL,"
+                "evidence='',result='',reopens=reopens+1 WHERE id=?"
+                " AND status='failed'", (a.task,))
+        else:
+            cur = db.execute(
+                "UPDATE tasks SET status=?,"
+                "evidence=CASE WHEN ?<>'' THEN ? ELSE evidence END,"
+                "result=CASE WHEN ?<>'' THEN ? ELSE result END,"
+                "finished_at=CASE WHEN ?='failed' THEN ?"
+                " ELSE finished_at END"
+                " WHERE id=? AND status=?",
+                (a.status, a.evidence, a.evidence, a.result, a.result,
+                 a.status, now(), a.task, current))
+        if not cur.rowcount:
+            raise SystemExit("la tarea cambio durante task-status")
+    out({"ok": True, "task": a.task, "status": a.status, "by": by})
 
 
 def cmd_publish(db, a):
@@ -1862,10 +3042,13 @@ def cmd_publish(db, a):
                 meta=parse_meta(a.meta)))
 
 
-def apply_verdict(db, seq, by, status, final_severity, reason, evidence=""):
-    """Veredicto solo de agente registrado distinto del autor, con
-    historial completo; cambiar un veredicto terminal exige evidencia
-    nueva y otro verificador."""
+def apply_verdict(db, seq, by, status, final_severity, reason,
+                  evidence=""):
+    """Verdict solo finding/claim; reject solo tipos retirables.
+    Autor != verificador con identidad normalizada. Re-verdict
+    terminal (mismo estado incluido si cambia severidad o pisa
+    rejected_by) exige evidencia nueva."""
+    run = require_open_run(db, "verdict/reject")
     if status not in VERDICT_STATUSES:
         raise SystemExit(f"veredicto invalido: {status} "
                          f"(validos: {sorted(VERDICT_STATUSES)})")
@@ -1874,26 +3057,56 @@ def apply_verdict(db, seq, by, status, final_severity, reason, evidence=""):
                          f"(validas: {sorted(FINAL_SEVERITIES)})")
     if not (reason or "").strip() or len(reason.strip()) < 2:
         raise SystemExit("verdict exige --reason real")
-    require_agent(db, by, "verificador")
+    by = canon_agent(db, by, "verificador")
     with write_txn(db):
         e = require_event(db, seq)
-        if by == e["author"]:
+        if e["run_id"] and e["run_id"] != run["run_id"]:
+            raise SystemExit("verdict sobre evento de otro run")
+        is_reject = status == "rejected" and not final_severity
+        if is_reject:
+            if e["type"] not in REJECT_TYPES:
+                raise SystemExit(
+                    f"reject no aplica a {e['type']}: se corrige con"
+                    " supersedes del mismo tipo (un warning/protocol/"
+                    "scope no se borra rechazandolo)")
+        elif e["type"] not in VERDICT_TYPES:
+            raise SystemExit(
+                f"verdict solo sobre finding/claim, no {e['type']}")
+        if norm_agent(by) == norm_agent(e["author"]):
             raise SystemExit(
                 f"verdict prohibido: {by} es el autor del {e['type']} "
                 f"#{seq}; verifica otro agente registrado")
+        if status == "confirmed" and not (evidence or "").strip():
+            raise SystemExit(
+                "verdict confirmed exige --evidence (repro/prueba,"
+                " no solo reason)")
         meta = meta_of(e)
         history = meta.get("verdict_history") or []
         prev = history[-1] if history else None
-        if prev and prev["status"] in ("confirmed", "rejected") \
-                and status != prev["status"]:
-            if not (evidence or "").strip():
+        if prev and prev["status"] in ("confirmed", "rejected"):
+            changes = status != prev["status"] or (
+                final_severity
+                and _norm_word(final_severity)
+                != prev.get("final_severity")) or (
+                status == "rejected"
+                and norm_agent(by) != norm_agent(prev["by"]))
+            if changes and not (evidence or "").strip():
                 raise SystemExit(
-                    "re-verdict sobre veredicto terminal exige --evidence"
-                    " nueva (no se resucita ni se tumba sin prueba)")
-            if by == prev["by"]:
+                    "re-verdict sobre veredicto terminal exige"
+                    " --evidence nueva (tambien para cambiar severidad"
+                    " o re-rechazar)")
+            if status != prev["status"] and \
+                    norm_agent(by) == norm_agent(prev["by"]):
                 raise SystemExit(
-                    "re-verdict terminal exige otro verificador distinto de"
-                    f" {prev['by']}")
+                    "re-verdict terminal exige otro verificador distinto"
+                    f" de {prev['by']}")
+            if status == prev["status"] and not changes:
+                # No-op idempotente: no pisa rejected_by/reason.
+                out_result = {"ok": True, "seq": seq, "verdict": status,
+                              "status": e["status"], "verifier": by,
+                              "final_severity": meta.get("final_severity"),
+                              "verdict_history": history, "noop": True}
+                return out_result
         entry = {"by": by, "status": status,
                  "final_severity": _norm_word(final_severity)
                  if final_severity else None,
@@ -1916,16 +3129,24 @@ def apply_verdict(db, seq, by, status, final_severity, reason, evidence=""):
             "rejected_by=CASE WHEN ?='rejected' THEN ? ELSE NULL END,"
             "reject_reason=CASE WHEN ?='rejected' THEN ? ELSE NULL END"
             " WHERE seq=?",
-            (new_status, json.dumps(meta), status, by, status,
-             reason.strip(), seq))
+            (new_status, json.dumps(meta, allow_nan=False), status, by,
+             status, reason.strip(), seq))
         db.execute(
-            "INSERT INTO verdicts(event_seq,by_agent,status,final_severity,"
-            "reason,evidence,ts) VALUES(?,?,?,?,?,?,?)",
+            "INSERT INTO verdicts(event_seq,by_agent,status,"
+            "final_severity,reason,evidence,ts) VALUES(?,?,?,?,?,?,?)",
             (seq, by, status, entry["final_severity"], reason.strip(),
              evidence or "", entry["at"]))
         if status == "rejected":
-            db.execute("UPDATE deliveries SET ack_at=?,ack_impact='rechazado'"
-                       " WHERE event_seq=? AND ack_at IS NULL", (now(), seq))
+            db.execute("UPDATE deliveries SET ack_at=?,"
+                       "ack_impact='rechazado' WHERE event_seq=?"
+                       " AND ack_at IS NULL", (now(), seq))
+            # Si era superseding, el original resucita: sus entregas
+            # auto-ackeadas como 'superado' vuelven a pendientes.
+            if e["supersedes"]:
+                db.execute(
+                    "UPDATE deliveries SET ack_at=NULL,ack_impact=''"
+                    " WHERE event_seq=? AND ack_impact='superado'",
+                    (e["supersedes"],))
     return {"ok": True, "seq": seq, "verdict": status, "status": new_status,
             "verifier": by, "final_severity": meta.get("final_severity"),
             "verdict_history": history}
@@ -1942,121 +3163,158 @@ def cmd_reject(db, a):
 
 
 def cmd_answer(db, a):
+    require_open_run(db, "answer")
     q = require_event(db, a.seq, "pregunta")
     if q["type"] != "question":
         raise SystemExit(f"pregunta no existe: {a.seq}")
-    out(publish(db, a.author, "note", a.text, severity="important",
+    if q["status"] == "rejected" or q["seq"] in _superseded_seqs(db):
+        raise SystemExit("pregunta rechazada/superada no se responde")
+    author = canon_agent(db, a.author)
+    if norm_agent(author) == norm_agent(q["author"]):
+        raise SystemExit("auto-respuesta no cuenta: responde otro agente")
+    out(publish(db, author, "note", a.text, severity="important",
                 confidence="verified", topics=jlist(q["topics"]),
                 task_id=q["task_id"], recipients=[q["author"]],
                 namespace=q["namespace"], reply_to=a.seq))
 
 
 def expired_tasks(db):
+    run = current_run(db)
+    rid = run["run_id"] if run else None
     return [dict(r) for r in db.execute(
-        "SELECT * FROM tasks WHERE status='running'"
+        "SELECT * FROM tasks WHERE status IN"
+        " ('running','blocked','review')"
         " AND lease_expires_at IS NOT NULL AND lease_expires_at<?"
-        " ORDER BY id", (now(),))]
+        " AND run_id IS ? ORDER BY id".replace(
+            "run_id IS ?", "run_id = ?" if rid else "run_id IS NULL"),
+        (now(), rid) if rid else (now(),))]
 
 
 def cmd_reclaim(db, a):
-    if a.by:
-        require_agent(db, a.by)
+    """Reclaim libera de verdad: sin --by la caducada vuelve a
+    pending sin owner; con --by la reclama si deps done."""
+    require_open_run(db, "reclaim")
+    by = canon_agent(db, a.by) if a.by else None
     expired = expired_tasks(db)
-    claimed, tokens, released = [], {}, 0
+    claimed, tokens, released, freed = [], {}, 0, []
     with write_txn(db):
         for t in expired:
             task = require_task(db, t["id"])
-            if task["status"] != "running" or not task["lease_expires_at"] \
+            if task["status"] not in ("running", "blocked", "review") \
+                    or not task["lease_expires_at"] \
                     or task["lease_expires_at"] >= now():
-                continue  # renovada entre lectura y transaccion
-            if a.by and not deps_done(db, task):
+                continue
+            if by and not deps_done(db, task):
                 token = new_token()
                 released += _release_task_reservations(
                     db, task["owner"], task["id"])
-                db.execute(
-                    "UPDATE tasks SET owner=?,started_at=?,"
-                    "lease_expires_at=?,lease_token=?,evidence='',result=''"
-                    " WHERE id=?",
-                    (a.by, now(), lease_until(), token, task["id"]))
-                claimed.append(task["id"])
-                tokens[task["id"]] = token
-            elif not a.by:
+                cur = db.execute(
+                    "UPDATE tasks SET owner=?,status='running',"
+                    "started_at=?,lease_expires_at=?,lease_token=?"
+                    " WHERE id=? AND lease_token IS ?",
+                    (by, now(), lease_until(), token, task["id"],
+                     task["lease_token"]))
+                if cur.rowcount:
+                    claimed.append(task["id"])
+                    tokens[task["id"]] = token
+            elif not by:
                 released += _release_task_reservations(
                     db, task["owner"], task["id"])
-        if a.by:
+                cur = db.execute(
+                    "UPDATE tasks SET owner=NULL,status='pending',"
+                    "lease_token=NULL,lease_expires_at=NULL"
+                    " WHERE id=? AND lease_token IS ?",
+                    (task["id"], task["lease_token"]))
+                if cur.rowcount:
+                    freed.append(task["id"])
+        if by:
             db.execute("UPDATE agents SET status='active',heartbeat_at=?"
-                       " WHERE name=?", (now(), a.by))
-            _backfill_deliveries(db, only_agent=a.by)
+                       " WHERE name=?", (now(), by))
+            _backfill_deliveries(db, only_agent=by)
     out({"expired": [{"task": t["id"], "owner": t["owner"],
                       "lease_expires_at": t["lease_expires_at"]}
                      for t in expired],
-         "claimed_by": a.by, "claimed": claimed, "lease_tokens": tokens,
-         "released_reservations": released})
+         "claimed_by": by, "claimed": claimed, "freed": freed,
+         "lease_tokens": tokens, "released_reservations": released})
 
 
 def cmd_inbox(db, a):
-    require_agent(db, a.agent)
+    agent = canon_agent(db, a.agent)
+    run = current_run(db)
+    rid = run["run_id"] if run else None
     if a.digest:
         rows = db.execute(
-            "SELECT e.severity, e.seq, e.author, e.summary FROM deliveries d"
-            " JOIN events e ON e.seq=d.event_seq WHERE d.recipient=?"
-            " AND d.ack_at IS NULL ORDER BY d.id", (a.agent,))
+            "SELECT e.severity, e.seq, e.author, e.summary"
+            " FROM deliveries d JOIN events e ON e.seq=d.event_seq"
+            " WHERE d.recipient=? AND d.ack_at IS NULL AND e.run_id=?"
+            " ORDER BY d.id", (agent, rid))
         counts, important = {}, []
         for r in rows:
             counts[r["severity"]] = counts.get(r["severity"], 0) + 1
             if r["severity"] in ("important", "critical"):
-                important.append({"seq": r["seq"], "severity": r["severity"],
-                                  "author": r["author"], "summary": r["summary"]})
-        out({"agent": a.agent, "counts": counts, "important": important})
+                important.append({"seq": r["seq"],
+                                  "severity": r["severity"],
+                                  "author": r["author"],
+                                  "summary": r["summary"]})
+        out({"agent": agent, "counts": counts, "important": important})
         return
     rows = db.execute(
-        "SELECT d.id AS delivery_id, d.event_seq, d.created_at, e.ts, e.author,"
-        " e.type, e.severity, e.confidence, e.summary, e.detail, e.evidence,"
-        " e.topics, e.files, e.task_id FROM deliveries d"
-        " JOIN events e ON e.seq=d.event_seq"
-        " WHERE d.recipient=? AND d.ack_at IS NULL ORDER BY d.id", (a.agent,))
+        "SELECT d.id AS delivery_id, d.event_seq, d.created_at, e.ts,"
+        " e.author, e.type, e.severity, e.confidence, e.summary,"
+        " e.detail, e.evidence, e.topics, e.files, e.task_id"
+        " FROM deliveries d JOIN events e ON e.seq=d.event_seq"
+        " WHERE d.recipient=? AND d.ack_at IS NULL AND e.run_id=?"
+        " ORDER BY d.id", (agent, rid))
     result = []
     for r in rows:
         d = dict(r)
         if d["severity"] in ("important", "critical"):
             d["ack_required"] = True
-            d["ack_command"] = (f"ack {a.agent} {d['event_seq']}"
+            d["ack_command"] = (f"ack {agent} {d['event_seq']}"
                                 " <no-afecta|ajusto|bloqueado>")
         result.append(d)
     out(result)
 
 
 def cmd_ack(db, a):
-    require_agent(db, a.agent)
+    """Ack bloqueado es re-ackeable: bloqueado -> ajusto/no-afecta
+    desbloquea. El resto de ack ya hechos no se reescriben."""
+    require_open_run(db, "ack")
+    agent = canon_agent(db, a.agent)
     if a.impact not in {"no-afecta", "ajusto", "bloqueado"}:
         raise SystemExit("impacto invalido: no-afecta | ajusto | bloqueado")
-    cur = db.execute(
-        "UPDATE deliveries SET ack_at=?,ack_impact=? WHERE recipient=? AND "
-        "event_seq=? AND ack_at IS NULL", (now(), a.impact, a.agent, a.seq))
-    if not cur.rowcount:
-        raise SystemExit(f"sin entrega pendiente de #{a.seq} para {a.agent}")
+    with write_txn(db):
+        cur = db.execute(
+            "UPDATE deliveries SET ack_at=?,ack_impact=?"
+            " WHERE recipient=? AND event_seq=?"
+            " AND (ack_at IS NULL OR ack_impact='bloqueado')",
+            (now(), a.impact, agent, a.seq))
+        if not cur.rowcount:
+            raise SystemExit(
+                f"sin entrega pendiente de #{a.seq} para {agent}")
     out({"ok": True, "acked": cur.rowcount})
 
 
 def cmd_ack_all(db, a):
-    """Ack en masa solo de info por defecto: important/critical se
-    confirman uno a uno o con --include-important explicito."""
-    require_agent(db, a.agent)
+    require_open_run(db, "ack-all")
+    agent = canon_agent(db, a.agent)
     if a.impact not in {"no-afecta", "ajusto", "bloqueado"}:
         raise SystemExit("impacto invalido: no-afecta | ajusto | bloqueado")
+    run = current_run(db)
     severities = ("info", "important", "critical") if a.include_important \
         else ("info",)
     with write_txn(db):
         counts = {r["severity"]: r["c"] for r in db.execute(
             "SELECT e.severity, COUNT(*) c FROM deliveries d"
             " JOIN events e ON e.seq=d.event_seq WHERE d.recipient=?"
-            " AND d.ack_at IS NULL GROUP BY e.severity", (a.agent,))}
+            " AND d.ack_at IS NULL AND e.run_id=? GROUP BY e.severity",
+            (agent, run["run_id"]))}
         cur = db.execute(
-            "UPDATE deliveries SET ack_at=?,ack_impact=? WHERE recipient=?"
-            " AND ack_at IS NULL AND event_seq IN"
-            " (SELECT seq FROM events WHERE severity IN (%s))"
+            "UPDATE deliveries SET ack_at=?,ack_impact=?"
+            " WHERE recipient=? AND ack_at IS NULL AND event_seq IN"
+            " (SELECT seq FROM events WHERE run_id=? AND severity IN (%s))"
             % ",".join("?" * len(severities)),
-            (now(), a.impact, a.agent, *severities))
+            (now(), a.impact, agent, run["run_id"], *severities))
     out({"ok": True, "acked": cur.rowcount,
          "acked_by_severity": {s: counts.get(s, 0) for s in severities},
          "pending_by_severity": {s: counts.get(s, 0)
@@ -2064,22 +3322,25 @@ def cmd_ack_all(db, a):
 
 
 def cmd_reserve(db, a):
-    require_agent(db, a.agent)
+    require_open_run(db, "reserve")
+    agent = canon_agent(db, a.agent)
     if a.task:
         require_task(db, a.task)
     patterns = norm_files(csv(a.files))
     if not patterns:
         raise SystemExit("reserve exige --files con patrones")
     ttl = a.ttl_min if a.ttl_min is not None else RESERVATION_TTL_MINUTES
-    if ttl <= 0:
-        raise SystemExit("--ttl-min debe ser positivo")
+    if not _finite_number(ttl) or ttl <= 0 or ttl > 24 * 60:
+        raise SystemExit("--ttl-min finito entre 0 y 1440 (24h) obligatorio")
     expires = _plus_minutes(ttl)
     with write_txn(db):
         db.execute("DELETE FROM reservations WHERE expires_at IS NOT NULL"
                    " AND expires_at<?", (now(),))
         conflicts = []
         for row in db.execute("SELECT * FROM reservations WHERE owner<>?",
-                              (a.agent,)):
+                              (agent,)):
+            if norm_agent(row["owner"]) == norm_agent(agent):
+                continue
             if any(patterns_overlap(row["pattern"], p) for p in patterns):
                 conflicts.append({"pattern": row["pattern"],
                                   "owner": row["owner"],
@@ -2088,58 +3349,66 @@ def cmd_reserve(db, a):
             raise SystemExit(f"conflicto de reserva: {conflicts}")
         for p in patterns:
             db.execute(
-                "INSERT INTO reservations(pattern,owner,created_at,task_id,"
-                "expires_at) VALUES(?,?,?,?,?)"
+                "INSERT INTO reservations(pattern,owner,created_at,"
+                "task_id,expires_at) VALUES(?,?,?,?,?)"
                 " ON CONFLICT(pattern,owner) DO UPDATE SET"
-                " task_id=excluded.task_id, expires_at=excluded.expires_at",
-                (p, a.agent, now(), a.task, expires))
+                " task_id=excluded.task_id,"
+                " expires_at=excluded.expires_at",
+                (p, agent, now(), a.task, expires))
     out({"ok": True, "reserved": patterns, "task": a.task,
          "expires_at": expires, "ttl_min": ttl})
 
 
 def cmd_release(db, a):
-    require_agent(db, a.agent)
-    if a.task:
-        cur = db.execute("DELETE FROM reservations WHERE owner=? AND task_id=?",
-                         (a.agent, a.task))
-    else:
-        cur = db.execute("DELETE FROM reservations WHERE owner=?", (a.agent,))
+    require_open_run(db, "release")
+    agent = canon_agent(db, a.agent)
+    with write_txn(db):
+        if a.task:
+            cur = db.execute(
+                "DELETE FROM reservations WHERE owner=? AND task_id=?",
+                (agent, a.task))
+        else:
+            cur = db.execute("DELETE FROM reservations WHERE owner=?",
+                             (agent,))
     out({"ok": True, "released": cur.rowcount, "task": a.task})
 
 
 def board_state(db):
     run = current_run(db)
-    version = db.execute(
-        "SELECT COALESCE(MAX(seq),0) v FROM events").fetchone()["v"]
+    rid = run["run_id"] if run else None
     tasks = []
-    for r in db.execute("SELECT * FROM tasks ORDER BY id"):
+    for r in db.execute("SELECT * FROM tasks WHERE run_id=? ORDER BY id",
+                        (rid,)):
         d = dict(r)
-        d.pop("lease_token", None)  # el token solo lo recibe el dueno
+        d.pop("lease_token", None)
         tasks.append(d)
     reservations = [dict(r) for r in db.execute(
         "SELECT * FROM reservations WHERE expires_at IS NULL"
         " OR expires_at>=? ORDER BY owner,pattern", (now(),))]
     return {
-        "version": version,
+        "version": board_version(db),
         "run": dict(run) if run else None,
         "agents": [dict(r) for r in db.execute(
             "SELECT * FROM agents ORDER BY name")],
         "tasks": tasks,
-        "decisions": [dict(r) for r in _current_events(
-            db, "type='decision'")],
-        "open_blockers": [dict(r) for r in db.execute(
-            "SELECT * FROM events WHERE type='blocker'"
-            " ORDER BY seq DESC LIMIT 20")],
+        "decisions": [dict(r) for r in _vigente_events(db, "decision")],
+        "open_blockers": [dict(r) for r in reversed(
+            _vigente_events(db, "blocker")[-20:])],
         "recent_events": [dict(r) for r in _current_events(db)][-30:],
-        "open_questions": [dict(r) for r in _current_events(
-            db, "type='question' AND status<>'rejected' AND NOT EXISTS"
-            " (SELECT 1 FROM events r WHERE r.reply_to=events.seq)")],
+        "open_questions": [dict(r) for r in _vigente_events(db, "question")
+                           if not db.execute(
+                               "SELECT 1 FROM events r WHERE r.reply_to=?"
+                               " AND r.type='note'"
+                               " AND r.status<>'rejected'"
+                               " AND r.author<>?",
+                               (r["seq"], r["author"])).fetchone()],
         "reservations": reservations,
         "unacked": [dict(r) for r in db.execute(
             "SELECT d.recipient, d.event_seq, e.severity, e.summary"
             " FROM deliveries d JOIN events e ON e.seq=d.event_seq"
-            " WHERE d.ack_at IS NULL"
-            " AND e.severity IN ('important','critical') ORDER BY d.id")],
+            " WHERE d.ack_at IS NULL AND e.run_id=?"
+            " AND e.severity IN ('important','critical')"
+            " AND e.status<>'rejected' ORDER BY d.id", (rid,))],
     }
 
 
@@ -2155,7 +3424,10 @@ def _event_view(e):
 
 def findings_view(db):
     confirmed, uncertain, rejected, pending = [], [], [], []
+    superseded = _superseded_seqs(db)
     for e in _current_events(db, "type='finding'"):
+        if e["seq"] in superseded and e["status"] != "rejected":
+            continue  # corregido: manda el superseding, no cuentan 2
         d = _event_view(e)
         if e["status"] == "verified":
             confirmed.append(d)
@@ -2168,10 +3440,11 @@ def findings_view(db):
 
     def score(d):
         m = d["meta"]
-        num = lambda k: m[k] if isinstance(m.get(k), (int, float)) else 0
+        num = lambda k: m[k] if _finite_number(m.get(k)) else 0
         return num("impact") + num("risk") + num("exposure") - num("effort")
     confirmed.sort(key=lambda d: (
-        BUCKET_ORDER.get(str(d["meta"].get("bucket", "")).lower(), 4),
+        BUCKET_ORDER.get(_norm_word(str(d["meta"].get("bucket", "")))
+                         .replace(" ", "-"), 4),
         -score(d), d["seq"]))
     for d in confirmed:
         d["score"] = score(d)
@@ -2180,7 +3453,6 @@ def findings_view(db):
 
 
 def audit_view(db):
-    """Pipeline de auditoria: bruto -> verdict -> prioridad -> retest."""
     fv = findings_view(db)
     total = sum(len(fv[k]) for k in fv)
     decided = len(fv["confirmed"]) + len(fv["rejected"])
@@ -2190,8 +3462,7 @@ def audit_view(db):
         by_severity[sev] = by_severity.get(sev, 0) + 1
         bucket = d["meta"].get("bucket") or "sin-cubo"
         by_bucket[bucket] = by_bucket.get(bucket, 0) + 1
-    retests = [dict(e) for e in _current_events(
-        db, "type='test-result'")]
+    retests = [dict(e) for e in _vigente_events(db, "test-result")]
     return {
         "pipeline": {"brutos": total, "pending": len(fv["pending"]),
                      "uncertain": len(fv["uncertain"]),
@@ -2211,26 +3482,40 @@ def audit_view(db):
 
 
 def research_view(db):
+    superseded = _superseded_seqs(db)
     questions = []
-    for q in _current_events(db, "type='question' AND status<>'rejected'"):
+    for q in _vigente_events(db, "question"):
         d = _event_view(q)
         d["answered"] = bool(db.execute(
-            "SELECT 1 FROM events WHERE reply_to=? AND type='note'",
-            (q["seq"],)).fetchone())
+            "SELECT 1 FROM events WHERE reply_to=? AND type='note'"
+            " AND status<>'rejected' AND author<>?",
+            (q["seq"], q["author"])).fetchone())
         questions.append(d)
     claims = []
     for c in _current_events(db, "type='claim'"):
+        if c["seq"] in superseded and c["status"] != "rejected":
+            continue
         d = _event_view(c)
-        groups, sources = set(), 0
-        for s in db.execute("SELECT * FROM events WHERE type='source'"
-                            " AND reply_to=? AND status<>'rejected'",
-                            (c["seq"],)):
+        groups, primary_groups, seen_urls, sources = set(), set(), set(), 0
+        for src in db.execute(
+                "SELECT * FROM events WHERE type='source' AND reply_to=?"
+                " AND status<>'rejected' ORDER BY seq", (c["seq"],)):
+            if src["seq"] in superseded:
+                continue
+            m = meta_of(src)
+            url = norm_url(m.get("url"))
+            if url and url in seen_urls:
+                continue  # misma URL no es otra raiz
+            seen_urls.add(url)
             sources += 1
-            g = meta_of(s).get("independence_group")
+            g = _norm_word(str(m.get("independence_group") or ""))
             if g:
                 groups.add(g)
+                if m.get("primary") is True:
+                    primary_groups.add(g)
         d["sources"] = sources
         d["independent_sources"] = len(groups)
+        d["primary_sources"] = len(primary_groups)
         d["state"] = ("confirmed" if c["status"] == "verified" else
                       "rejected" if c["status"] == "rejected" else
                       d["meta"].get("verdict") or "pending")
@@ -2238,34 +3523,61 @@ def research_view(db):
     by_state = {}
     for c in claims:
         by_state[c["state"]] = by_state.get(c["state"], 0) + 1
-    protocols = [_event_view(e) for e in _current_events(
-        db, "type='protocol' AND status<>'rejected'")]
+    protocols = [_event_view(e) for e in _vigente_events(db, "protocol")]
+    # Pre-registrado: protocolo vigente anterior al primer claim/source.
+    first_work = min([c["seq"] for c in claims] +
+                     [e["seq"] for e in _vigente_events(db, "source")] +
+                     [q["seq"] for q in questions],
+                     default=None)
+    pre = bool(protocols) and (first_work is None
+                               or protocols[0]["seq"] < first_work)
+    # Enmienda: el protocolo original pre-registrado + enmienda
+    # registrada tambien cuenta como pre-registrado.
+    if protocols and not pre:
+        chain = []
+        cur = protocols[-1]
+        seen = set()
+        while cur and cur.get("supersedes") and cur["seq"] not in seen:
+            seen.add(cur["seq"])
+            row = db.execute("SELECT * FROM events WHERE seq=?",
+                             (cur["supersedes"],)).fetchone()
+            if not row:
+                break
+            chain.append(row)
+            cur = _event_view(row)
+        if chain and (first_work is None
+                      or chain[-1]["seq"] < first_work):
+            pre = True
     return {"questions": questions,
             "questions_answered": sum(1 for q in questions if q["answered"]),
             "questions_total": len(questions),
             "claims": claims, "claims_by_state": by_state,
-            "protocols": protocols, "protocol": bool(protocols)}
+            "protocols": protocols, "protocol": bool(protocols),
+            "protocol_pre_registered": pre}
 
 
 def _superseded_seqs(db):
-    """Seqs superados por un evento vigente (no rechazado)."""
-    return {e["supersedes"] for e in _current_events(
-        db, "supersedes IS NOT NULL AND status<>'rejected'")}
+    run = current_run(db)
+    return _superseded_by_vigente(db, run["run_id"] if run else None)
 
 
 def campaign_view(db):
-    """Registro maestro de campana: estado vigente por URL (el ultimo
-    placement de cada URL manda; el historial queda en los eventos) y
-    canjes por ola. Un warning se resuelve publicando un placement
-    posterior de la misma URL en otro estado (o supersedes)."""
+    """Registro maestro: estado vigente por URL normalizada. Warning
+    solo lo resuelve un placement posterior de la misma URL en otro
+    estado (reject/supersedes ajeno ya no pueden)."""
     superseded = _superseded_seqs(db)
-    latest = {}
+    latest, published_urls = {}, set()
     for e in _current_events(db, "type='placement' AND status<>'rejected'"):
+        d = _event_view(e)
+        url = norm_url(d["meta"].get("url"))
+        if not url:
+            continue
+        if d["meta"].get("status") == "published":
+            published_urls.add(url)
         if e["seq"] in superseded:
             continue
-        d = _event_view(e)
-        url = str(d["meta"].get("url") or "").strip()
-        latest[url] = d  # orden por seq: el ultimo de la URL es el vigente
+        d["meta"]["url"] = url
+        latest[url] = d
     now_dt = datetime.now(timezone.utc)
     placements, by_status, by_channel, by_wave = [], {}, {}, {}
     expired, warnings, without_disclosure = [], [], []
@@ -2274,10 +3586,10 @@ def campaign_view(db):
         status = m.get("status")
         exp_dt = _expiry_dt(m.get("expires")) if m.get("expires") else None
         d["expired"] = bool(exp_dt and exp_dt < now_dt
-                            and status in ("planned", "published", "pending"))
+                            and status in ("planned", "published",
+                                           "pending", "warning"))
         d["warning"] = status == "warning"
-        d["disclosure_ok"] = isinstance(m.get("disclosure"), str) \
-            and bool(m["disclosure"].strip())
+        d["disclosure_ok"] = _clean_text(m.get("disclosure"), 10)
         placements.append(d)
         by_status[status] = by_status.get(status, 0) + 1
         channel = m.get("channel") or "sin-canal"
@@ -2290,9 +3602,6 @@ def campaign_view(db):
             warnings.append(d["seq"])
         if not d["disclosure_ok"]:
             without_disclosure.append(d["seq"])
-    # Canjes: delta suma; count es checkpoint absoluto (manda el ultimo
-    # observado y la diferencia positiva se atribuye a su ola). Un count
-    # menor que el total previo se marca regresion, no se disimula.
     redemptions, by_wave_red, regressions = [], {}, []
     total = 0
     for e in _current_events(db, "type='redemption' AND status<>'rejected'"):
@@ -2301,17 +3610,29 @@ def campaign_view(db):
         d = _event_view(e)
         m = d["meta"]
         wave = str(m["wave"]) if isinstance(m.get("wave"), int) else "sin-ola"
-        if isinstance(m.get("delta"), int):
+        if isinstance(m.get("delta"), int) \
+                and not isinstance(m.get("delta"), bool):
             gained = m["delta"]
             total += gained
-        elif isinstance(m.get("count"), int):
+        elif isinstance(m.get("count"), int) \
+                and not isinstance(m.get("count"), bool):
             gained = m["count"] - total
             if gained < 0:
                 regressions.append(d["seq"])
+                # Reconciliar by_wave con el total: la regresion se
+                # descuenta de su ola (puede quedar negativa: es la
+                # senal de medicion contradictoria, no se disimula).
+                by_wave_red[wave] = by_wave_red.get(wave, 0) + gained
                 gained = 0
+            else:
+                by_wave_red[wave] = by_wave_red.get(wave, 0) + gained
             total = m["count"]
+            d["gained"] = gained
+            d["running_total"] = total
+            redemptions.append(d)
+            continue
         else:
-            continue  # legado sin count/delta: no suma ni se inventa
+            continue
         by_wave_red[wave] = by_wave_red.get(wave, 0) + gained
         d["gained"] = gained
         d["running_total"] = total
@@ -2322,6 +3643,7 @@ def campaign_view(db):
             "placements_by_wave": by_wave,
             "expired": expired, "warnings": warnings,
             "without_disclosure": without_disclosure,
+            "published_ever": bool(published_urls),
             "redemptions": redemptions,
             "redemptions_total": total,
             "redemptions_by_wave": by_wave_red,
@@ -2329,64 +3651,105 @@ def campaign_view(db):
 
 
 def security_view(db):
-    """Modo seguridad: alcance, findings, PoC independientes y estado de
-    divulgacion. Un finding confirmado sin PoC reproducida por OTRO
-    agente no cuenta como demostrado."""
-    superseded = _superseded_seqs(db)
-    scopes = [_event_view(e) for e in _current_events(
-        db, "type='security-scope' AND status<>'rejected'")
-        if e["seq"] not in superseded]
+    """Alcance previo, PoC independiente y divulgacion que cubre
+    cada confirmado despues de su verdict/PoC (una generica previa
+    no cubre confirmados posteriores). No-finding exige cobertura
+    declarada en disclosure o informe final."""
+    scopes = [_event_view(e) for e in _vigente_events(db, "security-scope")]
     fv = findings_view(db)
-    pocs = [_event_view(e) for e in _current_events(
-        db, "type='poc' AND status<>'rejected'")
-        if e["seq"] not in superseded]
+    pocs = [_event_view(e) for e in _vigente_events(db, "poc")]
     confirmed = fv["confirmed"]
-    poc_ok, poc_missing = [], []
+    poc_ok, poc_missing, poc_seq = [], [], {}
     for f in confirmed:
-        ok = any(p["reply_to"] == f["seq"] and p["author"] != f["author"]
-                 and p["meta"].get("result") == "reproduced"
-                 and p["meta"].get("safe_poc") is True for p in pocs)
-        (poc_ok if ok else poc_missing).append(f["seq"])
-    disclosures = [_event_view(e) for e in _current_events(
-        db, "type='disclosure' AND status<>'rejected'")
-        if e["seq"] not in superseded]
+        ok = [p for p in pocs
+              if p["reply_to"] == f["seq"]
+              and norm_agent(p["author"]) != norm_agent(f["author"])
+              and p["meta"].get("result") == "reproduced"
+              and p["meta"].get("safe_poc") is True]
+        if ok:
+            poc_ok.append(f["seq"])
+            poc_seq[f["seq"]] = ok[-1]["seq"]
+        else:
+            poc_missing.append(f["seq"])
+    disclosures = [_event_view(e) for e in _vigente_events(db, "disclosure")]
+    # Cobertura por confirmado: disclosure done posterior al PoC (o
+    # al verdict) que lo enlaza (reply_to/findings) o, sin enlace,
+    # posterior a TODOS los confirmados que pretende cubrir.
+    covered = set()
+    for d in disclosures:
+        if d["meta"].get("status") not in DISCLOSURE_DONE \
+                or d["meta"].get("status") == "no-finding":
+            continue
+        linked = set(d["meta"].get("findings") or [])
+        if d.get("reply_to"):
+            linked.add(d["reply_to"])
+        for f in confirmed:
+            threshold = poc_seq.get(f["seq"], f["seq"])
+            if d["seq"] <= threshold:
+                continue
+            if linked and f["seq"] not in linked:
+                continue
+            covered.add(f["seq"])
+    disclosure_done = bool(confirmed) and \
+        all(f["seq"] in covered for f in confirmed)
     latest = disclosures[-1] if disclosures else None
+    if not confirmed:
+        disclosure_done = bool(latest) and latest["meta"].get(
+            "status") == "no-finding"
+    coverage = any(_clean_text(d["meta"].get("coverage"), 10)
+                   for d in disclosures)
+    if not coverage:
+        run = current_run(db)
+        fr = _valid_final_report(db, run) if run else None
+        if fr and _clean_text(meta_of(fr).get("coverage"), 10):
+            coverage = True
+    first_finding = min([f["seq"] for f in
+                         fv["confirmed"] + fv["pending"]
+                         + fv["uncertain"]], default=None)
+    all_scopes = [e for e in _current_events(
+        db, "type='security-scope' AND status<>'rejected'")]
+    scope_before = bool(all_scopes) and (first_finding is None
+                                         or all_scopes[0]["seq"]
+                                         < first_finding)
     return {"scopes": scopes, "scope": bool(scopes),
+            "scope_before_findings": scope_before,
             "confirmed": [f["seq"] for f in confirmed],
             "pending": [f["seq"] for f in fv["pending"]],
             "uncertain": [f["seq"] for f in fv["uncertain"]],
             "pocs": pocs, "poc_ok": poc_ok, "poc_missing": poc_missing,
             "disclosures": disclosures,
+            "disclosure_covered": sorted(covered),
             "disclosure_status": (latest["meta"].get("status")
                                   if latest else None),
-            "disclosure_done": bool(latest) and latest["meta"].get(
-                "status") in DISCLOSURE_DONE,
-            "cves": sorted({d["meta"]["cve"].upper() for d in disclosures
+            "disclosure_done": disclosure_done,
+            "coverage_declared": coverage,
+            "cves": sorted({str(d["meta"]["cve"]).strip().upper()
+                            for d in disclosures
                             if d["meta"].get("cve")})}
 
 
 def attempts_view(db):
-    measurements = [_event_view(e) for e in _current_events(
-        db, "type='measurement'")]
-    attempts = [_event_view(e) for e in _current_events(db, "type='attempt'")]
+    measurements = [_event_view(e)
+                    for e in _vigente_events(db, "measurement")]
+    attempts = [_event_view(e) for e in _vigente_events(db, "attempt")]
     deltas = []
     metrics = sorted({m["meta"].get("metric") for m in measurements},
                      key=str)
     for metric in metrics:
         ms = [m for m in measurements if m["meta"].get("metric") == metric]
-        base = next((m for m in ms if m["meta"].get("phase") == "baseline"),
-                    None)
-        if not base:
+        bases = [m for m in ms if m["meta"].get("phase") == "baseline"
+                 and _finite_number(m["meta"].get("value"))]
+        if not bases:
             continue
-        bv = base["meta"]["value"]
-        aa = next((m for m in ms if m["meta"].get("phase") == "aa"), None)
+        bv = sum(m["meta"]["value"] for m in bases) / len(bases)
         dispersion = None
-        for m in (aa, base):
-            if m and isinstance(m["meta"].get("dispersion"), (int, float)):
+        for m in ms:
+            if _finite_number(m["meta"].get("dispersion")):
                 dispersion = m["meta"]["dispersion"]
                 break
         for m in ms:
-            if m["meta"].get("phase") != "after":
+            if m["meta"].get("phase") != "after" \
+                    or not _finite_number(m["meta"].get("value")):
                 continue
             v = m["meta"]["value"]
             delta = v - bv
@@ -2399,14 +3762,14 @@ def attempts_view(db):
                 "dispersion": dispersion,
                 "exceeds_dispersion": (abs(delta) > dispersion
                                        if dispersion is not None else None),
-                "baseline_seq": base["seq"], "after_seq": m["seq"]})
+                "baseline_seq": bases[0]["seq"], "after_seq": m["seq"]})
     return {"measurements": measurements, "attempts": attempts,
             "deltas": deltas}
 
 
 def zones_view(db):
     latest = {}
-    for e in _current_events(db, "type='parity-result'"):
+    for e in _vigente_events(db, "parity-result"):
         d = _event_view(e)
         latest[d["meta"].get("zone")] = d
     zones = []
@@ -2551,7 +3914,7 @@ def cmd_snapshot(db, a):
                 lines.append(f"- alcance #{sc['seq']}: {m.get('target')}"
                              f" {m.get('version')} lab={m.get('lab')}"
                              f" contacto={m.get('disclosure_contact')}")
-        print("\n".join(lines))
+        _emit("\n".join(lines))
         return
     st = board_state(db)
     if a.json:
@@ -2622,63 +3985,90 @@ def cmd_snapshot(db, a):
                 seqs = [u["event_seq"] for u in st["unacked"]
                         if u["recipient"] == name]
                 lines.append(f"- {name}: {n} avisos {seqs}")
-    print("\n".join(lines))
+    _emit("\n".join(lines))
 
 
 def cmd_context(db, a):
+    """Contexto sin fugas: namespace normalizado (sin namespace solo
+    eventos globales; con namespace, globales + ese), destinatarios
+    explicitos solo para ellos (tambien tras ack), decisiones solo
+    si afectan o son globales."""
     st = board_state(db)
-    agent = require_agent(db, a.agent)
+    agent_row = require_agent(db, a.agent)
+    agent = agent_row["name"]
     task = None
     if a.task:
         task = dict(require_task(db, a.task))
-    topics = jlist(agent["topics"])
-    files = jlist(agent["files"])
+    topics = jlist(agent_row["topics"])
+    files = jlist(agent_row["files"])
     if task:
         files += jlist(task["files"])
-    superseded = {r[0] for r in db.execute(
-        "SELECT supersedes FROM events WHERE supersedes IS NOT NULL")}
-    ns_key = a.namespace or ""
+    superseded = _superseded_seqs(db)
+    ns_key = norm_topic(a.namespace) if a.namespace else ""
     since = 0
     if a.delta:
         row = db.execute(
-            "SELECT last_seen_seq FROM agent_seen WHERE agent=? AND namespace=?",
-            (a.agent, ns_key)).fetchone()
+            "SELECT last_seen_seq FROM agent_seen WHERE agent=?"
+            " AND namespace=?", (agent, ns_key)).fetchone()
         since = row[0] if row else 0
+    delivered_seqs = {r[0] for r in db.execute(
+        "SELECT event_seq FROM deliveries WHERE recipient=?", (agent,))}
     relevant_events = []
     for e in _current_events(db):
         if e["seq"] in superseded or e["status"] == "rejected":
             continue
         if e["seq"] <= since:
             continue
-        if a.namespace and e["namespace"] not in (None, a.namespace):
+        e_ns = norm_topic(e["namespace"] or "")
+        if ns_key:
+            if e_ns not in ("", ns_key):
+                continue
+        elif e_ns:
+            continue  # sin --namespace no se filtra otro namespace
+        routing = (meta_of(e).get("_board") or {})
+        explicit = routing.get("recipients") \
+            if isinstance(routing, dict) else None
+        if explicit is not None:
+            if agent not in explicit and e["seq"] not in delivered_seqs:
+                continue
+            relevant_events.append(dict(e))
             continue
-        if (e["type"] in {"decision", "interface-change"}
-                or match_any(topics, jlist(e["topics"]), "topic")
+        if e["seq"] in delivered_seqs:
+            relevant_events.append(dict(e))
+            continue
+        if (match_any(topics, jlist(e["topics"]), "topic")
                 or any(patterns_overlap(p, f) if _has_glob(f)
                        else pattern_match(p, f)
                        for p in files for f in jlist(e["files"]))
-                or (task and e["task_id"] == task["id"])):
+                or (task and e["task_id"] == task["id"])
+                or (e["type"] in {"decision", "interface-change"}
+                    and not jlist(e["topics"]) and not jlist(e["files"]))):
             relevant_events.append(dict(e))
+    run = current_run(db)
     inbox = [dict(r) for r in db.execute(
-        "SELECT d.event_seq, e.severity, e.summary, e.author FROM deliveries d"
-        " JOIN events e ON e.seq=d.event_seq WHERE d.recipient=? AND d.ack_at IS NULL"
-        " ORDER BY d.id", (a.agent,))]
-    lines = [f"# Contexto para {a.agent} (pizarra version {st['version']})", ""]
+        "SELECT d.event_seq, e.severity, e.summary, e.author"
+        " FROM deliveries d JOIN events e ON e.seq=d.event_seq"
+        " WHERE d.recipient=? AND d.ack_at IS NULL AND e.run_id=?"
+        " ORDER BY d.id", (agent, run["run_id"] if run else None))]
+    lines = [f"# Contexto para {agent} (pizarra version {st['version']})", ""]
     if st["run"]:
         lines += [f"Objetivo: {st['run']['objective']}",
                   f"Modo: {st['run'].get('mode') or '-'} /"
                   f" {st['run'].get('level') or '-'}",
                   f"Aceptacion: {st['run']['acceptance'] or '-'}", ""]
     if task:
-        lines += [f"Tu tarea {task['id']}: {task['title']}", task["detail"] or "",
+        lines += [f"Tu tarea {task['id']}: {task['title']}",
+                  task["detail"] or "",
                   f"Archivos en tu zona: {task['files']}"]
-        if task["owner"] == a.agent and task["status"] == "running" \
+        if norm_agent(task["owner"] or "") == norm_agent(agent) \
+                and task["status"] in ("running", "blocked", "review") \
                 and task.get("lease_token"):
             lines.append(f"Tu lease token (fencing) para {task['id']}:"
                          f" {task['lease_token']}"
                          f" (caduca {task['lease_expires_at']})")
         lines.append("")
-    own_res = [r for r in st["reservations"] if r["owner"] == a.agent]
+    own_res = [r for r in st["reservations"]
+               if norm_agent(r["owner"]) == norm_agent(agent)]
     if own_res:
         lines.append("## Tus reservas")
         for r in own_res:
@@ -2688,7 +4078,8 @@ def cmd_context(db, a):
         mp = os.path.expanduser(st["run"]["memory_path"])
         if os.path.exists(mp):
             mem = open(mp, encoding="utf-8").read()[-4000:]
-            lines += ["## Memoria del proyecto (trabajos anteriores)", mem, ""]
+            lines += ["## Memoria del proyecto (trabajos anteriores)",
+                      mem, ""]
     if len(relevant_events) > 20:
         if a.delta:
             lines.append(f"(delta recortado a los primeros 20 de "
@@ -2707,55 +4098,80 @@ def cmd_context(db, a):
             line += f" | detalle: {e['detail']}"
         meta = public_meta(e)
         if meta:
-            line += " | meta: " + json.dumps(meta, ensure_ascii=False)
+            line += " | meta: " + json.dumps(
+                meta, ensure_ascii=False, allow_nan=False,
+                default=str)
         lines.append(line)
     lines += ["", "## Tu buzon sin confirmar"]
     for i in inbox:
-        lines.append(f"- #{i['event_seq']} [{i['severity']}] {i['author']}: {i['summary']}")
+        lines.append(f"- #{i['event_seq']} [{i['severity']}]"
+                     f" {i['author']}: {i['summary']}")
     imp = [i for i in inbox if i["severity"] in ("important", "critical")]
     if imp:
         lines += ["", "OBLIGATORIO antes de seguir trabajando: confirma"
                   " cada important/critical con ack (no-afecta|ajusto|"
                   "bloqueado). Sin ack, el cierre success queda bloqueado:"]
         for i in imp:
-            lines.append(f"- ack {a.agent} {i['event_seq']} <impacto>")
-    print("\n".join(lines))
-    if a.delta and relevant_events:
-        db.execute(
-            "INSERT INTO agent_seen(agent,namespace,last_seen_seq)"
-            " VALUES(?,?,?) ON CONFLICT(agent,namespace) DO UPDATE SET"
-            " last_seen_seq=MAX(last_seen_seq, excluded.last_seen_seq)",
-            (a.agent, ns_key, relevant_events[-1]["seq"]))
-        db.execute(
-            "UPDATE agents SET last_seen_seq=MAX(last_seen_seq,?)"
-            " WHERE name=? AND ?=''",
-            (relevant_events[-1]["seq"], a.agent, ns_key))
+            lines.append(f"- ack {agent} {i['event_seq']} <impacto>")
+    _emit("\n".join(lines))
+    if a.delta and relevant_events and run and not run["finished_at"]:
+        with write_txn(db):
+            db.execute(
+                "INSERT INTO agent_seen(agent,namespace,last_seen_seq)"
+                " VALUES(?,?,?) ON CONFLICT(agent,namespace) DO UPDATE SET"
+                " last_seen_seq=MAX(last_seen_seq, excluded.last_seen_seq)",
+                (agent, ns_key, relevant_events[-1]["seq"]))
+            db.execute(
+                "UPDATE agents SET last_seen_seq=MAX(last_seen_seq,?)"
+                " WHERE name=? AND ?=''",
+                (relevant_events[-1]["seq"], agent, ns_key))
 
 
 def cmd_watch(db, a):
+    _valid_seconds(a.seconds)
+    run = current_run(db)
+    rid = run["run_id"] if run else None
     last = a.since
     deadline = time.time() + a.seconds if a.seconds else None
     while True:
-        q = "SELECT * FROM events WHERE seq>?"
+        q = "SELECT * FROM events WHERE seq>? AND run_id=?"
+        params = [last, rid]
         if a.important_only:
             q += " AND severity IN ('important','critical')"
-        for r in db.execute(q + " ORDER BY seq", (last,)):
+        for r in db.execute(q + " ORDER BY seq", params):
             d = dict(r)
             d["meta"] = public_meta(r)
             d["delivered_to"] = [x["recipient"] for x in db.execute(
                 "SELECT recipient FROM deliveries WHERE event_seq=?",
                 (r["seq"],))]
-            print(json.dumps(d, ensure_ascii=False), flush=True)
+            _emit(json.dumps(d, ensure_ascii=False, allow_nan=False))
             last = r["seq"]
         if deadline and time.time() >= deadline:
             return
+        if deadline is None and a.seconds == 0:
+            # watch sin --seconds: streaming hasta que lo maten;
+            # en run_argv/batch esta bloqueado.
+            pass
         time.sleep(0.05)
 
 
 def stuck_actions(db):
+    """Atascados del run vigente: repeticiones recientes de agente
+    activo con tarea viva, sin heartbeat, muchos eventos sin cerrar,
+    done con tareas vivas. Sin ruido historico eterno."""
     actions = []
+    run = current_run(db)
+    rid = run["run_id"] if run else None
+    active = {norm_agent(r[0]) for r in db.execute(
+        "SELECT name FROM agents WHERE status='active'")}
+    max_seq = db.execute("SELECT COALESCE(MAX(seq),0) FROM events"
+                         " WHERE run_id=?", (rid,)).fetchone()[0]
     groups = {}
-    for e in db.execute("SELECT seq,author,summary FROM events ORDER BY seq"):
+    for e in _current_events(db):
+        if norm_agent(e["author"]) not in active:
+            continue  # done/planned: ruido historico, no atasco
+        if e["seq"] < max_seq - 100:
+            continue
         key = (e["author"], _norm_summary(e["summary"]))
         if key[1]:
             groups.setdefault(key, []).append(e)
@@ -2768,21 +4184,26 @@ def stuck_actions(db):
     cutoff = (datetime.now(timezone.utc)
               - timedelta(minutes=10)).isoformat(timespec="milliseconds")
     for t in db.execute(
-            "SELECT t.id,t.owner,ag.heartbeat_at FROM tasks t"
+            "SELECT t.id,t.owner,ag.heartbeat_at,ag.status FROM tasks t"
             " LEFT JOIN agents ag ON ag.name=t.owner"
-            " WHERE t.status='running' ORDER BY t.id"):
-        if t["owner"] and (not t["heartbeat_at"]
-                           or t["heartbeat_at"] < cutoff):
+            " WHERE t.run_id=? AND t.status IN"
+            " ('running','blocked','review') ORDER BY t.id", (rid,)):
+        if t["owner"] and t["status"] == "done":
+            actions.append({"action": "agent-done-con-running",
+                            "task": t["id"], "agent": t["owner"]})
+        elif t["owner"] and (not t["heartbeat_at"]
+                             or t["heartbeat_at"] < cutoff):
             actions.append({"action": "stuck-no-heartbeat",
                             "task": t["id"], "agent": t["owner"],
                             "heartbeat_at": t["heartbeat_at"]})
     for r in db.execute(
             "SELECT e.author, COUNT(*) c FROM events e"
-            " WHERE EXISTS (SELECT 1 FROM tasks t WHERE t.owner=e.author"
+            " WHERE e.run_id=? AND EXISTS (SELECT 1 FROM tasks t"
+            "  WHERE t.owner=e.author AND t.run_id=e.run_id"
             "  AND t.status='running')"
             " AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.owner=e.author"
-            "  AND t.status IN ('done','review'))"
-            " GROUP BY e.author HAVING c>=20 ORDER BY e.author"):
+            "  AND t.run_id=e.run_id AND t.status IN ('done','review'))"
+            " GROUP BY e.author HAVING c>=20 ORDER BY e.author", (rid,)):
         actions.append({"action": "stuck-many-events", "agent": r["author"],
                         "events": r["c"]})
     return actions
@@ -2791,11 +4212,11 @@ def stuck_actions(db):
 def cmd_next_actions(db, a):
     actions = []
     run = current_run(db)
+    rid = run["run_id"] if run else None
     if not run or not run["mode"]:
         actions.append({"action": "modo-sin-registrar",
                         "detail": "init --mode o mode-change"})
-    elif run["mode"] == "crear" and _current_events(
-            db, "type='phase0' AND status<>'rejected'").fetchone() is None:
+    elif run["mode"] == "crear" and not _vigente_events(db, "phase0"):
         actions.append({"action": "phase0-pendiente",
                         "detail": "modo crear sin phase0: no se reclama ni"
                                   " se cierra"})
@@ -2808,7 +4229,7 @@ def cmd_next_actions(db, a):
                             "detail": "parada dura de ese canal: no publicar"
                                       " mas ahi hasta resolver y registrar"
                                       " el nuevo estado de la misma URL"})
-        elif p["expired"]:
+        if p["expired"]:
             actions.append({"action": "placement-caducado", "seq": p["seq"],
                             "url": p["meta"].get("url"),
                             "channel": p["meta"].get("channel"),
@@ -2816,18 +4237,23 @@ def cmd_next_actions(db, a):
                             "detail": "renovar si sigue rindiendo y las"
                                       " reglas vigentes lo permiten, o"
                                       " retirar/actualizar el registro"})
+    for seq in cv["count_regressions"]:
+        actions.append({"action": "redemption-regresion", "seq": seq,
+                        "detail": "count menor que el total previo:"
+                                  " reconciliar medicion (supersedes"
+                                  " del redemption erroneo) antes de"
+                                  " cerrar success"})
     if run and run["mode"] == "campana" and not cv["placements"]:
         actions.append({"action": "campana-sin-placements",
                         "detail": "modo campana sin registro maestro: cada"
                                   " placement entra como evento placement"
                                   " con disclosure al publicar"})
     if run and run["mode"] == "investigar" and run["level"] == "profundo" \
-            and _current_events(db, "type='protocol'"
-                                " AND status<>'rejected'").fetchone() is None:
+            and not research_view(db)["protocol_pre_registered"]:
         actions.append({"action": "protocol-pendiente",
                         "detail": "investigar profundo sin protocolo"
-                                  " pre-registrado (question/threshold/"
-                                  "decision): registrar antes de buscar"})
+                                  " completo pre-registrado antes de"
+                                  " claim/source"})
     if run and run["mode"] == "seguridad":
         sv = security_view(db)
         if not sv["scope"]:
@@ -2843,12 +4269,37 @@ def cmd_next_actions(db, a):
                                       " reproducida por otro agente"})
         if sv["scope"] and not sv["disclosure_done"]:
             actions.append({"action": "divulgacion-pendiente",
-                            "detail": "falta disclosure sent/acknowledged/"
-                                      "cve-assigned/published, o no-finding"
-                                      " si la busqueda fue negativa"})
-    for t in db.execute("SELECT * FROM tasks WHERE status='review' ORDER BY id"):
-        actions.append({"action": "review", "task": t["id"],
-                        "owner": t["owner"], "namespace": t["namespace"]})
+                            "detail": "falta disclosure que cubra cada"
+                                      " confirmado tras su PoC, o"
+                                      " no-finding con cobertura"})
+    tasks = [dict(t) for t in db.execute(
+        "SELECT * FROM tasks WHERE run_id=? ORDER BY id", (rid,))]
+    by_id = {t["id"]: t for t in tasks}
+    for t in tasks:
+        if t["status"] == "review":
+            actions.append({"action": "review", "task": t["id"],
+                            "owner": t["owner"],
+                            "namespace": t["namespace"]})
+        elif t["status"] == "blocked":
+            actions.append({"action": "unblock", "task": t["id"],
+                            "owner": t["owner"]})
+        elif t["status"] == "pending":
+            deps = jlist(t["depends_on"])
+            failed = [d for d in deps
+                      if by_id.get(d, {}).get("status") == "failed"]
+            if failed:
+                actions.append({"action": "dep-failed", "task": t["id"],
+                                "depends_on_failed": failed,
+                                "detail": "dependencia failed: resolverla"
+                                          " (pending via task-status) o"
+                                          " redefinir la tarea con --by"})
+            elif all(by_id.get(d, {}).get("status") == "done"
+                     for d in deps):
+                actions.append({"action": "claim-pending", "task": t["id"],
+                                "title": t["title"]})
+        elif t["status"] == "failed":
+            actions.append({"action": "failed-sin-resolver",
+                            "task": t["id"], "owner": t["owner"]})
     for t in expired_tasks(db):
         actions.append({"action": "reclaim-expired", "task": t["id"],
                         "owner": t["owner"],
@@ -2857,20 +4308,20 @@ def cmd_next_actions(db, a):
     for q in st["open_questions"]:
         actions.append({"action": "answer-question", "seq": q["seq"],
                         "author": q["author"], "summary": q["summary"]})
-    for t in db.execute("SELECT * FROM tasks WHERE status='blocked' ORDER BY id"):
-        actions.append({"action": "unblock", "task": t["id"],
-                        "owner": t["owner"]})
     cutoff = (datetime.now(timezone.utc)
               - timedelta(minutes=10)).isoformat(timespec="milliseconds")
     for r in db.execute(
             "SELECT d.recipient, d.event_seq, d.created_at, e.summary"
             " FROM deliveries d JOIN events e ON e.seq=d.event_seq"
-            " WHERE d.ack_at IS NULL AND e.severity IN ('important','critical')"
-            " AND d.created_at<? ORDER BY d.id", (cutoff,)):
+            " WHERE d.ack_at IS NULL AND e.run_id=?"
+            " AND e.severity IN ('important','critical')"
+            " AND d.created_at<? ORDER BY d.id", (rid, cutoff)):
         actions.append({"action": "ack-overdue", "agent": r["recipient"],
                         "seq": r["event_seq"], "since": r["created_at"],
                         "summary": r["summary"]})
     for e in _current_events(db, "type='finding' AND status='proposed'"):
+        if e["seq"] in _superseded_seqs(db):
+            continue
         if not meta_of(e).get("verdict"):
             actions.append({"action": "finding-sin-verdict", "seq": e["seq"],
                             "author": e["author"], "summary": e["summary"],
@@ -2879,20 +4330,19 @@ def cmd_next_actions(db, a):
             actions.append({"action": "finding-uncertain", "seq": e["seq"],
                             "author": e["author"], "summary": e["summary"]})
     for c in research_view(db)["claims"]:
-        if c["state"] not in ("rejected",) and c["independent_sources"] < 2:
+        if c["state"] not in ("rejected",) and \
+                c["independent_sources"] < 2:
             actions.append({"action": "claim-fuentes-insuficientes",
                             "seq": c["seq"], "summary": c["summary"],
                             "independent_sources": c["independent_sources"]})
-    experiments = set()
-    for e in db.execute("SELECT * FROM events WHERE type='experiment'"):
-        if e["reply_to"]:
-            experiments.add(e["reply_to"])
-    for e in _current_events(db, "type='hypothesis' AND status<>'rejected'"):
+    experiments = {e["reply_to"] for e in _vigente_events(db, "experiment")
+                   if e["reply_to"]}
+    for e in _vigente_events(db, "hypothesis"):
         if e["seq"] not in experiments:
             actions.append({"action": "hypothesis-sin-experiment",
                             "seq": e["seq"], "summary": e["summary"]})
     phases = {}
-    for e in _current_events(db, "type='measurement'"):
+    for e in _vigente_events(db, "measurement"):
         m = meta_of(e)
         phases.setdefault(m.get("metric"), set()).add(m.get("phase"))
     for metric, ph in sorted(phases.items(), key=lambda kv: str(kv[0])):
@@ -2905,34 +4355,27 @@ def cmd_next_actions(db, a):
                             "zone": z["zone"], "green": z["green"],
                             "old_remaining": z["old_remaining"]})
     if run and run["mode"] == "refactorizar":
-        for t in db.execute(
-                "SELECT * FROM tasks WHERE status NOT IN ('done','failed')"
-                " ORDER BY id"):
-            if not meta_of(t).get("zone") and \
-                    not meta_of(t).get("parity_exempt"):
+        for t in tasks:
+            if t["status"] not in ("done", "failed") and \
+                    not meta_of(t).get("zone") and \
+                    not _parity_exempt_reason(t):
                 actions.append({"action": "tarea-sin-zona-paridad",
                                 "task": t["id"]})
-    approvals = [meta_of(e) for e in _current_events(db, "type='approval'")]
-    for e in _current_events(db, "type='approval-request'"):
+    approvals = [meta_of(e) for e in _vigente_events(db, "approval")]
+    for e in _vigente_events(db, "approval-request"):
         scope = meta_of(e).get("scope")
         if not any(ap.get("scope") == scope for ap in approvals):
             actions.append({"action": "approval-pendiente", "seq": e["seq"],
                             "scope": scope, "summary": e["summary"]})
-    for e in _current_events(db, "type='approval'"):
-        exp = str(meta_of(e).get("expires") or "")
-        try:
-            exp_dt = datetime.fromisoformat(exp.replace("Z", "+00:00"))
-            if exp_dt.tzinfo is None:
-                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
-            expired = exp_dt < datetime.now(timezone.utc)
-        except ValueError:
-            expired = bool(exp) and exp < now()[:10]
-        if expired:
+    for e in _vigente_events(db, "approval"):
+        exp = meta_of(e).get("expires")
+        exp_dt = _expiry_dt(exp)
+        if exp_dt is None or exp_dt < datetime.now(timezone.utc):
             actions.append({"action": "approval-caducada", "seq": e["seq"],
                             "scope": meta_of(e).get("scope"),
                             "expires": exp})
     incidents = {}
-    for e in _current_events(db, "type='incident'"):
+    for e in _vigente_events(db, "incident"):
         m = meta_of(e)
         key = m.get("incident_id") or m.get("id") or e["summary"]
         incidents[key] = (e, m)
@@ -2941,32 +4384,37 @@ def cmd_next_actions(db, a):
             actions.append({"action": "incident-sin-mitigar", "seq": e["seq"],
                             "incident": key, "summary": e["summary"],
                             "since": e["ts"]})
-    for t in db.execute("SELECT * FROM tasks WHERE reopens>=2"
-                        " AND status NOT IN ('done','failed') ORDER BY id"):
-        actions.append({"action": "tarea-reabierta", "task": t["id"],
-                        "reopens": t["reopens"], "owner": t["owner"]})
+    for t in tasks:
+        if t["reopens"] >= 2 and t["status"] not in ("done", "failed"):
+            actions.append({"action": "tarea-reabierta", "task": t["id"],
+                            "reopens": t["reopens"], "owner": t["owner"]})
     for r in db.execute(
             "SELECT * FROM reservations WHERE expires_at IS NOT NULL"
             " AND expires_at<? ORDER BY owner", (now(),)):
         actions.append({"action": "reserva-caducada", "pattern": r["pattern"],
                         "owner": r["owner"], "expires_at": r["expires_at"]})
     undelivered = db.execute(
-        "SELECT COUNT(*) c FROM events e WHERE"
-        " e.severity IN ('important','critical')"
+        "SELECT COUNT(*) c FROM events e WHERE e.run_id=?"
+        " AND e.severity IN ('important','critical')"
         " AND e.status<>'rejected' AND NOT EXISTS"
-        " (SELECT 1 FROM deliveries d WHERE d.event_seq=e.seq)"
-    ).fetchone()["c"]
+        " (SELECT 1 FROM deliveries d WHERE d.event_seq=e.seq)",
+        (rid,)).fetchone()["c"]
     if undelivered:
         actions.append({"action": "important-sin-entregar",
                         "events": undelivered})
-    usage_n = db.execute("SELECT COUNT(*) c FROM usage").fetchone()["c"]
-    n_events = db.execute("SELECT COUNT(*) c FROM events").fetchone()["c"]
-    if not usage_n and n_events:
-        actions.append({"action": "coste-sin-registrar",
-                        "detail": "usage vacio: el coste real es desconocido"
-                                  " (null), registra con cost"})
-    n_tasks = db.execute("SELECT COUNT(*) c FROM tasks").fetchone()["c"]
-    n_del = db.execute("SELECT COUNT(*) c FROM deliveries").fetchone()["c"]
+    if run and not _cost_known(db, run):
+        n_events = db.execute(
+            "SELECT COUNT(*) c FROM events WHERE run_id=?",
+            (rid,)).fetchone()["c"]
+        if n_events:
+            actions.append({"action": "coste-sin-registrar",
+                            "detail": "usage del run vacio/cero: el coste"
+                                      " real es desconocido (null),"
+                                      " registra con cost"})
+    n_tasks = len(tasks)
+    n_del = db.execute(
+        "SELECT COUNT(*) c FROM deliveries d JOIN events e"
+        " ON e.seq=d.event_seq WHERE e.run_id=?", (rid,)).fetchone()["c"]
     if n_tasks and n_del >= 20 and n_del / n_tasks > 10:
         actions.append({"action": "impuesto-coordinacion",
                         "deliveries": n_del, "tasks": n_tasks,
@@ -2976,20 +4424,26 @@ def cmd_next_actions(db, a):
 
 
 def cmd_cost(db, a):
-    """Coste con auto-registro: agente = dueno si no se dice, fase = modo
-    vigente si no se dice. Sin filas usage el coste es desconocido."""
-    run = require_run(db)
-    if a.input_tokens < 0 or a.output_tokens < 0 or a.usd < 0:
+    """Coste real >0 y finito, ligado al run. Cero no es conocido."""
+    run = require_open_run(db, "cost")
+    if a.input_tokens < 0 or a.output_tokens < 0:
         raise SystemExit("coste negativo no permitido")
+    if not _finite_number(a.usd) or a.usd < 0:
+        raise SystemExit("--usd debe ser finito >=0 (no nan/inf)")
+    if a.input_tokens + a.output_tokens == 0 and a.usd == 0:
+        raise SystemExit(
+            "coste cero no es coste conocido: pasa tokens/usd >0 o"
+            " declara el motivo al cerrar (--cost-unknown-reason)")
     provider = _norm_word(a.provider) or "claude"
     task_id = None if a.task in ("-", "none") else a.task
-    if a.agent:
-        require_agent(db, a.agent)
+    agent = canon_agent(db, a.agent) if a.agent else None
     phase = a.phase or run["mode"]
     with write_txn(db):
         owner = None
         if task_id:
             task = require_task(db, task_id)
+            if task["run_id"] and task["run_id"] != run["run_id"]:
+                raise SystemExit(f"tarea {task_id} es de otro run")
             owner = task["owner"]
             db.execute(
                 "UPDATE tasks SET input_tokens=input_tokens+?,"
@@ -3001,12 +4455,13 @@ def cmd_cost(db, a):
             totals = (t["input_tokens"], t["output_tokens"], t["cost_usd"])
         else:
             totals = (a.input_tokens, a.output_tokens, a.usd)
-        agent = a.agent or owner
+        agent = agent or owner
         db.execute(
             "INSERT INTO usage(task_id,agent,provider,model,phase,"
-            "input_tokens,output_tokens,cost_usd,ts) VALUES(?,?,?,?,?,?,?,?,?)",
+            "input_tokens,output_tokens,cost_usd,ts,run_id)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?)",
             (task_id, agent, provider, a.model or None, phase or None,
-             a.input_tokens, a.output_tokens, a.usd, now()))
+             a.input_tokens, a.output_tokens, a.usd, now(), run["run_id"]))
     out({"ok": True, "task": task_id, "provider": provider, "agent": agent,
          "model": a.model or None, "phase": phase or None,
          "gen_ai.usage.input_tokens": totals[0],
@@ -3018,22 +4473,27 @@ def cmd_cost(db, a):
 def cmd_report(db, a):
     st = board_state(db)
     run = st["run"] or {}
+    rid = run.get("run_id")
     ack = db.execute(
-        "SELECT COUNT(*) total, SUM(ack_at IS NOT NULL) acked FROM deliveries"
-    ).fetchone()
+        "SELECT COUNT(*) total, SUM(d.ack_at IS NOT NULL) acked"
+        " FROM deliveries d JOIN events e ON e.seq=d.event_seq"
+        " WHERE e.run_id=?", (rid,)).fetchone()
     lat = db.execute(
         "SELECT AVG((julianday(d.ack_at)-julianday(d.created_at))*86400) s"
         " FROM deliveries d JOIN agents ag ON ag.name=d.recipient"
         " WHERE d.ack_at IS NOT NULL AND ag.status<>'planned'"
-        " AND d.ack_impact<>'superado'").fetchone()["s"]
+        " AND d.ack_impact<>'superado'"
+        " AND d.event_seq IN (SELECT seq FROM events WHERE run_id=?)",
+        (rid,)).fetchone()["s"]
     dur = db.execute(
-        "SELECT (julianday(MAX(ts))-julianday(MIN(ts)))*86400 s FROM events"
-    ).fetchone()["s"]
+        "SELECT (julianday(MAX(ts))-julianday(MIN(ts)))*86400 s"
+        " FROM events WHERE run_id=?", (rid,)).fetchone()["s"]
     # important_findings real: discovery/finding important+ o finding
     # confirmado alta/critica, sin duplicar seq.
     important_seqs = {r[0] for r in db.execute(
-        "SELECT seq FROM events WHERE type IN ('discovery','finding')"
-        " AND severity IN ('important','critical')")}
+        "SELECT seq FROM events WHERE run_id=? AND type IN"
+        " ('discovery','finding')"
+        " AND severity IN ('important','critical')", (rid,))}
     fv = findings_view(db)
     for d in fv["confirmed"]:
         if d["meta"].get("final_severity") in ("alta", "critica"):
@@ -3041,7 +4501,8 @@ def cmd_report(db, a):
     wall = None
     if run.get("created_at"):
         end = run.get("finished_at") or db.execute(
-            "SELECT MAX(ts) m FROM events").fetchone()["m"]
+            "SELECT MAX(ts) m FROM events WHERE run_id=?",
+            (rid,)).fetchone()["m"]
         if end:
             wall = round((datetime.fromisoformat(end)
                           - datetime.fromisoformat(run["created_at"]))
@@ -3053,14 +4514,14 @@ def cmd_report(db, a):
             agent_time += max(0.0, (datetime.fromisoformat(end)
                                     - datetime.fromisoformat(t["started_at"]))
                               .total_seconds())
-    usage_rows = db.execute("SELECT COUNT(*) c FROM usage").fetchone()["c"]
-    cost_known = usage_rows > 0
+    cost_known = _cost_known(db, current_run(db)) if run else False
     by_provider, by_phase, by_agent = {}, {}, {}
     for key, dest in (("provider", by_provider), ("phase", by_phase),
                       ("agent", by_agent)):
         for r in db.execute(
                 f"SELECT {key} k, SUM(input_tokens) i, SUM(output_tokens) o,"
-                f" SUM(cost_usd) c FROM usage GROUP BY {key}"):
+                f" SUM(cost_usd) c FROM usage WHERE run_id=?"
+                f" GROUP BY {key}", (rid,)):
             dest[r["k"] or "sin-registrar"] = {
                 "input_tokens": r["i"] or 0, "output_tokens": r["o"] or 0,
                 "total_tokens": (r["i"] or 0) + (r["o"] or 0),
@@ -3070,7 +4531,8 @@ def cmd_report(db, a):
     task_usd = sum(t["cost_usd"] or 0 for t in st["tasks"])
     loose = db.execute(
         "SELECT SUM(input_tokens) i, SUM(output_tokens) o, SUM(cost_usd) c"
-        " FROM usage WHERE task_id IS NULL").fetchone()
+        " FROM usage WHERE task_id IS NULL AND run_id=?",
+        (rid,)).fetchone()
     total_in = task_in + (loose["i"] or 0)
     total_out = task_out + (loose["o"] or 0)
     total_usd = task_usd + (loose["c"] or 0)
@@ -3080,28 +4542,37 @@ def cmd_report(db, a):
     rv = research_view(db)
     claims_ok = sum(1 for c in rv["claims"]
                     if c["independent_sources"] >= 2)
-    n_events = db.execute("SELECT COUNT(*) c FROM events").fetchone()["c"]
-    info_n = db.execute("SELECT COUNT(*) c FROM events WHERE severity='info'"
-                        ).fetchone()["c"]
+    n_events = db.execute(
+        "SELECT COUNT(*) c FROM events WHERE run_id=?",
+        (rid,)).fetchone()["c"]
+    info_n = db.execute(
+        "SELECT COUNT(*) c FROM events WHERE run_id=?"
+        " AND severity='info'", (rid,)).fetchone()["c"]
     del_by_sev = {r["severity"]: {"total": r["total"], "acked": r["acked"] or 0}
                   for r in db.execute(
                       "SELECT e.severity, COUNT(*) total,"
                       " SUM(d.ack_at IS NOT NULL) acked FROM deliveries d"
                       " JOIN events e ON e.seq=d.event_seq"
-                      " GROUP BY e.severity")}
+                      " WHERE e.run_id=? GROUP BY e.severity", (rid,))}
     undelivered_important = db.execute(
-        "SELECT COUNT(*) c FROM events e WHERE"
-        " e.severity IN ('important','critical')"
+        "SELECT COUNT(*) c FROM events e WHERE e.run_id=?"
+        " AND e.severity IN ('important','critical')"
         " AND e.status<>'rejected' AND NOT EXISTS"
-        " (SELECT 1 FROM deliveries d WHERE d.event_seq=e.seq)"
-    ).fetchone()["c"]
+        " (SELECT 1 FROM deliveries d WHERE d.event_seq=e.seq)",
+        (rid,)).fetchone()["c"]
     fanout = db.execute(
         "SELECT COALESCE(MAX(c),0) mx, COALESCE(AVG(c),0) av FROM"
-        " (SELECT COUNT(*) c FROM deliveries GROUP BY event_seq)").fetchone()
-    criteria = success_criteria(db, current_run(db)) if run else {}
-    fr = db.execute(
-        "SELECT seq,author,summary,detail,evidence,meta,ts FROM events"
-        " WHERE type='final-report' ORDER BY seq DESC LIMIT 1").fetchone()
+        " (SELECT COUNT(*) c FROM deliveries d JOIN events e"
+        "  ON e.seq=d.event_seq WHERE e.run_id=?"
+        "  GROUP BY d.event_seq)", (rid,)).fetchone()
+    run_row = current_run(db)
+    criteria = success_criteria(db, run_row) if run else {}
+    if run_row:
+        criteria["acks_important"] = not _ack_gate(db, run_row)
+        criteria["coste_registrado_o_motivo"] = bool(
+            cost_known or run_row["cost_unknown_reason"])
+        criteria["informe_final"] =             _valid_final_report(db, run_row) is not None
+    fr = _valid_final_report(db, run_row) if run_row else None
     final_report = None
     if fr:
         fm = meta_of(fr)
@@ -3219,29 +4690,55 @@ def cmd_report(db, a):
             "gen_ai.usage.total_tokens": total_in + total_out,
             "cost_usd": round(total_usd, 6),
         } if cost_known else None),
+        "close_history": json.loads(run.get("close_history") or "[]")
+        if run else [],
         "agents": {
             r["name"]: {
                 "events": db.execute(
-                    "SELECT COUNT(*) c FROM events WHERE author=?",
-                    (r["name"],)).fetchone()["c"],
+                    "SELECT COUNT(*) c FROM events WHERE author=?"
+                    " AND run_id=?", (r["name"], rid)).fetchone()["c"],
                 "acks": db.execute(
-                    "SELECT COUNT(*) c FROM deliveries WHERE recipient=?"
-                    " AND ack_at IS NOT NULL", (r["name"],)).fetchone()["c"],
+                    "SELECT COUNT(*) c FROM deliveries d JOIN events e"
+                    " ON e.seq=d.event_seq WHERE d.recipient=?"
+                    " AND d.ack_at IS NOT NULL AND e.run_id=?",
+                    (r["name"], rid)).fetchone()["c"],
                 "deliveries": db.execute(
-                    "SELECT COUNT(*) c FROM deliveries WHERE recipient=?",
-                    (r["name"],)).fetchone()["c"],
+                    "SELECT COUNT(*) c FROM deliveries d JOIN events e"
+                    " ON e.seq=d.event_seq WHERE d.recipient=?"
+                    " AND e.run_id=?", (r["name"], rid)).fetchone()["c"],
             } for r in st["agents"]},
     })
 
 
 def _integrity(db):
+    """Integridad sin migrar: esquema completo + columnas + run.
+    Una db ajena o sin events no da ok."""
     rows = [r[0] for r in db.execute("PRAGMA integrity_check")]
-    fk = [dict(r) for r in db.execute("PRAGMA foreign_key_check")]
+    tables = _tables(db)
+    missing_tables = sorted(SCHEMA_TABLES - tables)
+    missing_cols = {}
+    for table, cols in CORE_COLUMNS.items():
+        if table in tables:
+            miss = sorted(cols - set(_cols(db, table)))
+            if miss:
+                missing_cols[table] = miss
+    fk = []
     counts = {}
-    for t in sorted(_tables(db) & SCHEMA_TABLES):
-        counts[t] = db.execute(f"SELECT COUNT(*) c FROM {t}").fetchone()["c"]
-    return {"ok": rows == ["ok"] and not fk,
-            "integrity_check": rows, "foreign_key_violations": fk,
+    if not missing_tables and not missing_cols:
+        fk = [dict(r) for r in db.execute("PRAGMA foreign_key_check")]
+        for t in sorted(SCHEMA_TABLES):
+            counts[t] = db.execute(
+                f"SELECT COUNT(*) c FROM {t}").fetchone()["c"]
+    has_run = False
+    if "run" in tables and not missing_cols.get("run"):
+        has_run = db.execute(
+            "SELECT 1 FROM run WHERE id=1").fetchone() is not None
+    ok = (rows == ["ok"] and not fk and not missing_tables
+          and not missing_cols and has_run)
+    return {"ok": ok, "integrity_check": rows,
+            "foreign_key_violations": fk,
+            "missing_tables": missing_tables,
+            "missing_columns": missing_cols, "has_run": has_run,
             "user_version": db.execute("PRAGMA user_version").fetchone()[0],
             "schema_version": SCHEMA_VERSION, "counts": counts}
 
@@ -3255,19 +4752,23 @@ def cmd_integrity(db, a):
 
 def cmd_backup(db, a):
     dest = os.path.expanduser(a.path)
+    if os.path.isdir(dest):
+        raise SystemExit(f"backup destino es un directorio: {dest}")
     if os.path.exists(dest) and not a.force:
         raise SystemExit(f"backup ya existe: {dest} (usa --force)")
     result = _integrity(db)
     if not result["ok"]:
         raise SystemExit(f"no se respalda una pizarra corrupta: {result}")
     parent = os.path.dirname(os.path.abspath(dest))
-    os.makedirs(parent, exist_ok=True)
     tmp = dest + ".tmp-" + secrets.token_hex(4)
     try:
+        os.makedirs(parent, exist_ok=True)
         db.execute("VACUUM INTO ?", (tmp,))
         with open(tmp, "rb") as f:
             digest = hashlib.sha256(f.read()).hexdigest()
         os.replace(tmp, dest)
+    except OSError as e:
+        raise SystemExit(f"backup no puede escribir en {dest}: {e}")
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
@@ -3276,34 +4777,37 @@ def cmd_backup(db, a):
 
 
 def cmd_restore(db, a):
-    """Restore validado: la fuente pasa integrity_check y version antes
-    de tocar la actual; reemplazo atomico sin sidecars rancios."""
+    """Restore validado en tmp ANTES de tocar la actual: esquema
+    completo, integrity, FK y migracion del tmp; si algo falla, la
+    pizarra actual queda intacta. Rutas con ?/# escapadas en URI."""
     if not a.yes:
         raise SystemExit("restore reemplaza la pizarra actual: exige --yes")
     src = os.path.expanduser(a.path)
     target = db.db_path
     if not target or target == ":memory:":
         raise SystemExit("restore necesita una pizarra en archivo")
-    if not os.path.exists(src):
+    if os.path.isdir(src) or not os.path.exists(src):
         raise SystemExit(f"backup no existe: {src}")
     if os.path.abspath(src) == os.path.abspath(target):
         raise SystemExit("restore: origen y destino son el mismo archivo")
+    tmp = target + ".restore-" + secrets.token_hex(4)
     try:
-        sdb = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
+        uri = "file:" + urllib.parse.quote(os.path.abspath(src)) \
+            + "?mode=ro"
+        sdb = sqlite3.connect(uri, uri=True)
         sdb.row_factory = sqlite3.Row
         try:
             check = [r[0] for r in sdb.execute("PRAGMA integrity_check")]
             version = sdb.execute("PRAGMA user_version").fetchone()[0]
-            tables = {r[0] for r in sdb.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'")}
             if check != ["ok"]:
                 raise SystemExit(f"backup corrupto (integrity_check): {check}")
             if version > SCHEMA_VERSION:
                 raise SystemExit(
                     f"backup de version futura (user_version={version})")
-            if not {"run", "agents", "tasks", "events"} <= tables:
-                raise SystemExit("backup no es una pizarra (faltan tablas)")
-            tmp = target + ".restore-" + secrets.token_hex(4)
+            if not _is_board_schema(sdb) or not _tables(sdb):
+                raise SystemExit(
+                    "backup no es una pizarra (faltan tablas/columnas"
+                    " del esquema completo)")
             tdb = sqlite3.connect(tmp)
             try:
                 sdb.backup(tdb)
@@ -3311,15 +4815,30 @@ def cmd_restore(db, a):
                 tdb.close()
         finally:
             sdb.close()
-    except sqlite3.DatabaseError as e:
-        raise SystemExit(f"backup ilegible: {src}: {e}")
+        # Validar+migrar el tmp; la actual aun no se toca.
+        ndb = connect(tmp)
+        try:
+            result = _integrity(ndb)
+        finally:
+            ndb.close()
+        if not result["ok"]:
+            raise SystemExit(
+                f"backup no pasa integridad completa: {result};"
+                " pizarra actual intacta")
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
     db.close()
     for suffix in ("-wal", "-shm"):
         with contextlib.suppress(OSError):
             os.unlink(target + suffix)
     os.replace(tmp, target)
+    for suffix in ("-wal", "-shm"):
+        with contextlib.suppress(OSError):
+            os.unlink(tmp + suffix)
     _write_marker(target)
-    ndb = connect(target)  # migra/valida lo restaurado
+    ndb = connect(target)
     try:
         result = _integrity(ndb)
     finally:
@@ -3328,10 +4847,20 @@ def cmd_restore(db, a):
          "integrity": result})
 
 
+class _Parser(argparse.ArgumentParser):
+    def _print_message(self, message, file=None):
+        stream = getattr(_OUT_TLS, "stream", None)
+        if stream is not None:
+            stream.write(message)
+        else:
+            super()._print_message(message, file)
+
+
 def build_parser():
-    p = argparse.ArgumentParser(description=__doc__)
+    p = _Parser(description=__doc__)
     p.add_argument("--db", required=True)
-    sub = p.add_subparsers(dest="cmd", required=True)
+    sub = p.add_subparsers(dest="cmd", required=True,
+                           parser_class=_Parser)
 
     s = sub.add_parser("init"); s.add_argument("--objective", required=True)
     s.add_argument("--repo", default=""); s.add_argument("--acceptance", default="")
@@ -3376,6 +4905,8 @@ def build_parser():
     s.add_argument("--detail", default=""); s.add_argument("--depends", default="")
     s.add_argument("--files", default=""); s.add_argument("--namespace", default=None)
     s.add_argument("--parent", default=None); s.add_argument("--meta", default="")
+    s.add_argument("--by", default=None)
+    s.add_argument("--lease-token", default=None)
     s.set_defaults(fn=cmd_task)
 
     s = sub.add_parser("claim"); s.add_argument("task"); s.add_argument("agent")
@@ -3503,45 +5034,72 @@ def build_parser():
     return p
 
 
+BLOCKED_NESTED = {"serve", "batch", "watch", "wait", "remember",
+                  "backup", "restore"}
+
+
+def _argv_db_override(argv):
+    return any(isinstance(x, str) and (x == "--db" or x.startswith("--db=")
+                                       or x == "--socket"
+                                       or x.startswith("--socket="))
+               for x in argv)
+
+
+def _validate_nested(argv, where):
+    if not isinstance(argv, list) or not argv or \
+            not all(isinstance(x, str) for x in argv):
+        raise ValueError(f"{where}: argv debe ser lista de textos")
+    if _argv_db_override(argv):
+        raise ValueError(
+            f"{where}: --db/--socket no aceptados (ni --db=<otra>);"
+            " la db es la servida")
+    if argv[0] in BLOCKED_NESTED:
+        raise ValueError(f"{where}: comando no permitido: {argv[0]}")
+
+
 def run_argv(argv, default_db=None):
-    """Ejecuta un comando capturando salida; devuelve (texto, codigo).
-    SQLITE_BUSY se reintenta con backoff (el comando no llego a aplicar:
-    las escrituras van en transaccion) en vez de perder el evento."""
-    if default_db and "--db" not in argv:
-        argv = ["--db", default_db] + list(argv)
-    delay = 0.05
-    for attempt in range(4):
-        buf = io.StringIO()
+    """Ejecuta un comando capturando su salida en un buffer POR HILO
+    (sin redirect_stdout global: serve concurrente no cruza
+    respuestas). Sin reintento del comando entero: un BUSY tras
+    escribir duplicaria; el reintento vive en write_txn/BEGIN."""
+    argv = [str(x) for x in argv]
+    if default_db:
+        if _argv_db_override(argv):
+            return ("--db/--socket no aceptados: la db es la servida\n", 1)
+        argv = ["--db", default_db] + argv
+    buf = io.StringIO()
+    _OUT_TLS.stream = buf
+    try:
+        a = build_parser().parse_args(argv)
+        db = connect(a.db, allow_create=(a.cmd == "init"),
+                     read_only=(a.cmd == "integrity"))
         try:
-            with contextlib.redirect_stdout(buf), \
-                    contextlib.redirect_stderr(buf):
-                a = build_parser().parse_args(argv)
-                db = connect(a.db, allow_create=(a.cmd == "init"))
-                try:
-                    a.fn(db, a)
-                finally:
-                    with contextlib.suppress(Exception):
-                        db.close()
-            return buf.getvalue(), 0
-        except SystemExit as e:
-            code = e.code if isinstance(e.code, int) else 1
-            if e.code and not isinstance(e.code, int):
-                buf.write(str(e.code) + "\n")
-            return buf.getvalue(), code or 1
-        except sqlite3.OperationalError as e:
-            if _is_busy(e) and attempt < 3:
-                time.sleep(delay + random.uniform(0, delay))
-                delay = min(delay * 2, 2.0)
-                continue
-            buf.write(f"error sqlite: {e}\n")
-            return buf.getvalue(), 1
-        except sqlite3.DatabaseError as e:
-            buf.write(f"error sqlite: {e}\n")
-            return buf.getvalue(), 1
+            a.fn(db, a)
+        finally:
+            with contextlib.suppress(Exception):
+                db.close()
+        return buf.getvalue(), 0
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else 1
+        if e.code and not isinstance(e.code, int):
+            buf.write(str(e.code) + "\n")
+        return buf.getvalue(), code or 1
+    except sqlite3.DatabaseError as e:
+        buf.write(f"error sqlite: {e}\n")
+        return buf.getvalue(), 1
+    except (OSError, UnicodeError) as e:
+        buf.write(f"error: {e}\n")
+        return buf.getvalue(), 1
+    finally:
+        _OUT_TLS.stream = None
 
 
 def cmd_batch(db, a):
+    """Batch streaming: responde por linea con stdin abierto; rc
+    refleja fallos parciales (las lineas ok ya aplicadas quedan,
+    se dice en cada respuesta, no hay atomicidad de lote)."""
     path = db.execute("PRAGMA database_list").fetchone()["file"]
+    failures = 0
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -3549,21 +5107,47 @@ def cmd_batch(db, a):
         try:
             req = json.loads(line)
             argv = req["argv"] if isinstance(req, dict) else req
+            _validate_nested(argv, "batch")
             text, code = run_argv(argv, default_db=path)
-            print(json.dumps({"ok": code == 0, "code": code,
-                              "output": text}, ensure_ascii=False), flush=True)
         except Exception as e:
-            print(json.dumps({"ok": False, "code": 1, "output": str(e)},
-                             ensure_ascii=False), flush=True)
+            text, code = str(e), 1
+        if code != 0:
+            failures += 1
+        print(json.dumps({"ok": code == 0, "code": code,
+                          "output": text}, ensure_ascii=False),
+              flush=True)
+    if failures:
+        raise SystemExit(1)
 
 
 def cmd_serve(db, a):
+    """Serve sin secuestrar: fichero regular nunca se borra, socket
+    vivo no se roba, socket muerto se limpia, backlog amplio,
+    cleanup al terminar/SIGTERM."""
+    import signal
+    import socket as socket_mod
     import socketserver
+    import stat as stat_mod
     path = db.execute("PRAGMA database_list").fetchone()["file"]
     if os.path.exists(a.socket):
-        os.unlink(a.socket)
-    blocked = {"serve", "batch", "watch", "wait", "remember",
-               "backup", "restore"}
+        mode = os.stat(a.socket).st_mode
+        if not stat_mod.S_ISSOCK(mode):
+            raise SystemExit(
+                f"serve: {a.socket} existe y no es un socket;"
+                " no se borra")
+        probe = socket_mod.socket(socket_mod.AF_UNIX,
+                                  socket_mod.SOCK_STREAM)
+        probe.settimeout(0.5)
+        try:
+            probe.connect(a.socket)
+        except OSError:
+            probe.close()
+            os.unlink(a.socket)  # socket muerto de un serve anterior
+        else:
+            probe.close()
+            raise SystemExit(
+                f"serve: ya hay un serve vivo en {a.socket};"
+                " no se secuestra")
 
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
@@ -3574,53 +5158,137 @@ def cmd_serve(db, a):
                 try:
                     req = json.loads(line)
                     argv = req["argv"] if isinstance(req, dict) else req
-                    argv = [str(x) for x in argv]
-                    if "--db" in argv or "--socket" in argv:
-                        raise ValueError(
-                            "daemon: --db/--socket no aceptados; la db es la servida")
-                    if argv and argv[0] in blocked:
-                        raise ValueError(
-                            f"daemon: comando no permitido via socket: {argv[0]}")
+                    _validate_nested(argv, "daemon")
                     text, code = run_argv(argv, default_db=path)
                     resp = {"ok": code == 0, "code": code, "output": text}
                 except Exception as e:
                     resp = {"ok": False, "code": 1, "output": str(e)}
-                self.wfile.write((json.dumps(resp, ensure_ascii=False)
-                                  + "\n").encode())
+                try:
+                    self.wfile.write(
+                        (json.dumps(resp, ensure_ascii=False)
+                         + "\n").encode())
+                    self.wfile.flush()
+                except OSError:
+                    return
 
-    class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    class Server(socketserver.ThreadingMixIn,
+                 socketserver.UnixStreamServer):
         daemon_threads = True
+        request_queue_size = 128
+        allow_reuse_address = False
 
-    with Server(a.socket, Handler) as srv:
+    srv = Server(a.socket, Handler)
+    try:
         os.chmod(a.socket, 0o600)
         print(json.dumps({"ok": True, "socket": a.socket, "db": path}),
               flush=True)
-        srv.serve_forever()
+
+        def _stop(signum, frame):
+            threading.Thread(target=srv.shutdown, daemon=True).start()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            with contextlib.suppress(ValueError, OSError):
+                signal.signal(sig, _stop)
+        srv.serve_forever(poll_interval=0.05)
+    finally:
+        srv.server_close()
+        with contextlib.suppress(OSError):
+            os.unlink(a.socket)
+
+
+def _exit_broken_pipe():
+    # Consumidor cerrado (p. ej. `| head`): salir sin traceback y
+    # sin que el flush de cierre vuelva a explotar.
+    with contextlib.suppress(OSError, ValueError):
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
+    raise SystemExit(1)
+
+
+def _write_stdout(text):
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+    except BrokenPipeError:
+        _exit_broken_pipe()
 
 
 def socket_client(sock_path, argv):
     import socket
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sk:
-        sk.connect(sock_path)
-        sk.sendall((json.dumps({"argv": argv}) + "\n").encode())
-        data = b""
-        while not data.endswith(b"\n"):
-            chunk = sk.recv(65536)
-            if not chunk:
-                break
-            data += chunk
-    resp = json.loads(data.decode())
-    sys.stdout.write(resp["output"])
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sk:
+            sk.settimeout(30)
+            sk.connect(sock_path)
+            sk.sendall((json.dumps({"argv": argv}) + "\n").encode())
+            data = b""
+            while not data.endswith(b"\n"):
+                chunk = sk.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+    except OSError as e:
+        raise SystemExit(f"socket no disponible {sock_path}: {e}")
+    if not data:
+        raise SystemExit(f"socket sin respuesta: {sock_path}")
+    try:
+        resp = json.loads(data.decode())
+    except (ValueError, UnicodeDecodeError) as e:
+        raise SystemExit(f"respuesta de socket invalida: {e}")
+    _write_stdout(resp["output"])
     return resp["code"]
+
+
+STREAMING_CMDS = {"serve", "batch", "watch"}
 
 
 def main():
     argv = sys.argv[1:]
-    if argv[:1] == ["--socket"]:
-        code = socket_client(argv[1], argv[2:])
-        raise SystemExit(code)
+    if argv[:1] == ["--socket"] or (argv and argv[0].startswith("--socket=")):
+        if argv[0].startswith("--socket="):
+            sock, rest = argv[0].split("=", 1)[1], argv[1:]
+        elif len(argv) >= 2:
+            sock, rest = argv[1], argv[2:]
+        else:
+            sys.stderr.write("uso: board.py --socket <ruta> <comando>...\n")
+            raise SystemExit(2)
+        raise SystemExit(socket_client(sock, rest))
+    # Streaming directo (serve/batch/watch emiten al momento); el
+    # resto captura por run_argv.
+    cmd = None
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--db":
+            i += 2
+            continue
+        if argv[i].startswith("--db="):
+            i += 1
+            continue
+        cmd = argv[i]
+        break
+    if cmd in STREAMING_CMDS:
+        try:
+            a = build_parser().parse_args(argv)
+            db = connect(a.db, allow_create=False)
+            try:
+                a.fn(db, a)
+            finally:
+                with contextlib.suppress(Exception):
+                    db.close()
+        except BrokenPipeError:
+            _exit_broken_pipe()
+        except SystemExit:
+            raise
+        except sqlite3.DatabaseError as e:
+            sys.stderr.write(f"error sqlite: {e}\n")
+            raise SystemExit(1)
+        except (OSError, UnicodeError) as e:
+            sys.stderr.write(f"error: {e}\n")
+            raise SystemExit(1)
+        return
     text, code = run_argv(argv)
-    sys.stdout.write(text)
+    _write_stdout(text)
     raise SystemExit(code)
 
 

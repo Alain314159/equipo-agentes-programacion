@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import json
 import os
+import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -10,6 +12,10 @@ BOARD = os.path.join(os.path.dirname(__file__), "..", "scripts", "board.py")
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
 
+# Ningun subprocess del harness sin timeout: un board.py colgado debe
+# fallar el test en 60 s, no colgar la suite (y CI) para siempre.
+TIMEOUT = 60
+
 
 class BoardHarness:
     """Aporta el contrato nuevo (dueno+fencing+test-result) a los tests
@@ -17,7 +23,40 @@ class BoardHarness:
 
     def _raw(self, *args, stdin=None):
         return subprocess.run([sys.executable, BOARD, "--db", self.db, *args],
-                              capture_output=True, text=True, input=stdin)
+                              capture_output=True, text=True, input=stdin,
+                              timeout=TIMEOUT)
+
+    # Pizarra plantilla por especificacion de setUp: se construye una
+    # vez por proceso (init+agentes = 4 arranques de Python) y cada
+    # test copia el archivo. Sin esto, setUp solo ya eran ~4 spawns
+    # por test. La plantilla se crea ejecutando board.py, asi que
+    # sigue el esquema vigente aunque board.py cambie.
+    _templates = {}
+
+    def _fresh_board(self, init_args, agent_args_list):
+        self.dir = tempfile.mkdtemp()
+        self.db = os.path.join(self.dir, "board.db")
+        self._leases = {}
+        key = (tuple(init_args),
+               tuple(tuple(a) for a in agent_args_list))
+        tpl = self._templates.get(key)
+        if tpl is None:
+            tpl = os.path.join(tempfile.mkdtemp(), "board.db")
+            for args in [init_args, *agent_args_list]:
+                r = subprocess.run(
+                    [sys.executable, BOARD, "--db", tpl, *args],
+                    capture_output=True, text=True, timeout=TIMEOUT)
+                if r.returncode != 0:
+                    self.fail(f"plantilla {args} fallo: "
+                              f"{r.stderr}{r.stdout}")
+            con = sqlite3.connect(tpl)
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            con.close()
+            self._templates[key] = tpl
+        shutil.copyfile(tpl, self.db)
+        marker = tpl + ".board-marker.json"
+        if os.path.exists(marker):
+            shutil.copyfile(marker, self.db + ".board-marker.json")
 
     def _prepare(self, args):
         args = list(args)
@@ -86,18 +125,23 @@ class BoardHarness:
 
 
 
-class BoardTest(BoardHarness, unittest.TestCase):
+class BoardBase(BoardHarness):
+    """setUp compartido SIN tests propios. Las clases de tests heredan
+    de aqui (no de BoardTest): heredar de una clase con tests los
+    duplicaba en cada subclase (136 casos para 73 tests reales)."""
+
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
-        self.db = os.path.join(self.dir, "board.db")
-        self.board("init", "--objective", "probar", "--acceptance", "tests verdes", "--mode", "arreglar")
-        self.board("agent", "lider", "--role", "lead", "--topics", "todo")
-        self.board("agent", "ana", "--role", "impl", "--topics", "ui",
-                 "--files", "src/ui/*")
-        self.board("agent", "beto", "--role", "impl", "--topics", "db",
-                 "--files", "src/db/*")
+        self._fresh_board(
+            ("init", "--objective", "probar",
+             "--acceptance", "tests verdes", "--mode", "arreglar"),
+            [("agent", "lider", "--role", "lead", "--topics", "todo"),
+             ("agent", "ana", "--role", "impl", "--topics", "ui",
+              "--files", "src/ui/*"),
+             ("agent", "beto", "--role", "impl", "--topics", "db",
+              "--files", "src/db/*")])
 
 
+class BoardTest(BoardBase, unittest.TestCase):
     def test_routing_only_relevant(self):
         ev = self.board("publish", "ana", "discovery", "la UI usa X",
                       "--topics", "ui", "--severity", "important")
@@ -151,7 +195,7 @@ class BoardTest(BoardHarness, unittest.TestCase):
         self.assertIn("usar Compose", ctx)
         self.assertIn("hacer ui", ctx)
         snap = self.board("snapshot", "--json")
-        self.assertEqual(snap["version"], 1)
+        self.assertGreater(snap["version"], 1)
         rep = self.board("report")
         self.assertEqual(rep["events"], 1)
 
@@ -160,14 +204,14 @@ class BoardTest(BoardHarness, unittest.TestCase):
                       "--severity", "important")
         r = subprocess.run([sys.executable, BOARD, "--db", self.db,
                             "watch", "--since", "0", "--seconds", "1"],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, timeout=TIMEOUT)
         self.assertIn("hola", r.stdout)
         self.assertIn("beto", r.stdout)
 
 
 
 
-class BoardV2Test(BoardTest):
+class BoardV2Test(BoardBase, unittest.TestCase):
     def test_planned_agent_gets_no_deliveries_until_claim(self):
         self.board("agent", "futuro", "--role", "reviewer",
                    "--topics", "ui", "--status", "planned")
@@ -204,7 +248,7 @@ class BoardV2Test(BoardTest):
         self.assertEqual(self.board("inbox", "ana"), [])
 
 
-class BoardReviewDepTest(BoardTest):
+class BoardReviewDepTest(BoardBase, unittest.TestCase):
     def test_review_no_desbloquea_solo_done(self):
         self.board("task", "impl", "--title", "implementar")
         self.board("task", "rev", "--title", "revisar", "--depends", "impl")
@@ -215,10 +259,11 @@ class BoardReviewDepTest(BoardTest):
         self.board("claim", "rev", "beto")
 
 
-class BoardV3Test(BoardTest):
+class BoardV3Test(BoardBase, unittest.TestCase):
     def test_memory_between_jobs(self):
         mem = os.path.join(self.dir, "memoria.md")
-        self.board("init", "--objective", "otro", "--memory", mem, "--mode", "arreglar")
+        self.board("init", "--objective", "otro", "--memory", mem, "--mode", "arreglar",
+                   "--force-new")
         self.board("remember", "La ordenacion de carpeta vive en FolderSongSort")
         ctx = self.board("context", "ana")
         self.assertIn("FolderSongSort", ctx)
@@ -240,7 +285,7 @@ class BoardV3Test(BoardTest):
         self.assertIsNotNone(rep["duration_seconds"])
 
 
-class TestAgentDoneStopsDeliveries(BoardTest):
+class TestAgentDoneStopsDeliveries(BoardBase, unittest.TestCase):
     def test_done_agent_receives_no_new_deliveries(self):
         self.board("agent", "a1", "--role", "impl", "--topics", "cola")
         self.board("agent", "a2", "--role", "impl", "--topics", "cola")
@@ -257,12 +302,11 @@ class BoardMejorasTest(BoardHarness, unittest.TestCase):
     delta, digest, next-actions, metricas y batch (contrato pizarra #1)."""
 
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
-        self.db = os.path.join(self.dir, "board.db")
-        self.board("init", "--objective", "mejoras", "--mode", "arreglar")
-        self.board("agent", "lider", "--role", "lead", "--topics", "todo")
-        self.board("agent", "ana", "--role", "impl", "--topics", "ui")
-        self.board("agent", "beto", "--role", "impl", "--topics", "db")
+        self._fresh_board(
+            ("init", "--objective", "mejoras", "--mode", "arreglar"),
+            [("agent", "lider", "--role", "lead", "--topics", "todo"),
+             ("agent", "ana", "--role", "impl", "--topics", "ui"),
+             ("agent", "beto", "--role", "impl", "--topics", "db")])
 
 
     def test_reject_excludes_from_context(self):
@@ -379,12 +423,11 @@ class BoardFixCoreTest(BoardHarness, unittest.TestCase):
     """Regresiones de los 5 hallazgos de revision (pizarra mejoras #5-#9)."""
 
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
-        self.db = os.path.join(self.dir, "board.db")
-        self.board("init", "--objective", "fixes", "--mode", "arreglar")
-        self.board("agent", "lider", "--role", "lead", "--topics", "todo")
-        self.board("agent", "ana", "--role", "impl", "--topics", "ui")
-        self.board("agent", "beto", "--role", "impl", "--topics", "db")
+        self._fresh_board(
+            ("init", "--objective", "fixes", "--mode", "arreglar"),
+            [("agent", "lider", "--role", "lead", "--topics", "todo"),
+             ("agent", "ana", "--role", "impl", "--topics", "ui"),
+             ("agent", "beto", "--role", "impl", "--topics", "db")])
 
 
     def test_delta_namespace_does_not_lose_other_namespace(self):
@@ -432,6 +475,7 @@ class BoardFixCoreTest(BoardHarness, unittest.TestCase):
 
             def ask(argv):
                 with sock.socket(sock.AF_UNIX, sock.SOCK_STREAM) as sk:
+                    sk.settimeout(TIMEOUT)
                     sk.connect(path)
                     sk.sendall((json.dumps({"argv": argv}) + "\n").encode())
                     data = b""
@@ -546,7 +590,7 @@ class BoardFixCoreTest(BoardHarness, unittest.TestCase):
         self.assertIn("vieja", ctx)  # status verified migrado, visible
 
 
-class BoardCostTest(BoardTest):
+class BoardCostTest(BoardBase, unittest.TestCase):
     def test_cost_acumula_y_report(self):
         self.board("task", "t1", "--title", "x")
         out = self.board("cost", "t1", "--input-tokens", "1000",
@@ -563,7 +607,7 @@ class BoardCostTest(BoardTest):
         self.board("cost", "t1", "--input-tokens", "-5", expect_ok=False)
 
 
-class BoardStuckTest(BoardTest):
+class BoardStuckTest(BoardBase, unittest.TestCase):
     def actions(self, kind):
         out = self.board("next-actions")
         return [a for a in out["actions"] if a["action"] == kind]
@@ -604,7 +648,7 @@ class BoardStuckTest(BoardTest):
         self.assertGreaterEqual(got[0]["events"], 20)
 
 
-class BoardMaxTest(BoardTest):
+class BoardMaxTest(BoardBase, unittest.TestCase):
     """Mejora maxima por modos: meta/verdict/vistas/metricas/puertas."""
 
     def meta(self, **kw):
@@ -621,7 +665,7 @@ class BoardMaxTest(BoardTest):
 
     def test_init_mode_level_close_y_report(self):
         self.board("init", "--objective", "auditar", "--mode", "auditar",
-                   "--level", "profundo")
+                   "--level", "profundo", "--force-new")
         self.board("init", "--objective", "x", "--mode", "inventado",
                    expect_ok=False)
         self.board("init", "--objective", "auditar", "--mode", "auditar",
@@ -682,7 +726,7 @@ class BoardMaxTest(BoardTest):
         for ev in (a, b):
             self.board("verdict", str(ev["seq"]), "--by", "lider",
                        "--status", "confirmed", "--final-severity", "media",
-                       "--reason", "ok")
+                       "--reason", "ok", "--evidence", "reproducido")
         snap = self.board("snapshot", "--findings", "--json")
         self.assertEqual([d["seq"] for d in snap["findings"]["confirmed"]],
                          [b["seq"], a["seq"]])
@@ -732,24 +776,28 @@ class BoardMaxTest(BoardTest):
                    "--meta", self.meta(command="pytest"), expect_ok=False)
 
     def test_measurement_attempt_delta_y_puerta_optimizar(self):
-        self.board("init", "--objective", "rapido", "--mode", "optimizar")
+        self.board("init", "--objective", "rapido", "--mode", "optimizar",
+                   "--force-new")
         self.board("task", "t1", "--title", "optimizar arranque")
         self.board("claim", "t1", "ana")
         self.board("task-status", "t1", "done", "--evidence", "creo que va",
                    expect_ok=False)  # sin mediciones no cierra
         self.board("publish", "ana", "measurement", "base mala", "--meta",
                    self.meta(metric="arranque", value="mil", unit="ms",
-                              phase="baseline"), expect_ok=False)
+                              phase="baseline", direction="lower"),
+                   expect_ok=False)
         self.board("publish", "ana", "measurement", "baseline", "--task", "t1",
-                   "--meta", self.meta(metric="arranque", value=1000,
-                                       unit="ms", phase="baseline",
-                                       dispersion=50))
+                   "--meta", self.meta(
+                       metric="arranque", value=1000, unit="ms",
+                       phase="baseline", direction="lower", dispersion=50,
+                       baseline_exception="arranque en frio unico medible"))
         acts = [x for x in self.board("next-actions")["actions"]
                 if x["action"] == "measurement-sin-after"]
         self.assertEqual(len(acts), 1)
         self.board("publish", "ana", "measurement", "despues", "--task", "t1",
                    "--meta", self.meta(metric="arranque", value=800,
-                                       unit="ms", phase="after"))
+                                       unit="ms", phase="after",
+                                       direction="lower"))
         self.board("publish", "ana", "attempt", "indice", "--meta",
                    self.meta(change="indice en tabla", verdict="keep"))
         snap = self.board("snapshot", "--attempts", "--json")
@@ -783,7 +831,7 @@ class BoardMaxTest(BoardTest):
         acts = [x["action"] for x in self.board("next-actions")["actions"]]
         self.assertIn("approval-pendiente", acts)
         self.board("publish", "lider", "approval", "aprobado", "--meta",
-                   self.meta(scope="deploy-prod", hash="abc123",
+                   self.meta(scope="deploy-prod", hash="abc1234",
                               expires="2000-01-01T00:00:00+00:00"))
         acts = [x["action"] for x in self.board("next-actions")["actions"]]
         self.assertNotIn("approval-pendiente", acts)
@@ -797,7 +845,7 @@ class BoardMaxTest(BoardTest):
         acts = [x["action"] for x in self.board("next-actions")["actions"]]
         self.assertNotIn("incident-sin-mitigar", acts)
         self.board("publish", "lider", "mode-change", "a arreglar",
-                   "--meta", self.meta(**{"from": "crear/estandar",
+                   "--meta", self.meta(**{"from": "arreglar/estandar",
                                           "to": "arreglar/expres",
                                           "reason": "causa conocida"}))
         rep = self.board("report")
@@ -844,7 +892,7 @@ class BoardMaxTest(BoardTest):
         self.board("reserve", "beto", "--files", "src/db/api.kt")
 
     def test_usage_proveedores_y_coste_por_exito(self):
-        self.board("init", "--objective", "x", "--mode", "crear")
+        self.board("init", "--objective", "x", "--mode", "crear", "--force-new")
         self.board("agent", "gemini", "--role", "externo")
         self.board("publish", "lider", "phase0", "fase 0", "--meta",
                    self.meta(scope="x", decision="propio", kind="hibrido",
@@ -893,15 +941,13 @@ class BoardAtaqueTest(BoardHarness, unittest.TestCase):
     #1,5,6,7,8,13,16,18,19,22,23,24,25,26,27,28,29,32,33 + P0."""
 
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
-        self.db = os.path.join(self.dir, "board.db")
-        self._leases = {}
-        self.board("init", "--objective", "ataque", "--mode", "arreglar")
-        self.board("agent", "lider", "--role", "lead", "--topics", "todo")
-        self.board("agent", "ana", "--role", "impl", "--topics", "ui",
-                   "--files", "src/ui/*")
-        self.board("agent", "beto", "--role", "impl", "--topics", "db",
-                   "--files", "src/db/*")
+        self._fresh_board(
+            ("init", "--objective", "ataque", "--mode", "arreglar"),
+            [("agent", "lider", "--role", "lead", "--topics", "todo"),
+             ("agent", "ana", "--role", "impl", "--topics", "ui",
+              "--files", "src/ui/*"),
+             ("agent", "beto", "--role", "impl", "--topics", "db",
+              "--files", "src/db/*")])
 
     def meta(self, **kw):
         return json.dumps(kw)
@@ -1102,7 +1148,7 @@ class BoardAtaqueTest(BoardHarness, unittest.TestCase):
     # #6 paridad no evadible
     def test_paridad_refactorizar_no_evadible(self):
         self.board("init", "--objective", "refactor",
-                   "--mode", "refactorizar")
+                   "--mode", "refactorizar", "--force-new")
         self.board("task", "sinzona", "--title", "x")
         self.board("claim", "sinzona", "ana")
         self.board("task-status", "sinzona", "done", "--evidence", "ok",
@@ -1125,7 +1171,8 @@ class BoardAtaqueTest(BoardHarness, unittest.TestCase):
 
     # #9/#15/#22 tipos nuevos y puertas crear/auditar
     def test_phase0_contract_integration_y_puertas(self):
-        self.board("init", "--objective", "nuevo", "--mode", "crear")
+        self.board("init", "--objective", "nuevo", "--mode", "crear",
+                   "--force-new")
         self.board("task", "t1", "--title", "implementar")
         self.board("claim", "t1", "ana", expect_ok=False)  # sin phase0
         self.board("publish", "ana", "phase0", "mal", "--meta",
@@ -1147,7 +1194,8 @@ class BoardAtaqueTest(BoardHarness, unittest.TestCase):
                              merged_sha=SHA))
 
     def test_close_auditar_con_pending_bloquea_success(self):
-        self.board("init", "--objective", "auditar", "--mode", "auditar")
+        self.board("init", "--objective", "auditar", "--mode", "auditar",
+                   "--force-new")
         self.finding()
         self.board("close", "--outcome", "success", expect_ok=False)
         out = self.board("close", "--outcome", "abandoned",
@@ -1192,7 +1240,7 @@ class BoardAtaqueTest(BoardHarness, unittest.TestCase):
         self.finding(summary="pendiente", location="b.py:2")
         self.board("verdict", str(a["seq"]), "--by", "lider",
                    "--status", "confirmed", "--final-severity", "alta",
-                   "--reason", "ok")
+                   "--reason", "ok", "--evidence", "reproducido")
         rep = self.board("report")
         self.assertEqual(rep["audit_precision"]["total"], 2)
         self.assertEqual(rep["audit_precision"]["precision"], 0.5)
@@ -1207,7 +1255,7 @@ class BoardAtaqueTest(BoardHarness, unittest.TestCase):
     def test_init_exige_modo_y_registra_nivel(self):
         self.raw("init", "--objective", "sin modo", expect_ok=False)
         out = self.board("init", "--objective", "con modo",
-                         "--mode", "investigar")
+                         "--mode", "investigar", "--force-new")
         self.assertEqual(out["level"], "estandar")
         self.assertTrue(out["run_id"])
         self.board("close", "--outcome", "success",
@@ -1261,6 +1309,7 @@ class BoardAtaqueTest(BoardHarness, unittest.TestCase):
     def test_backup_restore_integrity_y_vaciada(self):
         self.board("publish", "lider", "decision", "antes",
                    "--confidence", "verified")
+        version_backup = self.board("snapshot", "--json")["version"]
         backup = os.path.join(self.dir, "backup.db")
         out = self.board("backup", backup)
         self.assertTrue(out["sha256"])
@@ -1270,15 +1319,19 @@ class BoardAtaqueTest(BoardHarness, unittest.TestCase):
         self.assertEqual(integ["user_version"], 2)
         self.board("publish", "lider", "decision", "despues",
                    "--confidence", "verified")
+        version_despues = self.board("snapshot", "--json")["version"]
+        self.assertGreater(version_despues, version_backup)
         self.board("restore", backup, expect_ok=False)  # exige --yes
         mal = os.path.join(self.dir, "mal.db")
         with open(mal, "wb") as f:
             f.write(b"esto no es sqlite" * 10)
         self.board("restore", mal, "--yes", expect_ok=False)
-        self.assertEqual(self.board("snapshot", "--json")["version"], 2)
+        self.assertEqual(self.board("snapshot", "--json")["version"],
+                         version_despues)
         out = self.board("restore", backup, "--yes")
         self.assertTrue(out["integrity"]["ok"])
-        self.assertEqual(self.board("snapshot", "--json")["version"], 1)
+        self.assertEqual(self.board("snapshot", "--json")["version"],
+                         version_backup)
         # Borrada con marcador: no renace en silencio
         for suffix in ("", "-wal", "-shm"):
             if os.path.exists(self.db + suffix):
@@ -1293,7 +1346,7 @@ class BoardAtaqueTest(BoardHarness, unittest.TestCase):
         with open(otra, "wb") as f:
             f.write(os.urandom(2048))
         r = subprocess.run([sys.executable, BOARD, "--db", otra, "snapshot"],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, timeout=TIMEOUT)
         self.assertNotEqual(r.returncode, 0)
         self.assertNotIn("Traceback", r.stdout + r.stderr)
 
@@ -1332,7 +1385,7 @@ class BoardAtaqueTest(BoardHarness, unittest.TestCase):
         self.assertEqual(mod.jlist('"ui"'), ["ui"])
         self.assertEqual(mod.jlist("basura"), [])
 
-class AckCosteAutomaticoTest(BoardTest):
+class AckCosteAutomaticoTest(BoardBase, unittest.TestCase):
     def test_close_success_exige_ack_important(self):
         ev = self.board("publish", "ana", "discovery", "ojo db",
                         "--topics", "db", "--severity", "important")
@@ -1367,7 +1420,7 @@ class AckCosteAutomaticoTest(BoardTest):
         self.assertIsNone(rep["cost_unknown_reason"])
 
 
-class InformeFinalTest(BoardTest):
+class InformeFinalTest(BoardBase, unittest.TestCase):
     def test_close_success_sin_informe_bloqueado_y_con_informe_ok(self):
         r = self.board("close", "--outcome", "success",
                        "--cost-unknown-reason", "sin medidor",

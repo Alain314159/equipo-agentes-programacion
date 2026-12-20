@@ -5,6 +5,7 @@ puerta de cierre en profundo). Solo biblioteca estandar."""
 import importlib.util
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -30,7 +31,7 @@ class Harness(unittest.TestCase):
                            "--report-pendiente", "ninguno",
                            "--agent", "lider")
         r = subprocess.run([sys.executable, BOARD, "--db", self.db, *args],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, timeout=60)
         if expect_ok and r.returncode != 0:
             self.fail(f"{args} fallo: {r.stderr}{r.stdout}")
         if not expect_ok:
@@ -44,10 +45,38 @@ class Harness(unittest.TestCase):
     def meta(self, **kw):
         return json.dumps(kw)
 
+    _templates = {}
+
     def init(self, mode, level="estandar"):
-        self.board("init", "--objective", "probar", "--mode", mode,
-                   "--level", level)
-        self.board("agent", "lider", "--role", "lead")
+        # Plantilla por (mode, level) construida una vez por proceso y
+        # copiada por test, como en test_board. Si la pizarra ya
+        # existe (segundo init en el mismo test) se re-inicializa de
+        # verdad, con la semantica de siempre.
+        if os.path.exists(self.db):
+            self.board("init", "--objective", "probar", "--mode", mode,
+                       "--level", level)
+            self.board("agent", "lider", "--role", "lead")
+            return
+        tpl = self._templates.get((mode, level))
+        if tpl is None:
+            tpl = os.path.join(tempfile.mkdtemp(), "board.db")
+            for argv in (("init", "--objective", "probar", "--mode", mode,
+                          "--level", level),
+                         ("agent", "lider", "--role", "lead")):
+                r = subprocess.run(
+                    [sys.executable, BOARD, "--db", tpl, *argv],
+                    capture_output=True, text=True, timeout=60)
+                if r.returncode != 0:
+                    self.fail(f"plantilla {argv} fallo: "
+                              f"{r.stderr}{r.stdout}")
+            con = sqlite3.connect(tpl)
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            con.close()
+            self._templates[(mode, level)] = tpl
+        shutil.copyfile(tpl, self.db)
+        marker = tpl + ".board-marker.json"
+        if os.path.exists(marker):
+            shutil.copyfile(marker, self.db + ".board-marker.json")
 
     def placement(self, url="https://x.example/p/1", status="published",
                   **extra):
@@ -69,7 +98,8 @@ class CampanaTest(Harness):
         self.board("agent", "lider", "--role", "lead")
         self.assertEqual([a["action"] for a in self.actions()],
                          ["campana-sin-placements"])
-        self.board("init", "--objective", "otra", "--mode", "investigar")
+        self.board("init", "--objective", "otra", "--mode", "investigar",
+                   "--force-new")
         self.board("publish", "lider", "mode-change", "a campana", "--meta",
                    self.meta(**{"from": "investigar",
                                 "to": "campana/estandar",
@@ -158,7 +188,7 @@ class CampanaTest(Harness):
         snap = self.board("snapshot", "--campaign", "--json")["campaign"]
         self.assertEqual(snap["redemptions_total"], 1)
         self.assertEqual(len(snap["count_regressions"]), 1)
-        self.assertEqual(snap["redemptions_by_wave"], {"1": 2})
+        self.assertEqual(snap["redemptions_by_wave"], {"1": 1})
 
     def test_next_actions_caducado_y_warning(self):
         self.init("campana")
@@ -232,26 +262,44 @@ class CampanaTest(Harness):
 
 class InvestigarProtocolTest(Harness):
     def claim_con_dos_raices(self):
+        self.board("agent", "investigador", "--role", "investiga")
         q = self.board("publish", "lider", "question", "subpregunta?")
-        c = self.board("publish", "lider", "claim", "X es verdad",
+        ans = self.board("answer", str(q["seq"]), "investigador",
+                         "respuesta con dos raices")
+        self.board("ack", "lider", str(ans["seq"]), "ajusto")
+        c = self.board("publish", "investigador", "claim", "X es verdad",
                        "--reply-to", str(q["seq"]))
         for i, grupo in enumerate(("estudio-a", "estudio-b")):
-            self.board("publish", "lider", "source", f"fuente {i}",
+            self.board("publish", "investigador", "source", f"fuente {i}",
                        "--reply-to", str(c["seq"]), "--meta", self.meta(
                            url=f"https://{grupo}.example", date="2026-12-01",
                            primary=True, independence_group=grupo))
+        self.board("verdict", str(c["seq"]), "--by", "lider",
+                   "--status", "confirmed", "--final-severity", "media",
+                   "--reason", "dos raices independientes",
+                   "--evidence", "reproducido")
         return c
 
-    def protocol(self, **extra):
+    def protocol(self, supersedes=None, **extra):
         m = dict(question="conviene X?", threshold="mejora >=10%",
-                 decision="si se cumple adoptar; si no quedarse")
+                 decision="si se cumple adoptar; si no quedarse",
+                 queries=["x beneficios", "x limites"],
+                 inclusion=["primarias"], exclusion=["blogs"],
+                 cutoff="2026-12-20",
+                 stop_rule="parar al saturar o al llegar al corte")
         m.update(extra)
-        return self.board("publish", "lider", "protocol", "protocolo",
-                          "--meta", self.meta(**m))
+        args = ["publish", "lider", "protocol", "protocolo",
+                "--meta", self.meta(**m)]
+        if supersedes is not None:
+            args += ["--supersedes", str(supersedes)]
+        return self.board(*args)
 
     def test_protocol_validacion_fail_closed(self):
         self.init("investigar", "profundo")
-        base = dict(question="q?", threshold="t", decision="d")
+        base = dict(question="q?", threshold="t", decision="d",
+                    queries=["x beneficios"], inclusion=["primarias"],
+                    exclusion=["blogs"], cutoff="2026-12-20",
+                    stop_rule="parar al saturar")
         for bad in ({k: v for k, v in base.items() if k != "question"},
                     {k: v for k, v in base.items() if k != "threshold"},
                     {k: v for k, v in base.items() if k != "decision"},
@@ -262,21 +310,25 @@ class InvestigarProtocolTest(Harness):
                     {**base, "inclusion": [1]}):
             self.board("publish", "lider", "protocol", "malo", "--meta",
                        self.meta(**bad), expect_ok=False)
-        ev = self.protocol(queries=["x beneficios", "x limites"],
-                           inclusion=["primarias"], exclusion=["blogs"])
+        ev = self.protocol()
         self.assertEqual(ev["meta"]["threshold"], "mejora >=10%")
-        # Umbral numerico tambien vale.
-        self.protocol(threshold=0.1)
+        # Umbral numerico tambien vale, como enmienda del vigente.
+        self.protocol(supersedes=ev["seq"], threshold=0.1,
+                      amendment_reason="umbral numerico equivalente",
+                      amendment_date="2026-12-20")
 
     def test_close_profundo_exige_protocol(self):
         self.init("investigar", "profundo")
         self.assertEqual(len(self.actions("protocol-pendiente")), 1)
-        self.claim_con_dos_raices()
+        r = self.board("publish", "lider", "question", "subpregunta?",
+                       expect_ok=False)
+        self.assertIn("protocol", r.stderr + r.stdout)
         r = self.board("close", "--outcome", "success", "--reason", "ok",
                          "--cost-unknown-reason", "test sin coste",
                        expect_ok=False)
         self.assertIn("protocol", r.stderr + r.stdout)
         self.protocol()
+        self.claim_con_dos_raices()
         self.assertEqual(self.actions("protocol-pendiente"), [])
         snap = self.board("snapshot", "--research", "--json")["research"]
         self.assertTrue(snap["protocol"])

@@ -468,7 +468,7 @@ _CONFUSABLES.update({
     "ъ": "b", "Ъ": "b", "ы": "b", "Ы": "b", "ь": "b", "Ь": "b",
     "э": "e", "Э": "e", "я": "r", "Я": "r",
     # 675: palochka e iota cirilica/latina, glifo de l/i
-    "Ӏ": "l", "ӏ": "l", "Ꙇ": "l", "ꙇ": "l", "ɩ": "l",
+    "Ӏ": "l", "ӏ": "l", "Ꙇ": "l", "ꙇ": "l",
 })
 # Minusculas cherokee (U+AB70..) pliegan igual que sus mayusculas.
 for _i in range(0x13A0, 0x13F5):

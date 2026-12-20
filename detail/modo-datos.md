@@ -27,3 +27,7 @@ las dos; checks `baseline_y_after`, `split_declarado`):
   que describe el corte tiempo/grupo sin fuga), p. ej. en la
   measurement baseline o en una `decision`. Sin split registrado, el
   numero no cierra aunque el par exista.
+Puertas genericas siempre, en cualquier modo: `sin_tareas_abiertas`
+y las puertas por artefacto pendiente (lista en
+`detail/pizarra.md`) bloquean `close success` aunque el artefacto
+sea de otro modo.

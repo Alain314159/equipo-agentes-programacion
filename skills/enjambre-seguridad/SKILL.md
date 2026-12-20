@@ -1,6 +1,6 @@
 ---
 name: enjambre-seguridad
-description: Extracto de Enjambre para agentes de seguridad/auditoría: modo seguridad, pipeline de hallazgos, pizarra, brief, perfiles/permisos y puertas de cierre. La skill completa vive en la raíz del repo equipo-programacion (núcleo ~13,5 KB + el detail del modo, carga progresiva); este extracto junta seguridad+auditar+pizarra+brief en un solo fichero para el agente de perfil, sin cargar el resto de modos. Si diverge de la raíz, manda la raíz (SKILL.md + detail/).
+description: Extracto de Enjambre para agentes de seguridad/auditoría: modo seguridad, pipeline de hallazgos, pizarra, brief, perfiles/permisos y puertas de cierre. La skill completa vive en la raíz del repo equipo-programacion (núcleo + el detail del modo, carga progresiva); este extracto junta seguridad+auditar+pizarra+brief en un solo fichero para el agente de perfil, sin cargar el resto de modos. Si diverge de la raíz, manda la raíz (SKILL.md + detail/).
 ---
 
 # Enjambre — extracto seguridad/auditar
@@ -12,12 +12,17 @@ Herramienta: `scripts/board.py` (SQLite, stdlib). `B` =
 `python3 <repo>/scripts/board.py --db <trabajo>/board.db`, donde
 `<repo>` es la raíz del repo equipo-programacion —no esta carpeta del
 extracto (`skills/enjambre-seguridad/`), que no contiene `scripts/`—.
-**Identidad sin autenticación (residual)**: pizarra local, el nombre
-es una etiqueta, no una credencial; con shell y el mismo uid se actúa
-con cualquier nombre. Las puertas de líder/independencia/ack son
-integridad de proceso frente a agentes que usan la CLI, no seguridad
-frente a un actor local decidido (`--by` en `agent`/`agent-status`
-para cambios sobre otro; detalle en `detail/pizarra.md` del repo).
+**Identidad: token por agente (residual mismo uid)**: el nombre es
+una etiqueta, no una credencial; la credencial es el token por
+agente que `launch` acuña (solo su sha256 en la pizarra, token solo
+en su brief 0600; el coordinador nace líder en la pizarra aunque su
+perfil sea no-líder). Con hash, actuar como el agente exige
+`--agent-token` o `ENJAMBRE_AGENT_TOKEN`; legado sin hash igual. A
+mano: `--mint-token`/`--token-hash <sha256>`; rotación solo líder,
+`agent <nombre> --role <rol> --rotate-token --by <lider> --by-token
+<token-lider>` (un coordinador no-líder no rota ni ingiere).
+Residual: mismo uid puede leer briefs ajenos/db; integridad de
+proceso, no frontera OS (`detail/pizarra.md` del repo).
 Crear: `B init --objective ... --mode seguridad|auditar --level profundo`.
 Cerrar: `B close --outcome success|failed|dissolved|abandoned --reason ...`
 con `--report-resultado/--report-evidencia/--report-pendiente` y coste
@@ -25,8 +30,23 @@ con `--report-resultado/--report-evidencia/--report-pendiente` y coste
 `--cost-unknown-reason`, nunca ambos, cero no es conocido; `cost`
 durante el trabajo registra un incremento con `--idempotency-key`,
 reintento seguro —sin clave, duplicado exacto en 120 s tampoco cuenta
-salvo `--force`—). Sin informe no hay success: `--agent <coordinador>`; `final-report` solo líder vigente no rechazado (`B report`); ack puerta cierre. Sin responder: leer pizarra; sin informe/cierre=NO terminado.
-Tras close no se muta; run nuevo solo `init --force-new`.
+salvo `--force`—). Sin informe no hay success: `--agent <coordinador>`; `final-report` solo líder vigente no rechazado (`B report`); ack puerta cierre. Auditar sin findings: `close --report-coverage '<zonas>'` con el informe (o `meta.coverage`; check `cobertura_o_findings`), no cierra vacuo. Sin responder: leer pizarra; sin informe/cierre=NO terminado.
+Tras close no se muta; run nuevo solo `init --force-new`; re-cierre
+solo `close --force --reason '<motivo>' --agent <lider>` y close
+no-success con trabajo vivo exige `--agent <lider>` + `--reason`.
+Coste por tarea: `task-status done --cost-unknown-reason '<motivo>'`
+si el runtime no entrega usage; el coordinador ingiere el real con
+`enjambre.py --db <db> --by <lider> [--by-token <token-lider>] ingest-usage uso.jsonl`
+(idempotente por session). Autoría de `cost`: `--agent <dueno>`
+(con su token), `--by <lider>` o `--lease-token <lease>` (vale tras
+done); ajeno/sin `--agent` con dueño se rechaza. `report` da
+`cost_coverage` + aviso `coste-cobertura-parcial`; Gemini sin
+`usageMetadata` -> `usage=null`, no se inventa. Puertas genéricas
+en cualquier modo: `sin_tareas_abiertas` + artefacto pendiente
+(hypothesis/contract/integration/findings/questions/claims/
+placements/incidents/approval-request/paridad/mediciones/
+seguridad) bloquean success; `integracion_profunda` también en
+arreglar/crear/refactorizar profundo con done solapadas.
 
 ## Modo seguridad (buscar fallos / divulgación)
 
@@ -73,7 +93,9 @@ Severidad por impacto demostrado con prerrequisitos reales.
   '{"location":"ruta:línea","scenario":"...","evidence":"...",
   "fix":"...","check":"..."}'` (nace proposed).
 - **Canónico**: deduplicar por causa raíz; duplicados se retiran con
-  `reject --reason "duplicado de #<seq>"`; meta `impact/risk/exposure/effort`, `bucket`.
+  `reject --reason "duplicado de #<seq>"`; meta numérica 0-10
+  `impact/risk/exposure/effort` (si viene; `"impact":"media"` se
+  rechaza) y `bucket` en `hacer-ya|planificar|vigilar|no-hacer`.
 - **Veredicto**: verificador independiente (nunca el autor, la pizarra lo
   bloquea): `B verdict <seq> --by <verificador> --status
   confirmed|uncertain|rejected --final-severity critica|alta|media|baja
@@ -92,9 +114,13 @@ Severidad por impacto demostrado con prerrequisitos reales.
   `scope:"retest_exception:<seq>"`, `hash` y `expires` ISO. La
   approval es siempre estructurada, nunca prosa (`deploy:<artefacto>`,
   `parity_exempt:<tarea>`, `zone_change:<tarea>:<origen>-><destino>`
-  o token sin espacios; solo cuenta de líder sin caducar y atada a su
+  o token sin espacios; scope canónico —` Deploy:app ` =
+  `deploy:app`—, `expires` máximo 730 días, `hash` hex 7-64 no
+  trivial en todo scope y se conserva tal cual, la huella del objeto
+  va en el sello; solo cuenta de líder sin caducar y atada a su
   objeto). Cierre auditar: sin findings pending/uncertain, confirmados
-  con retest/excepción y cobertura o findings decididos.
+  con retest/excepción y cobertura o findings decididos
+  (`--report-coverage` si no hay findings).
 - **Búsqueda negativa**: «sin hallazgos» solo con herramienta, consulta
   exacta, alcance, resultado cero y límites registrados.
 - **Estricta** (profundo/defecto seguridad): alcance/criterio antes de
@@ -118,16 +144,16 @@ Severidad por impacto demostrado con prerrequisitos reales.
 | Comando | Cuándo |
 |---|---|
 | `init --mode --level [--force-new]` / `close --outcome` | enrutado y cierre |
-| `agent [--by]` / `agent-status <nombre> planned\|active\|done [--by]` | registrar/estado; `--by` líder si actúas sobre otro |
+| `agent [--mint-token\|--rotate-token --by <lider> --by-token <token>]` / `agent-status <nombre> planned\|active\|done [--by]` | registrar/estado y token (identidad arriba) |
 | `task/claim/task-status` | montar y repartir |
 | `publish finding --meta {...}` / `verdict` | pipeline auditoría |
 | `verdict`/`reject`/`answer` | verdict solo finding/claim, confirmed=`--evidence`, nunca autor; reject solo retirables (resto supersedes); answer nunca auto/rechazada |
 | `publish security-scope/poc/disclosure --meta {...}` | modo seguridad |
 | `publish` (`--namespace`, `--supersedes`) | hechos, decisiones |
-| `inbox [--digest]` / `ack` / `ack-all` / `wait` | buzón; ack solo important/critical |
+| `inbox [--digest]` / `ack` / `ack-all [--include-important]` / `wait` | buzón; ack-all sin el flag solo info, con él también important/critical |
 | `context [--delta] [--namespace]` | paquete mínimo por referencias |
-| `reserve/release` | dueño único por zona |
-| `heartbeat` / `reclaim [--by] [--task <id>]` / `next-actions` | alquiler, caídos (todas las caducadas, o solo `--task`), acciones |
+| `reserve` / `release [--task] [--lease-token] [--by <lider>]` | dueño único; liberar tarea viva exige lease vigente o líder (fencing) |
+| `heartbeat [--token <lease>]` / `reclaim [--by] [--task <id>]` / `next-actions` | alquiler; heartbeat sin token con tarea viva = `ok:false`, no renueva; caídos (todas, o solo `--task`) |
 | `snapshot [--findings\|--security\|…]` / `watch` / `report` / `cost --idempotency-key` | estado y métricas |
 | `backup <ruta> [--force]` / `restore <ruta> --yes` / `integrity` | copia validada, restauración validada antes de tocar destino, chequeo (sale 1 si corrupta) |
 | `serve --socket` / `--socket` / `batch` | muchos agentes |

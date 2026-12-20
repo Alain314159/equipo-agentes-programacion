@@ -22,6 +22,11 @@ PARADA/ESCALADO: <cuando parar, aparcar o pedir decision, y a quien>
 SUPUESTOS: <cada supuesto asumido y como se invalida>
 ```
 
+`launch` acuna un token por agente: solo su sha256 entra en la
+pizarra y el token viaja solo en el brief 0600 de ese agente
+(`ENJAMBRE_AGENT_TOKEN`); el coordinador nace lider en la pizarra
+aunque su perfil/rol sea no-lider. Detalle en `detail/pizarra.md`.
+
 **Perfil y skills por agente (opcional, aditivo).** Un agente del plan del
 lanzador puede llevar `perfil` y/o `skills` extra (nombre logico o ruta
 contenida en las raices de skills). La biblioteca vive **dentro del repo**:

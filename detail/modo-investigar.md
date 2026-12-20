@@ -119,3 +119,7 @@ confirmado con >=2 raices independientes y >=1 fuente primaria, y
 ningun claim fuera de confirmado/rechazado) y, en profundo,
 `protocol` (protocolo pre-registrado completo antes de la primera
 question/claim/source). `snapshot --research` muestra el estado.
+Puertas genericas siempre, en cualquier modo: `sin_tareas_abiertas`
+y las puertas por artefacto pendiente (lista en
+`detail/pizarra.md`) bloquean `close success` aunque el artefacto
+sea de otro modo.

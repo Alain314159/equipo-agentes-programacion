@@ -33,8 +33,11 @@
 
 Solo biblioteca estandar.
 """
+import json
 import os
 import re
+import sys
+import unicodedata
 import shutil
 import subprocess
 import tempfile
@@ -307,6 +310,202 @@ class DocsCoherenciaTest(unittest.TestCase):
                 self.assertLessEqual(
                     os.path.getsize(os.path.join(detalle, nombre)), 10000,
                     "detail/%s supera el techo de 10.000 B" % nombre)
+
+
+def _norm(texto):
+    """Minusculas sin acentos y espacios colapsados: compara la misma
+    frase canonica entre SKILL/detail (ascii) y README/extracto."""
+    texto = unicodedata.normalize("NFKD", texto)
+    texto = "".join(c for c in texto if not unicodedata.combining(c))
+    return re.sub(r"\s+", " ", texto.casefold())
+
+
+class DocsDivergenciasR3Test(unittest.TestCase):
+    """R3 v12/v15 (617-625, 561/562/564): cada divergencia doc<->codigo
+    cazada en la ronda pone rojo este test si vuelve. Los ejemplos de
+    ingest-usage y rotacion se EJECUTAN tal cual estan escritos en
+    cada doc (solo se sustituyen los placeholders), no se copian."""
+
+    CUATRO = (("SKILL.md",), ("README.md",), ("detail", "pizarra.md"),
+              ("skills", "enjambre-seguridad", "SKILL.md"))
+
+    def _doc(self, *partes):
+        with open(os.path.join(ROOT, *partes), encoding="utf-8") as fh:
+            return _norm(fh.read())
+
+    def test_identidad_token_coherente_en_las_cuatro_docs(self):
+        for partes in self.CUATRO:
+            texto = self._doc(*partes)
+            for marca in ("token por agente", "brief 0600", "sha256",
+                          "enjambre_agent_token", "--agent-token",
+                          "--rotate-token", "--by-token",
+                          "etiqueta, no una credencial",
+                          "residual", "mismo uid"):
+                self.assertIn(marca, texto, (partes, marca))
+            self.assertNotIn("sin autenticacion", texto, partes)
+            self.assertNotIn("sin auth", texto, partes)
+        for nombre in sorted(os.listdir(os.path.join(ROOT, "detail"))):
+            if nombre.endswith(".md"):
+                texto = self._doc("detail", nombre)
+                self.assertNotIn("sin autenticacion", texto, nombre)
+                self.assertNotIn("identidad sin auth", texto, nombre)
+
+    def test_ingest_close_coste_en_las_cuatro_docs(self):
+        for partes in self.CUATRO:
+            texto = self._doc(*partes)
+            for marca in ("ingest-usage uso.jsonl",
+                          "--report-coverage", "cobertura_o_findings",
+                          "re-cierre", "--agent <lider>",
+                          "no-success con trabajo vivo",
+                          "task-status done --cost-unknown-reason",
+                          "cost_coverage", "coste-cobertura-parcial",
+                          "usagemetadata", "usage=null",
+                          "--lease-token", "sin_tareas_abiertas",
+                          "artefacto pendiente",
+                          "integracion_profunda"):
+                self.assertIn(marca, texto, (partes, marca))
+            # El orden que falla (exit 2) no puede volver a ninguna doc.
+            self.assertNotIn("ingest-usage --db", texto, partes)
+
+    def test_approval_tabla_pizarra_y_meta_numerica(self):
+        for partes in (("README.md",), ("detail", "pizarra.md"),
+                       ("skills", "enjambre-seguridad", "SKILL.md")):
+            texto = self._doc(*partes)
+            for marca in ("deploy:app", "730 dias", "no trivial",
+                          "se conserva tal cual"):
+                self.assertIn(marca, texto, (partes, marca))
+        pizarra = self._doc("detail", "pizarra.md")
+        for marca in ("--mint-token", "--token-hash",
+                      "ack-all [--include-important]",
+                      "solo info", "release", "fencing",
+                      "heartbeat", "ok:false",
+                      "hypothesis_con_experiment",
+                      "contract_sin_breaking_pendiente",
+                      "integration_resuelta", "findings_sin_verdict",
+                      "preguntas_sin_responder", "claims_sin_fuentes",
+                      "placements_pendientes", "incidentes_abiertos",
+                      "approval_request_pendiente", "paridad_pendiente",
+                      "mediciones_sin_par", "seguridad_pendiente",
+                      "_board.approval_object"):
+            self.assertIn(marca, pizarra, marca)
+        for partes in (("README.md",), ("detail", "modo-auditar.md"),
+                       ("skills", "enjambre-seguridad", "SKILL.md")):
+            texto = self._doc(*partes)
+            for marca in ("0-10", "hacer-ya", "no-hacer"):
+                self.assertIn(marca, texto, (partes, marca))
+            self.assertIn("media", texto, partes)
+
+    def test_puertas_genericas_e_integracion_en_details(self):
+        for modo in SkillCargaProgresivaTest.MODOS:
+            texto = self._doc("detail", "modo-%s.md" % modo)
+            self.assertIn("sin_tareas_abiertas", texto, modo)
+            self.assertIn("artefacto pendiente", texto, modo)
+        for modo in ("arreglar", "crear", "refactorizar"):
+            texto = self._doc("detail", "modo-%s.md" % modo)
+            self.assertIn("integracion_profunda", texto, modo)
+            self.assertIn("merged_sha", texto, modo)
+
+    def test_extracto_sin_deriva_contra_la_raiz(self):
+        # Cada fragmento canonico debe estar en el extracto Y en su
+        # doc raiz: si la raiz cambia la frase y el extracto no, rojo.
+        extracto = self._doc("skills", "enjambre-seguridad", "SKILL.md")
+        self.assertNotIn("13,5 kb", extracto)
+        pares = (
+            (("SKILL.md",), "token por agente"),
+            (("SKILL.md",), "--report-coverage"),
+            (("SKILL.md",), "ingest-usage uso.jsonl"),
+            (("detail", "pizarra.md"), "--include-important"),
+            (("detail", "pizarra.md"), "730 dias"),
+            (("detail", "pizarra.md"), "sin_tareas_abiertas"),
+            (("detail", "modo-auditar.md"), "0-10"),
+            (("README.md",), "cost_coverage"),
+            (("README.md",), "usagemetadata"),
+        )
+        for partes, marca in pares:
+            self.assertIn(marca, self._doc(*partes), (partes, marca))
+            self.assertIn(marca, extracto, ("extracto", marca))
+
+    def test_opciones_documentadas_existen_en_codigo(self):
+        codigo = ""
+        scripts = os.path.join(ROOT, "scripts")
+        for nombre in sorted(os.listdir(scripts)):
+            if nombre.endswith(".py"):
+                with open(os.path.join(scripts, nombre),
+                          encoding="utf-8") as fh:
+                    codigo += fh.read()
+        docs = [("SKILL.md",), ("README.md",),
+                ("skills", "enjambre-seguridad", "SKILL.md")]
+        docs += [("detail", n) for n in
+                 sorted(os.listdir(os.path.join(ROOT, "detail")))
+                 if n.endswith(".md")]
+        for partes in docs:
+            with open(os.path.join(ROOT, *partes),
+                      encoding="utf-8") as fh:
+                opciones = set(re.findall(r"--[a-z][a-z0-9-]*", fh.read()))
+            # --report-* es notacion de prefijo, no una opcion.
+            opciones.discard("--report-")
+            for opcion in sorted(opciones):
+                self.assertIn(opcion, codigo, (partes, opcion))
+
+    def test_ejemplos_ingest_y_rotacion_ejecutables_tal_cual(self):
+        board = os.path.join(ROOT, "scripts", "board.py")
+        enjambre = os.path.join(ROOT, "scripts", "enjambre.py")
+
+        def corre(argv):
+            r = subprocess.run(argv, capture_output=True, text=True,
+                               timeout=60)
+            return r
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "board.db")
+            r = corre([sys.executable, board, "--db", db, "init",
+                       "--objective", "Docs R3", "--mode", "arreglar",
+                       "--level", "estandar"])
+            self.assertEqual(r.returncode, 0, r.stderr)
+            tokens = {}
+            for nombre, rol in (("lider", "lead"), ("impl", "impl")):
+                r = corre([sys.executable, board, "--db", db, "agent",
+                           nombre, "--role", rol, "--mint-token"])
+                self.assertEqual(r.returncode, 0, r.stderr)
+                tokens[nombre] = json.loads(r.stdout)["agent_token"]
+            corre([sys.executable, board, "--db", db, "task", "t1",
+                   "--title", "Tarea docs"])
+            for i, partes in enumerate(self.CUATRO):
+                with open(os.path.join(ROOT, *partes),
+                          encoding="utf-8") as fh:
+                    texto = re.sub(r"\s+", " ", fh.read())
+                # ingest-usage tal cual: placeholders sustituidos.
+                m = re.search(
+                    r"enjambre\.py --db <db> --by <lider> "
+                    r"\[--by-token <token-lider>\] ingest-usage "
+                    r"uso\.jsonl", texto)
+                self.assertIsNotNone(m, partes)
+                uso = os.path.join(tmp, "uso%d.jsonl" % i)
+                with open(uso, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps(
+                        {"agent": "impl", "task": "t1",
+                         "provider": "p", "model": "m", "input": 10,
+                         "output": 5, "session": "docs-%d" % i}) + "\n")
+                argv = [sys.executable, enjambre, "--db", db, "--by",
+                        "lider", "--by-token", tokens["lider"],
+                        "ingest-usage", uso]
+                r = corre(argv)
+                self.assertEqual(r.returncode, 0,
+                                 (partes, r.stdout, r.stderr))
+                self.assertEqual(json.loads(r.stdout)["inserted"], 1)
+                r = corre(argv)  # reingesta: duplicates, no duplica
+                self.assertEqual(json.loads(r.stdout)["duplicates"], 1)
+                # Rotacion tal cual esta escrita en esa doc.
+                m = re.search(
+                    r"agent <nombre> --role <rol> --rotate-token "
+                    r"--by <lider>\s*--by-token <token-lider>", texto)
+                self.assertIsNotNone(m, partes)
+                r = corre([sys.executable, board, "--db", db, "agent",
+                           "impl", "--role", "impl", "--rotate-token",
+                           "--by", "lider", "--by-token",
+                           tokens["lider"]])
+                self.assertEqual(r.returncode, 0, (partes, r.stderr))
+                self.assertTrue(json.loads(r.stdout)["agent_token"])
 
 
 class CiDocsTest(unittest.TestCase):

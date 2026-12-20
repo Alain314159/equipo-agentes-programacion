@@ -29,3 +29,7 @@ la dispersion (la mayor declarada en baseline/aa). Cada intento se
 registra ademas como `attempt` con `meta.change` y
 `meta.verdict` `keep|revert` (registro de intentos; la puerta que
 bloquea es el par de mediciones).
+Puertas genericas siempre, en cualquier modo: `sin_tareas_abiertas`
+y las puertas por artefacto pendiente (lista en
+`detail/pizarra.md`) bloquean `close success` aunque el artefacto
+sea de otro modo.

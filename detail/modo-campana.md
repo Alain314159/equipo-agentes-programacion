@@ -113,3 +113,7 @@ DM frio o mensajes no solicitados, comprar canjes/codigos/cuentas,
 incentivar contra los terminos, ocultar o enterrar el disclosure,
 esquivar un ban o warning con otra cuenta. Si un canal solo funciona
 haciendo eso, ese canal queda fuera de la campana.
+Puertas genericas siempre, en cualquier modo: `sin_tareas_abiertas`
+y las puertas por artefacto pendiente (lista en
+`detail/pizarra.md`) bloquean `close success` aunque el artefacto
+sea de otro modo.

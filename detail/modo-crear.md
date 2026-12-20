@@ -77,3 +77,11 @@ Formato: `publish <autor> phase0 "..." --meta
 placeholders rechazados. Es el registro de la fase 0 de arriba
 (precedente/hotspot/vigencia), no un tramite aparte: publicarlo al
 terminar el analisis, antes de especificar.
+En nivel profundo, si dos tareas `done` solapan archivos, se exige
+ademas `integration` merged cuyo `merged_sha` case un `test-result`
+verde y cuyo autor no sea ninguno de los duenos solapados (check
+`integracion_profunda`, igual que en arreglar/refactorizar).
+Puertas genericas siempre, en cualquier modo: `sin_tareas_abiertas`
+y las puertas por artefacto pendiente (lista en
+`detail/pizarra.md`) bloquean `close success` aunque el artefacto
+sea de otro modo.

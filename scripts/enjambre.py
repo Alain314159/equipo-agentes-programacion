@@ -132,29 +132,39 @@ def _lista_str(v):
     return isinstance(v, list) and all(isinstance(x, str) for x in v)
 
 
-# Controles bidi (embeddings/overrides/aislados y marcas): no parten
-# la linea, la reordenan visualmente en el brief (clase Trojan Source).
-_BIDI = frozenset("\u200e\u200f\u202a\u202b\u202c\u202d\u202e"
-                  "\u2066\u2067\u2068\u2069")
-
-
 def _rompe_linea(s):
-    """Controles Cc (incl. LF/CR/VT/FF/TAB, NEL U+0085 y C1),
-    separadores Zl/Zp (U+2028/U+2029) y controles bidi: parten o
-    reordenan la linea del brief igual que un \n. Todo texto libre
-    del plan que se inyecta en brief/registro se rechaza con esto
-    (objective/title/motivo en R3; el resto en R4 seq 446)."""
-    return any(unicodedata.category(c) in ("Cc", "Zl", "Zp")
-               or c in _BIDI for c in s)
+    """Caracteres que parten, reordenan u ocultan texto en la linea
+    del brief, por categoria Unicode, no por lista (una lista de
+    controles bidi dejo fuera U+061C ARABIC LETTER MARK, R5 seq 555,
+    y la siguiente asignacion Unicode dejaria fuera otro): Cc
+    (controles, incl. LF/CR/VT/FF/TAB, NEL U+0085 y C1, sin
+    excepcion), Cf (formato: marcas y embeddings/overrides/aislados
+    bidi, soft hyphen U+00AD, word joiner U+2060, BOM U+FEFF,
+    invisibles U+2060-U+2064, tags), Zl/Zp (U+2028/U+2029). Sin
+    excepciones Cf: ZWJ U+200D/ZWNJ U+200C tambien se rechazan
+    (fail-closed; el brief es para agentes, ningun campo del plan
+    necesita union de emoji ni ortografia persa/arabe, y un ZWJ
+    suelto es invisible). Texto legitimo ES/EN (acentos, n, emoji
+    simple) no es Cf/Cc/Zl/Zp y pasa. Todo texto libre del plan que
+    se inyecta en brief/registro se rechaza con esto."""
+    return any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp")
+               for c in s)
 
 
 def _meta_insegura(meta):
     """Claves que el lanzador persiste en la meta de la tarea: el plan
-    no las suplanta. Y separadores que sobreviven crudos a json.dumps
-    (Zl/Zp, NEL, bidi) en claves/valores: parten o reordenan la linea
+    no las suplanta. Y formato/separadores que sobreviven crudos a
+    json.dumps en claves/valores: parten o reordenan la linea
     al renderizar el registro (un \n en meta va escapado en JSON y
     no rompe nada). Iterativo con guarda de ciclos/nodos: validate
     no crashea ni se cuelga con tipos raros por API dict."""
+    # En meta, un Cc < U+0020 va escapado en JSON y no rompe nada;
+    # el resto de _rompe_linea (Cf, Zl/Zp y Cc >= U+007F: DEL, NEL y
+    # C1) sobrevive crudo a json.dumps(ensure_ascii=False).
+    def _crudo_en_json(x):
+        return any(unicodedata.category(c) in ("Cf", "Zl", "Zp")
+                   or (unicodedata.category(c) == "Cc" and ord(c) >= 0x7f)
+                   for c in x)
     reservadas = {"agent", "owner", "kind", "kind_original", "reviews",
                   "perfil", "permisos", "permisos_origen",
                   "avisos_permisos"}
@@ -166,9 +176,8 @@ def _meta_insegura(meta):
         if n > 10000:
             return "demasiado grande"
         if isinstance(x, str):
-            if any(unicodedata.category(c) in ("Zl", "Zp")
-                   or c == "\x85" or c in _BIDI for c in x):
-                return "separador unicode/bidi en texto"
+            if _crudo_en_json(x):
+                return "formato/separador unicode en texto"
         elif isinstance(x, (dict, list, tuple)):
             if id(x) in vistos:
                 continue

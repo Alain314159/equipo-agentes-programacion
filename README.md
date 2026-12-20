@@ -115,10 +115,10 @@ TOKEN=$($B claim implementa implementador | campo lease_token)
 $B publish implementador test-result "suite verde" --task implementa \
    --confidence verified \
    --meta "{\"command\":\"python3 -m unittest discover -s tests\",\"exit_code\":0,\"sha\":\"$SHA\"}"
-$B task-status implementa done --evidence "tests en verde" \
-   --by implementador --lease-token "$TOKEN"
 $B cost implementa --agent implementador \
    --input-tokens 12000 --output-tokens 3000 --provider ejemplo
+$B task-status implementa done --evidence "tests en verde" \
+   --by implementador --lease-token "$TOKEN"
 $B next-actions
 $B snapshot
 $B report
@@ -139,8 +139,9 @@ modo se registra con `publish <agente> mode-change "..." --meta
 '{"from":"arreglar","to":"crear/estandar","reason":"..."}'`. Si un
 agente cae, su alquiler de tarea caduca a los 15 min sin latido y
 `reclaim` la recupera. Con decenas de agentes, el coste es arrancar
-Python por comando: usa el proceso residente (`serve --socket <ruta>` y
-cliente `board.py --socket <ruta> --db <db> <comando>`) o `batch`.
+Python por comando: usa el proceso residente (`board.py --db <db> serve
+--socket <ruta>` y cliente `board.py --socket <ruta> <comando>`, sin
+`--db`: la db es la servida y el daemon lo rechaza) o `batch`.
 
 Auditoría sobre la pizarra (bruto → canónico → veredicto → prioridad →
 retest, detalle en `SKILL.md`). Auditor y verificador se registran
@@ -195,19 +196,44 @@ python3 scripts/enjambre.py verify --db work/lanzador/board.db \
 Perfiles de agente en el plan: cada agente puede llevar `perfil`
 (nombre) y/o `skills` (nombres lógicos o rutas contenidas en las
 raíces de skills). La biblioteca vive dentro del repo:
-`manifiesto.json` (v2) y `perfiles/` en la raíz, resueltos relativos
-al script, así que un plan compartido funciona en otra máquina sin
-definir nada; `perfiles_dir` del plan es solo un override, y esa
-carpeta debe contener un `manifiesto.json` con la forma
+`manifiesto.json` (v2), `perfiles/` y `skills/` en la raíz, resueltos
+relativos al script, así que un plan compartido con un perfil de la
+biblioteca funciona en otra máquina sin definir nada (clon limpio,
+`HOME` vacío): las skills referenciadas por el manifiesto viajan en el
+repo como snapshot versionado en `skills/<nombre>/SKILL.md` (copia
+congelada de la skill de origen; actualizarla es copiar de nuevo y
+versionar el cambio; el snapshot es solo el `SKILL.md`, así que una
+skill que referencia `references/`, `workflows/` o `scripts/` propios
+necesita su instalación de origen para esos archivos — el brief lleva
+el texto, no esos adjuntos), y `equipo-programacion` resuelve a la
+`SKILL.md` de la raíz del repo, sin copiarse. Las raíces de
+resolución de un nombre lógico, en orden, son: `skills_dir` del plan
+(texto o lista), `ENJAMBRE_SKILLS_DIR` (rutas separadas por `:`),
+`skills/` del repo, el padre del repo y `~/workspace/custom-skills`;
+declarar `skills_dir`/`ENJAMBRE_SKILLS_DIR` es el override para usar
+otras copias. `perfiles_dir` del plan es solo un override de la
+biblioteca, y esa carpeta debe contener un `manifiesto.json` con la
+forma
 `{"version": 2, "perfiles": {"<nombre>": {"archivo": "<ruta relativa>", "skills": ["<nombre>", ...], "permisos": {"fs": "solo-lectura|lab|escritura", "write": ["<ruta>", ...], "exec": "no|lab|si", "red": false, "board": "publish"}}}}`.
-El texto, las skills y los permisos del perfil se inyectan en el
-brief de ese agente; `validate` falla si el perfil o alguna skill no
-existen, si una tarea `write` cae fuera de `permisos.write`, o si el
-plan intenta ampliar los permisos del perfil (solo puede
-estrecharlos). En modo seguridad, un agente sin perfil se rechaza
-salvo `sin_perfil_motivo` explícito, que queda registrado; `launch`
-persiste agent/kind/reviews/perfil/permisos en la pizarra, con los
-hashes sha256 de perfil, manifiesto y skills. Límite honesto: esa
+El manifiesto v2 exige `permisos` por perfil: sin permisos es error
+de esquema, en cualquier modo (omitirlos no desactiva la puerta en
+silencio). Una biblioteca v1 legada (sin `version` o `version: 1`)
+sin permisos nunca pasa en silencio: en modo seguridad se aplica
+solo-lectura por defecto (`write: []`, toda tarea `write` se rechaza)
+y fuera de seguridad se conserva el comportamiento legado sin puerta
+del manifiesto, en ambos casos con aviso en el brief y en el
+registro de la pizarra. El texto, las skills y los permisos del
+perfil se inyectan en el brief de ese agente; `validate` falla si el
+perfil o alguna skill no existen, si una tarea `write` cae fuera de
+`permisos.write`, o si el plan intenta ampliar los permisos del
+perfil (solo puede estrecharlos). En modo seguridad, un agente sin
+perfil se rechaza salvo `sin_perfil_motivo` explícito (una línea, sin
+caracteres de control, máximo 200 caracteres, como `objective`),
+que queda registrado; `launch` persiste
+agent/kind/reviews/perfil/permisos en la pizarra, con los hashes
+sha256 de perfil, manifiesto y skills, y rechaza si un brief destino
+ya existe en `--out` (nunca sobrescribe ni borra briefs de un run
+anterior: `--out` nuevo por run, como la db). Límite honesto: esa
 puerta es validate+registro; la pizarra no puede impedir una
 escritura en el sistema de archivos de un agente con shell y el
 mismo uid — prevenirla exige frontera del sistema operativo

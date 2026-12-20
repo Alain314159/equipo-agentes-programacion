@@ -2,11 +2,19 @@
 """Lanzador Enjambre: plan validado -> pizarra montada -> briefs -> verify.
 Secuencia reproducible en código; juicio en agentes.
 
-Perfiles: biblioteca versionada en el repo (manifiesto.json + perfiles/ junto
-a scripts/); `perfiles_dir` del plan es un override compatible. Skills por
-nombre lógico (resuelto contra raíces de skills) o ruta contenida en
-perfiles_dir/raíces. Permisos del manifiesto v2: `validate` rechaza tarea
-write fuera de permisos.write y el plan solo puede estrecharlos. Límite
+Perfiles: biblioteca versionada en el repo (manifiesto.json + perfiles/ +
+skills/ junto a scripts/; las skills referenciadas viajan como snapshot
+versionado en skills/<nombre>/SKILL.md y equipo-programacion resuelve a la
+SKILL.md de la raíz); `perfiles_dir` del plan es un override compatible.
+Skills por nombre lógico (raíces en orden: skills_dir del plan,
+ENJAMBRE_SKILLS_DIR, skills/ del repo, padre del repo,
+~/workspace/custom-skills) o ruta contenida en perfiles_dir/raíces.
+Permisos: manifiesto v2 los exige por perfil (sin permisos, error de
+esquema); v1 legado sin permisos en seguridad aplica solo-lectura por
+defecto (write=[]) y fuera de seguridad conserva el comportamiento legado,
+en ambos casos con aviso en brief y registro, nunca en silencio. `validate`
+rechaza tarea write fuera de permisos.write y el plan solo puede
+estrecharlos. Límite
 honesto: la pizarra no puede impedir una escritura en el sistema de
 archivos de un proceso con shell y el mismo uid; la puerta es
 validate+registro, prevenir exige frontera del sistema operativo.
@@ -130,7 +138,11 @@ def raices_skills(p):
         raices += declaradas or []
     env = os.environ.get("ENJAMBRE_SKILLS_DIR", "")
     raices += [r for r in env.split(os.pathsep) if r]
-    raices += [os.path.dirname(PERFILES_DEFECTO),
+    # skills/ del repo (snapshot versionado) antes que el padre del repo y
+    # que ~/workspace/custom-skills: un clon limpio valida sin definir nada.
+    # skills_dir/ENJAMBRE_SKILLS_DIR declarados siguen mandando (override).
+    raices += [os.path.join(PERFILES_DEFECTO, "skills"),
+               os.path.dirname(PERFILES_DEFECTO),
                os.path.expanduser("~/workspace/custom-skills")]
     vistas, salida = set(), []
     for r in raices:
@@ -153,6 +165,12 @@ def resolver_skill(p, ref, base_perfiles, quien):
     if "/" not in ref and "\\" not in ref and not ref.endswith(".md"):
         if not SKILL_LOGICA_RE.match(ref):
             return None, f"{quien}: nombre logico de skill invalido: {ref}"
+        if ref == "equipo-programacion":
+            # Es la propia SKILL.md del repo: resuelve a la raíz, no se
+            # copia a skills/ ni depende de raíces externas.
+            propia = os.path.join(PERFILES_DEFECTO, "SKILL.md")
+            if os.path.isfile(propia):
+                return os.path.realpath(propia), None
         for raiz in raices:
             cand = os.path.join(raiz, ref, "SKILL.md")
             if os.path.isfile(cand):
@@ -290,7 +308,12 @@ def cargar_manifiesto(base):
             errs.append(f"{quien}: frentes debe ser lista de textos")
         if "descripcion" in d and not _es_str(d["descripcion"]):
             errs.append(f"{quien}: descripcion debe ser texto")
-        if "permisos" in d:
+        if version == 2 and not isinstance(d.get("permisos"), dict):
+            # v2 sin permisos desactivaba la puerta solo-lectura en
+            # silencio: es error de esquema, en cualquier modo.
+            errs.append(f"{quien}: manifiesto v2 exige permisos por perfil "
+                        "(objeto; sin permisos no hay puerta solo-lectura)")
+        elif "permisos" in d and d["permisos"] is not None:
             norm_permisos(d["permisos"], quien, errs)
     frentes = datos.get("frentes", {})
     if not isinstance(frentes, dict) or not all(
@@ -323,7 +346,8 @@ def perfil_info(p, a_, cache=None):
     permisos efectivos y hashes. Sin perfil ni skills: como antes."""
     quien = f"agente {a_.get('name') if isinstance(a_, dict) else '?'}"
     info = {"errs": [], "texto": "", "skills": [], "permisos": None,
-            "perfil": None, "hashes": {}}
+            "perfil": None, "hashes": {}, "avisos": [],
+            "manifiesto_version": None, "permisos_origen": None}
     if not isinstance(a_, dict):
         info["errs"].append("agente debe ser objeto"); return info
     extra = a_.get("skills", [])
@@ -387,9 +411,36 @@ def perfil_info(p, a_, cache=None):
                             os.path.join(base, "manifiesto.json"))
             if _lista_str(datos.get("skills")):
                 refs += datos["skills"]
-            if "permisos" in datos:
+            version = (manifiesto or {}).get("version", 1)
+            info["manifiesto_version"] = version
+            if isinstance(datos.get("permisos"), dict):
                 info["permisos"] = norm_permisos(
                     datos["permisos"], quien, info["errs"])
+                info["permisos_origen"] = "manifiesto"
+            elif version != 2:
+                # v1 legado sin permisos: nunca silencio. En seguridad se
+                # aplica solo-lectura por defecto (write=[]: toda tarea
+                # write se rechaza; el plan solo puede estrechar). Fuera
+                # de seguridad se conserva el comportamiento legado (sin
+                # puerta del manifiesto) para no romper bibliotecas v1,
+                # pero el aviso queda en brief y registro de pizarra.
+                if isinstance(p, dict) and p.get("mode") == "seguridad":
+                    info["permisos"] = {"fs": "solo-lectura", "write": [],
+                                        "exec": "no", "red": False,
+                                        "board": "publish"}
+                    info["permisos_origen"] = "defecto-seguridad-v1"
+                    info["avisos"].append(
+                        "perfil de manifiesto v1 sin permisos en modo "
+                        "seguridad: solo-lectura por defecto aplicada "
+                        "(write=[]); declara permisos en un manifiesto v2 "
+                        "para otra puerta")
+                else:
+                    info["avisos"].append(
+                        "perfil de manifiesto v1 sin permisos: sin puerta "
+                        "solo-lectura del manifiesto (comportamiento "
+                        "legado); en modo seguridad se aplicaria "
+                        "solo-lectura por defecto (write=[])")
+            # v2 sin permisos: ya es error de esquema en cargar_manifiesto
     refs += extra
     for ref in refs:
         ruta, err = resolver_skill(p, ref, base, quien)
@@ -401,6 +452,8 @@ def perfil_info(p, a_, cache=None):
         info["errs"].append(f"{quien}: perfil {perfil} sin skills")
     info["permisos"] = estrechar(info["permisos"], a_.get("permisos"),
                                   quien, info["errs"])
+    if info["permisos"] and not info["permisos_origen"]:
+        info["permisos_origen"] = "plan"
     if info["skills"]:
         info["hashes"]["sha256_skills"] = {s: _sha256(s)
                                            for s in info["skills"]}
@@ -463,10 +516,17 @@ def validate(p):
         if a_.get("perfil") and a_.get("role") and a_["role"] != a_["perfil"]:
             errs.append(f"agente {nombre}: role {a_['role']!r} sobrescribe "
                         f"perfil {a_['perfil']!r}; el perfil manda")
-        if "sin_perfil_motivo" in a_ and not (
-                _es_str(a_["sin_perfil_motivo"])
-                and a_["sin_perfil_motivo"].strip()):
-            errs.append(f"agente {nombre}: sin_perfil_motivo texto no vacio")
+        if "sin_perfil_motivo" in a_:
+            motivo = a_["sin_perfil_motivo"]
+            # Como objective/title: una linea, sin control, acotado; el
+            # motivo entra en el brief y no debe inyectar instrucciones.
+            if not (_es_str(motivo) and motivo.strip()
+                    and len(motivo) <= 200
+                    and not any(ord(c) < 32 or ord(c) == 127
+                                for c in motivo)):
+                errs.append(f"agente {nombre}: sin_perfil_motivo texto no "
+                            "vacio de una linea, sin caracteres de control "
+                            "y maximo 200 caracteres")
         infos[nombre] = perfil_info(p, a_, cache)
         errs += infos[nombre]["errs"]
     if len(set(nombres)) != len(nombres):
@@ -658,6 +718,8 @@ def _brief(p, a_, info, db_abs, coord):
                    "pizarra; la pizarra no puede impedir una escritura en "
                    "el sistema de archivos (shell, mismo uid): prevenir "
                    "exige frontera del sistema operativo.\n")
+    for aviso in info.get("avisos") or []:
+        bloque += f"\nAVISO PERMISOS: {aviso}.\n"
     if a_.get("sin_perfil_motivo"):
         bloque += (f"\nAVISO: agente sin perfil en modo {p.get('mode')} "
                    f"(motivo registrado: {a_['sin_perfil_motivo']}).\n")
@@ -719,6 +781,18 @@ def launch(p, db, out):
     if os.path.exists(db_abs) and os.path.getsize(db_abs) > 0:
         raise SystemExit(f"db ya existe: {db_abs} (usa una nueva por run; "
                          "reusar envenena puertas)")
+    # Briefs preexistentes nunca se sobrescriben ni se borran en un
+    # rollback: si el destino ya existe, launch rechaza antes de tocar
+    # nada (usa un --out nuevo por run, como la db).
+    existentes = [os.path.join(out_abs, a["name"] + ".md")
+                  for a in p["agents"]
+                  if os.path.lexists(os.path.join(out_abs,
+                                                  a["name"] + ".md"))]
+    if existentes:
+        raise SystemExit("brief destino ya existe: "
+                         + ", ".join(existentes)
+                         + " (usa un --out nuevo por run; launch no "
+                           "sobrescribe briefs preexistentes)")
     coord = p.get("coordinator") or p["agents"][0]["name"]
     cache = {}
     infos = {a["name"]: perfil_info(p, a, cache) for a in p["agents"]}
@@ -729,7 +803,8 @@ def launch(p, db, out):
     tmp_db = os.path.join(
         padre_db, f".{os.path.basename(db_abs)}.tmp-{secrets.token_hex(4)}")
     tmp_briefs = None
-    colocados = []
+    colocados = []  # solo archivos creados por este launch
+    db_colocada = False
     try:
         board(tmp_db, "init", "--objective", p["objective"], "--mode",
               p.get("mode", "crear"), "--level", p.get("level", "estandar"),
@@ -773,6 +848,10 @@ def launch(p, db, out):
                 meta["perfil"] = info["perfil"]
             if info["permisos"]:
                 meta["permisos"] = info["permisos"]
+            if info.get("permisos_origen"):
+                meta["permisos_origen"] = info["permisos_origen"]
+            if info.get("avisos"):
+                meta["avisos_permisos"] = info["avisos"]
             args = ["task", t["id"], "--title", t.get("title", t["id"]),
                     "--detail", json.dumps(
                         {k: t.get(k) for k in
@@ -787,9 +866,14 @@ def launch(p, db, out):
             board(tmp_db, *args)
         for a in p["agents"]:
             info = infos[a["name"]]
-            if info["perfil"] or info["permisos"] or a.get("sin_perfil_motivo"):
+            if info["perfil"] or info["permisos"] or info.get("avisos") \
+                    or a.get("sin_perfil_motivo"):
                 registro = {"agent": a["name"], "perfil": info["perfil"],
                             "permisos": info["permisos"],
+                            "permisos_origen": info.get("permisos_origen"),
+                            "manifiesto_version":
+                                info.get("manifiesto_version"),
+                            "avisos_permisos": info.get("avisos") or [],
                             "sin_perfil_motivo": a.get("sin_perfil_motivo"),
                             **info["hashes"]}
                 board(tmp_db, "publish", a["name"], "note",
@@ -806,19 +890,43 @@ def launch(p, db, out):
         os.makedirs(out_abs, exist_ok=True)
         for nombre in briefs_txt:
             destino = os.path.join(out_abs, nombre + ".md")
-            os.replace(os.path.join(tmp_briefs, nombre + ".md"), destino)
+            origen = os.path.join(tmp_briefs, nombre + ".md")
+            try:
+                # link no sobrescribe: si el destino aparecio tras el
+                # pre-chequeo, FileExistsError y el rollback no lo toca.
+                os.link(origen, destino)
+            except FileExistsError:
+                raise SystemExit(
+                    f"brief destino ya existe: {destino} (launch no "
+                    "sobrescribe briefs preexistentes)")
+            except OSError:
+                if os.path.lexists(destino):
+                    raise SystemExit(
+                        f"brief destino ya existe: {destino} (launch no "
+                        "sobrescribe briefs preexistentes)")
+                os.replace(origen, destino)
             colocados.append(destino)
         os.replace(tmp_db, db_abs)
+        db_colocada = True
         marcador = tmp_db + ".board-marker.json"
         if os.path.exists(marcador):
             os.replace(marcador, db_abs + ".board-marker.json")
         tmp_db = None
     except BaseException:
+        # Rollback solo de lo creado por este launch; lo preexistente
+        # (briefs rechazados arriba) queda intacto.
         for ruta in colocados:
             try:
                 os.unlink(ruta)
             except OSError:
                 pass
+        if db_colocada:
+            for sufijo in ("", "-wal", "-shm", "-journal",
+                           ".board-marker.json"):
+                try:
+                    os.unlink(db_abs + sufijo)
+                except OSError:
+                    pass
         raise
     finally:
         if tmp_db:

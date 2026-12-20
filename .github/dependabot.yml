@@ -1,0 +1,9 @@
+# Las acciones del workflow van fijadas por SHA (seq 96); sin esto
+# quedarian obsoletas en silencio. Dependabot propone el PR con el
+# SHA nuevo y el comentario de version actualizado.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"

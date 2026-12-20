@@ -31,7 +31,14 @@ cierre, o `cost` durante el trabajo) o desconocido explicito con
 cierre success exige ademas `--report-resultado '<hecho>'
 --report-evidencia '<tests/CI/enlaces>' --report-pendiente '<falta o
 ninguno>' --agent <coordinador>`; la pizarra lo guarda como evento
-`final-report` y lo expone en `B report` (`final_report`). Si un agente
+`final-report` (solo lider/coordinador, vigente y no rechazado;
+uno ajeno/rechazado/temprano no cuenta) y lo expone en `B report`
+(`final_report`). Coste cero no es coste conocido: tokens/usd >0 o
+motivo desconocido, nunca ambos. Tras `close` no se muta la pizarra
+(publish/task/agent/cost/claim/ack... rechazados): run nuevo solo con
+`init --force-new` explicito (init nunca pisa un run activo/cerrado;
+re-cierre solo `close --force --reason`, con historial y sin duplicar
+coste). Si un agente
 termina sin responder, el padre lee el informe de la pizarra; si no hay
 informe ni cierre, el trabajo NO esta terminado: se reanuda o se relanza
 solo el cierre, nunca se da por bueno ni se repite el trabajo. El brief
@@ -170,18 +177,29 @@ SUPUESTOS: <cada supuesto asumido y como se invalida>
 ```
 
 **Perfil y skills por agente (opcional, aditivo).** Un agente del plan del
-lanzador puede llevar `perfil` (id de una biblioteca de perfiles con
-`manifiesto.json`: perfil -> archivo .md + skills) y/o `skills` (rutas
-extra). El plan puede fijar `perfiles_dir`; sin el, se usa
-`~/workspace/buscar-fallos-linux/agentes-seguridad` (perfiles de seguridad:
+lanzador puede llevar `perfil` y/o `skills` extra (nombre logico o ruta
+contenida en las raices de skills). La biblioteca vive **dentro del repo**:
+`manifiesto.json` (v2) + `perfiles/` en la raiz, resuelta relativa al
+script; `perfiles_dir` del plan es solo un override. Perfiles de seguridad:
 superficie privilegiada, codigo C, historial CVE, fuzzing, verificador,
-PoC, divulgacion, coordinador). `validate` rechaza perfil inexistente,
-archivo de perfil ausente o ruta de skill inexistente; el brief generado
-inyecta perfil, skills a leer enteras, metodo y restricciones del perfil, y
-el rol en la pizarra queda como el perfil si no hay rol explicito. Sin
-`perfil`/`skills`, el plan y el brief se comportan como antes. Una skill en
-la biblioteca no mejora a un agente si su brief no se la mete: agente de
-seguridad sin perfil es agente generico, evitarlo en modo seguridad.
+PoC, divulgacion, coordinador. El manifiesto v2 declara permisos por
+perfil (`fs` solo-lectura/lab/escritura, `write` con las rutas escribibles,
+`exec`, `red`, `board`); el plan puede estrecharlos con `permisos` en el
+agente, nunca ampliarlos. `validate` rechaza perfil/archivo/skill
+inexistente, tarea `write` fuera de `permisos.write`, `role` que
+sobrescribe el perfil y tarea `review` sin `reviews`, con revisor = autor
+o sin `depends` transitivo hasta la tarea revisada. En modo seguridad,
+agente sin perfil se rechaza salvo `sin_perfil_motivo` explicito, que
+queda registrado. `launch` persiste agent/kind/reviews/perfil/permisos en
+la tarea y publica el registro del agente (perfil, permisos,
+`sin_perfil_motivo`, hashes sha256 de perfil/manifiesto/skills); el brief
+inyecta perfil, skills a leer enteras, metodo, restricciones y permisos,
+y el rol en la pizarra es el perfil. Sin `perfil`/`skills`, el plan y el
+brief se comportan como antes (fuera de seguridad). **Limite honesto**:
+validate+registro no impide una escritura en el sistema de archivos de un
+agente con shell y el mismo uid; prevenirla exige frontera del sistema
+operativo (montaje solo-lectura, uid distinto o sandbox). Una skill en la
+biblioteca no mejora a un agente si su brief no se la mete.
 
 Protocolo de ambiguedad, preguntar vs asumir. **Preguntar** (una
 pregunta, con opciones y recomendacion) si la respuesta cambia el
@@ -474,9 +492,12 @@ fuentes, fecha de corte, formato de salida, presupuesto y regla de
 parada. En profundo se registra en la pizarra antes de la primera
 busqueda: `publish lider protocol "..." --meta '{"question":"...",
 "threshold":"...","decision":"...","queries":[...],
-"inclusion":[...],"exclusion":[...]}'` y el cierre success profundo lo
-exige (puerta en codigo). Cambiar el protocolo tras ver resultados =
-enmienda registrada con motivo y fecha, nunca reescribir el original;
+"inclusion":[...],"exclusion":[...],"cutoff":"YYYY-MM-DD",
+"stop_rule":"..."}'` (completo o no entra; en profundo va ANTES de la
+primera question/claim/source, puerta en codigo) y el cierre success
+profundo lo exige. Cambiar el protocolo tras ver resultados =
+enmienda con `--supersedes` + `amendment_reason`/`amendment_date`,
+nunca reescribir el original ni un segundo protocolo coexistiendo;
 lo exploratorio se etiqueta exploratorio. Sin umbral fijado antes,
 cualquier resultado "convence": eso no es investigar, es ilustrar.
 
@@ -596,8 +617,9 @@ objetivo sea codigo abierto o copia autorizada.
 
 1. **Alcance antes de tocar nada** (puerta en codigo): evento
    `security-scope` con `target, version, authorization, lab,
-   out_of_scope, disclosure_contact, stop_rules`. Sin el, `next-actions`
-   marca `seguridad-sin-alcance` y el cierre success bloquea.
+   out_of_scope, disclosure_contact, stop_rules`. Sin el, publicar un
+   `finding` se rechaza, `next-actions` marca `seguridad-sin-alcance` y
+   el cierre success bloquea.
 2. **Auditoria de codigo** por frentes reales (superficie privilegiada
    primero: setuid, demonios root, parsers de entrada no confiable,
    fronteras de confianza). Inventario determinista + lectura manual
@@ -619,9 +641,14 @@ objetivo sea codigo abierto o copia autorizada.
    published|no-finding; `cve-assigned` exige `cve` con formato
    CVE-AAAA-NNNN; `embargo_until` ISO si hay embargo. Cierre success
    exige alcance + findings con verdict + PoC independiente por
-   confirmado + disclosure en sent o posterior. Sin hallazgo: cierre
-   solo declarando `no-finding` con la cobertura buscada en el informe
-   final; nunca se inventa un fallo para cerrar.
+   confirmado + disclosure en sent o posterior QUE CUBRA cada
+   confirmado tras su PoC (enlaza con `--reply-to <finding>` o
+   `meta.findings:[seq...]`; una generica previa no cubre
+   confirmados posteriores). Sin hallazgo: cierre solo declarando
+   `no-finding` con `meta.coverage` (superficies/metodos buscados)
+   en la disclosure o en el informe final; nunca se inventa un
+   fallo para cerrar. El scope va antes del primer finding y el
+   finding puede declarar `meta.target` dentro del alcance.
 7. **Informe**: alcance, cobertura (que se miro y que no), hallazgo
    condicion-criterio-causa-efecto-recomendacion, PoC, contacto y
    fechas de divulgacion, CVE si se asigna. `snapshot --security` y
@@ -745,7 +772,9 @@ removed/expired, e informar canjes por ola, coste, canales que rindieron
 y los que no, warnings y como se resolvieron, placements que quedan
 vivos y su caducidad. Tambien se cierra por saturacion (olas sin canjes
 ni senal) o por parada, diciendolo. Cierre success en la pizarra exige
-placements realizados con disclosure y sin warning sin resolver.
+placements con disclosure, al menos un `published` real (un `planned`/
+`pending` no cuenta como publicado), sin warning ni caducado sin
+resolver y sin regresion de canjes.
 
 **Prohibido siempre, en cualquier nivel:** autorreferido (canjear el
 propio codigo, tambien con cuentas controladas), cuentas falsas, spam
@@ -775,15 +804,15 @@ para solapes reales (leccion triple: 191 -> 13 entregas).
 
 | Comando | Cuando |
 |---|---|
-| `init --mode --level` / `close --outcome` | registrar enrutado y cierre |
+| `init --mode --level [--force-new]` / `close --outcome` | registrar enrutado y cierre; init no pisa run activo/cerrado, tras close no se muta |
 | `agent/task/claim/task-status` | montar trabajo y repartir |
-| `publish mode-change --meta {from,to,reason}` | reclasificacion registrada |
+| `publish lider mode-change --meta {from,to,reason}` | reclasificacion registrada; solo lider/coordinador, `from` = modo/nivel vigente, seguridad nunca expres, las puertas con pendientes de los modos visitados siguen evaluandose al cerrar |
 | `publish finding --meta {...}` / `verdict` | pipeline de auditoria |
-| `publish protocol --meta {question,threshold,decision}` | protocolo pre-registrado (investigar profundo) |
-| `publish placement --meta {url,channel,disclosure,status}` / `redemption --meta {delta|count,wave}` | registro maestro y canjes de campana; `snapshot --campaign` |
+| `publish protocol --meta {question,threshold,decision,queries,inclusion,exclusion,cutoff,stop_rule}` | protocolo completo pre-registrado antes de question/claim/source (investigar profundo) |
+| `publish placement --meta {url,channel,disclosure,status}` / `redemption --meta {delta|count,wave}` | registro maestro (URL normalizada; warning solo se resuelve con placement de la misma URL, volver a published exige `meta.correction`) y canjes de campana; `snapshot --campaign` |
 | `publish security-scope/poc/disclosure --meta {...}` | modo seguridad: alcance autorizado, PoC segura independiente, divulgacion/CVE; `snapshot --security` |
 | `publish` (`--namespace`, `--expect-version`, `--supersedes`) | hechos, decisiones, contratos |
-| `reject` / `answer` | hallazgo falso fuera; responder pregunta enlazada |
+| `verdict`/`reject` / `answer` | verdict solo finding/claim (confirmed exige `--evidence`, nunca el autor, identidad sin caso/espacios); reject solo tipos retirables, el resto se corrige con supersedes del mismo tipo; answer nunca auto-respuesta ni a pregunta rechazada |
 | `inbox [--digest]` / `ack` / `ack-all` / `wait` | buzon; ack solo important/critical |
 | `context [--delta] [--namespace]` | paquete minimo por referencias; delta al reentrar |
 | `reserve/release` | dueno unico por zona |
@@ -791,6 +820,12 @@ para solapes reales (leccion triple: 191 -> 13 entregas).
 | `snapshot` / `watch` / `report` / `cost` | estado, vigilancia, metricas y coste |
 | `serve --socket` / `--socket` / `batch` | muchos agentes sin arranque por comando |
 | `remember` | leccion a memoria del proyecto |
+| `scripts/board_mcp.py` (MCP stdio) | paridad casi completa con el CLI (`board_<comando>`); excluidos `serve`/`batch`/`watch` (daemon/streaming, no peticion-respuesta) |
+
+`done` de tarea: en modos con codigo exige `test-result` ligado a la
+tarea (command, exit_code=0, sha, fresco y del dueno) antes de cerrar;
+en auditar/investigar/campana/seguridad no se fuerza ese sha: cierra con
+evidencia textual real o evento ligado.
 
 Contexto por agente: brief completo (plantilla de arriba) + salida de
 `B context`. Rutas y lineas, nunca volcados. Retorno con tope
@@ -810,21 +845,33 @@ Contexto por agente: brief completo (plantilla de arriba) + salida de
   dependencias a PR upstream solo para verificar.
 - **Privacidad y `--public`**: `--public` es una atestacion del llamador
   de que el codigo puede salir a servicios externos (Google/Z.ai), no un
-  interruptor de conveniencia. Solo se pasa si el repo es publico de
-  verdad o el dueno autorizo esa salida para ese codigo; ante la duda,
-  no se pasa y se usa revision propia. Nunca salen credenciales, datos
-  personales ni codigo privado, aunque el diff los toque de pasada: si
-  el paquete los incluye, se para y se avisa. La misma regla aplica a
-  Gemini y a cualquier revisor externo, con o sin flag.
+  interruptor de conveniencia, y donde se puede comprobar no basta sola:
+  las herramientas verifican la visibilidad de los remotos con `gh`
+  antes de enviar (detalle por herramienta abajo). Solo se pasa si el
+  repo es publico de verdad o el dueno autorizo esa salida para ese
+  codigo; ante la duda, no se pasa y se usa revision propia. Nunca
+  salen credenciales, datos personales ni codigo privado, aunque el
+  diff los toque de pasada: si el paquete los incluye, se para y se
+  avisa. La misma regla aplica a Gemini y a cualquier revisor externo,
+  con o sin flag.
 - Revision pre-PR gratuita (replica de Greptile, cuya CLI local es de
   pago: el plan gratis no la incluye): `scripts/pr_review.py --repo R
   --base REF --head REF --public`. Paquete determinista (diff + unidad
   envolvente + llamadores a 1 salto + checklist de bordes), dos
   revisores gratuitos independientes (Gemini + GLM) con hallazgos JSON
   falsables, deduplicacion y refutacion cruzada; exit 2 si quedan
-  P1/P2 confirmados/inciertos. SOLO repos publicos (el codigo sale a
-  Google/Z.ai); privado = revision Muse/Gemini prohibida, solo
-  revisor independiente propio. Ningun PR nuevo sin pasar este
+  P1/P2 confirmados/inciertos, exit 3 degradado (nunca "limpio").
+  `verde=true` exige 2 revisores independientes distintos, refutacion
+  independiente completa, revision limpia y parseable y CI verde
+  verificable (`--ci-evidence`); un solo revisor o `--no-refute` nunca
+  dan verde. SOLO repos publicos (el codigo sale a Google/Z.ai):
+  exige `--public` y verifica con `gh` todos los remotos GitHub y que
+  el commit head consta publicado en un remoto publico; privado
+  bloquea siempre, no verificable con `gh` bloquea salvo
+  `--allow-unverified` explicito (que nunca autoriza un privado ni un
+  head sin publicar), y sin remoto GitHub o sin `gh` manda la
+  atestacion y la salida lo dice sin fingir verificado. Privado =
+  revision Muse/Gemini prohibida, solo revisor independiente propio. Ningun PR nuevo sin pasar este
   pipeline y corregir/refutar sus P1/P2 (orden de Alain 2026-12-17).
   Greptile en el PR queda como segunda red donde este instalado:
   esperar su revision antes de dar el PR por terminado.
@@ -857,7 +904,11 @@ Contexto por agente: brief completo (plantilla de arriba) + salida de
 `scripts/gemini_worker.py` usa el conector Gemini existente (clave en el
 conector, nunca en codigo ni argumentos). Modos: `review`, `ask`,
 `board-task`, `project-map [--verify]`, `project-map-team`,
-`edge-cases`, `ci-classify`, `issue-triage`, `visual-review`.
+`edge-cases`, `ci-classify`, `issue-triage`, `visual-review`. Todos
+exigen `--public` explicito y verifican la visibilidad de todos los
+remotos con `gh` antes de enviar: privado bloquea siempre; sin
+remotos, remoto no-GitHub o sin `gh` es no verificable y bloquea salvo
+`--allow-unverified` explicito (que nunca autoriza un privado).
 Primer mapa del proyecto lo crea Gemini con cabecera "NO verificado";
 exploradores lo verifican contra el codigo. Mitigaciones automaticas:
 puntos de entrada reales inyectados como hechos, [hecho]/[inferencia]/

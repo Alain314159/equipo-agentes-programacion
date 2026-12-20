@@ -1,0 +1,10 @@
+# Lint minimo que pasa hoy sin ocultar errores reales (seq 114).
+# E9 = errores de sintaxis/runtime; F = pyflakes (nombres no definidos,
+# redefiniciones, etc.). El set completo por defecto de ruff 0.17.8 da
+# 197 hallazgos de estilo en scripts/+tests/ (PLW1510, ISC004, C408...):
+# meterlo en CI seria rojo permanente o reescribir codigo ajeno.
+# Ampliar reglas es decision aparte, con su propio arreglo.
+target-version = "py310"
+
+[lint]
+select = ["E9", "F"]

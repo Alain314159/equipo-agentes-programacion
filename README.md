@@ -4,8 +4,9 @@ Sistema para que varios agentes de IA programen como un equipo sin perder
 contexto: un núcleo común (pizarra de hechos con sincronización
 instantánea, memoria de proyecto, verificación automática, métricas) y
 modos según el tipo de trabajo — arreglar, crear, auditar, refactorizar,
-optimizar, investigar, desplegar, seguridad (buscar fallos, CVE, divulgacion responsable), datos/ML y
-campaña (distribución/referidos) — con nivel de ceremonia
+optimizar, investigar, desplegar, seguridad (buscar fallos, CVE,
+divulgación responsable), datos/ML y campaña (distribución/referidos)
+— con nivel de ceremonia
 exprés/estándar/profundo.
 
 La idea central: **compartir hechos, no pensamientos**. Una mente común
@@ -38,27 +39,60 @@ hagan falta según los frentes reales, nunca un número fijo.
   reservas de zona, memoria de proyecto, espera bloqueante (`wait`),
   vigilante (`watch`), métricas y coste (`report`, `cost`) y proceso
   residente para muchos agentes (`serve --socket`, `batch`).
+- `scripts/enjambre.py` — el lanzador: plan JSON validado
+  (`validate`: zonas de escritura disjuntas o con dependencia, revisor
+  distinto del autor con `depends` transitivo hasta la tarea revisada,
+  ciclos, phase0 en crear, scope+review en seguridad) → pizarra
+  montada y un brief por agente (`launch`) → comprobación de cierre
+  (`verify`: sale 1 hasta que hay `close success` con informe y sin
+  bloqueos). Cada agente del plan puede llevar `perfil` y/o `skills`:
+  la biblioteca vive en el propio repo (`manifiesto.json` v2 +
+  `perfiles/` en la raíz; `perfiles_dir` del plan es un override) y su
+  texto, skills y permisos se inyectan en el brief; sin perfil, el
+  brief es el de siempre (en seguridad, sin perfil se rechaza salvo
+  `sin_perfil_motivo` explícito). Ejemplo ejecutable más abajo.
 - `scripts/repo_map.py`, `scripts/memory_search.py`,
   `scripts/check_branches.py`, `scripts/board_mcp.py` — mapa de repo,
-  búsqueda en memoria, choques entre ramas y acceso MCP a la pizarra.
+  búsqueda en memoria, choques entre ramas y acceso MCP a la pizarra
+  (paridad casi completa con el CLI; excluidos `serve`/`batch`/`watch`,
+  que son daemon/streaming).
 - `scripts/gemini_worker.py`, `scripts/pr_review.py` — segunda mirada
   con modelos externos gratuitos. Opcionales: necesitan claves/conector
   propios y solo deben ver código público (ver privacidad en `SKILL.md`;
-  `--public` es una atestación, no un interruptor).
+  `--public` es una atestación, no un interruptor, y la visibilidad de
+  los remotos se verifica con `gh` antes de enviar: en Gemini, sin
+  remotos o sin `gh` bloquea salvo `--allow-unverified` explícito; en
+  `pr_review.py`, sin remoto GitHub o sin `gh` manda la atestación y
+  la salida lo dice. Privado bloquea siempre en ambos, y el verde de
+  `pr_review.py` exige 2 revisores independientes y refutación
+  independiente).
 - `tests/` — tests de la pizarra y herramientas (solo biblioteca
   estándar, `unittest`).
 
 ## Uso rápido (máquina limpia)
 
-Requisitos: Python 3.10 o superior. Sin dependencias que instalar.
+Requisitos: Python 3.10 o superior. Sin dependencias que instalar: se
+usa desde el repo, tal cual (no hay paquete que instalar; ver Estado).
 
 ```bash
 git clone <url-de-este-repo> enjambre
 cd enjambre
 python3 -m unittest discover -s tests   # comprobar que todo pasa
+```
 
-mkdir -p work/demo
+El bloque siguiente es ejecutable tal cual desde la raíz del repo y
+termina en `close --outcome success` (exit 0). Fíjate en lo que la
+pizarra exige y no se puede saltar: el `lease_token` que devuelve
+`claim` para cerrar cada tarea, un `test-result` verificado ligado a
+la tarea antes de su `done`, el `ack` de cada aviso importante, el
+coste registrado (o `--cost-unknown-reason` en el cierre) y el
+informe final (`--report-*` con `--agent`).
+
+```bash
+rm -rf work/demo && mkdir -p work/demo
 B="python3 scripts/board.py --db work/demo/board.db"
+campo() { python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
+SHA=$(git rev-parse HEAD 2>/dev/null || echo 0000000000000000000000000000000000000000)
 $B init --objective "Arreglar X" --mode arreglar --level estandar \
         --acceptance "tests en verde"
 $B agent lider --role lead
@@ -66,15 +100,32 @@ $B agent explorador --role explorer --topics ui,db
 $B agent implementador --role impl --topics ui
 $B task explora --title "Localizar la causa" --files 'src/ui/*'
 $B task implementa --title "Implementar" --depends explora
-$B claim explora explorador
-$B publish explorador discovery "La causa está en X" \
+TOKEN=$($B claim explora explorador | campo lease_token)
+SEQ=$($B publish explorador discovery "La causa está en X" \
    --severity important --confidence verified --topics ui \
-   --evidence "src/ui/X.kt:42"
+   --evidence "src/ui/X.kt:42" | campo seq)
 $B inbox implementador
+$B ack implementador "$SEQ" ajusto
+$B publish explorador test-result "causa reproducida" --task explora \
+   --confidence verified \
+   --meta "{\"command\":\"grep -n causa src/ui/X.kt\",\"exit_code\":0,\"sha\":\"$SHA\"}"
+$B task-status explora done --evidence "causa localizada en src/ui/X.kt:42" \
+   --by explorador --lease-token "$TOKEN"
+TOKEN=$($B claim implementa implementador | campo lease_token)
+$B publish implementador test-result "suite verde" --task implementa \
+   --confidence verified \
+   --meta "{\"command\":\"python3 -m unittest discover -s tests\",\"exit_code\":0,\"sha\":\"$SHA\"}"
+$B task-status implementa done --evidence "tests en verde" \
+   --by implementador --lease-token "$TOKEN"
+$B cost implementa --agent implementador \
+   --input-tokens 12000 --output-tokens 3000 --provider ejemplo
 $B next-actions
 $B snapshot
 $B report
-$B close --outcome success --reason "arreglado y verificado"
+$B close --outcome success --reason "arreglado y verificado" \
+   --agent lider --report-resultado "X arreglado" \
+   --report-evidencia "tests en verde (test-result publicado)" \
+   --report-pendiente "ninguno"
 ```
 
 Todas las rutas son relativas a la raíz del repo; la pizarra puede vivir
@@ -92,31 +143,101 @@ Python por comando: usa el proceso residente (`serve --socket <ruta>` y
 cliente `board.py --socket <ruta> --db <db> <comando>`) o `batch`.
 
 Auditoría sobre la pizarra (bruto → canónico → veredicto → prioridad →
-retest, detalle en `SKILL.md`):
+retest, detalle en `SKILL.md`). Auditor y verificador se registran
+antes de publicar, y el `seq` del hallazgo es el que devuelve
+`publish`, no un número a mano:
 
 ```bash
-$B publish auditor finding "Título del hallazgo" --meta \
+rm -rf work/auditoria && mkdir -p work/auditoria
+B="python3 scripts/board.py --db work/auditoria/board.db"
+campo() { python3 -c 'import json,sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
+$B init --objective "Auditar X" --mode auditar --level estandar
+$B agent auditor --role auditor
+$B agent verificador --role verificador
+SEQ=$($B publish auditor finding "Título del hallazgo" --meta \
   '{"location":"src/X.kt:42","scenario":"pasos que fallan",
     "evidence":"salida de la herramienta","fix":"arreglo",
-    "check":"cómo se comprueba","bucket":"hacer-ya"}'
-$B verdict <seq> --by verificador --status confirmed \
-   --final-severity alta --reason "reproducido" --evidence "..."
+    "check":"cómo se comprueba","bucket":"hacer-ya"}' | campo seq)
+$B verdict "$SEQ" --by verificador --status confirmed \
+   --final-severity alta --reason "reproducido" --evidence "salida reproducida"
 $B snapshot --findings
 ```
 
-Investigación profunda con protocolo pre-registrado (la pizarra bloquea
-el cierre `success` en nivel profundo sin él) y campaña de distribución
-con registro maestro de placements y canjes por ola (detalle en
-`SKILL.md`):
+Lanzador (`scripts/enjambre.py`): en vez de montar la pizarra a mano,
+un plan JSON validado genera pizarra y briefs. Ejecutable tal cual;
+`verify` sale 1 (y lo dice) hasta que el trabajo cierra en `success`:
 
 ```bash
+rm -rf work/lanzador && mkdir -p work/lanzador
+cat > work/lanzador/plan.json <<'JSON'
+{"objective": "Arreglar X", "mode": "arreglar", "level": "estandar",
+ "acceptance": "tests en verde",
+ "agents": [{"name": "impl", "role": "impl"},
+            {"name": "revisor", "role": "reviewer"}],
+ "tasks": [
+  {"id": "implementa", "agent": "impl", "files": ["src/ui/*"],
+   "dentro": "src/ui", "fuera": "el resto del repo",
+   "contrato": "la API de ui no cambia", "evidencia": "tests en verde",
+   "parada": "si el fallo no se reproduce, parar y publicar"},
+  {"id": "revisa", "agent": "revisor", "kind": "review",
+   "reviews": "implementa", "depends": ["implementa"],
+   "dentro": "diff de implementa", "fuera": "escribir código",
+   "contrato": "veredicto independiente", "evidencia": "verdict en pizarra",
+   "parada": "si no hay evidencia, verdict uncertain"}]}
+JSON
+python3 scripts/enjambre.py validate work/lanzador/plan.json
+python3 scripts/enjambre.py launch work/lanzador/plan.json \
+        --db work/lanzador/board.db --out work/lanzador/briefs
+python3 scripts/enjambre.py verify --db work/lanzador/board.db \
+  || echo "verify sale 1: aún no hay close success con informe"
+```
+
+Perfiles de agente en el plan: cada agente puede llevar `perfil`
+(nombre) y/o `skills` (nombres lógicos o rutas contenidas en las
+raíces de skills). La biblioteca vive dentro del repo:
+`manifiesto.json` (v2) y `perfiles/` en la raíz, resueltos relativos
+al script, así que un plan compartido funciona en otra máquina sin
+definir nada; `perfiles_dir` del plan es solo un override, y esa
+carpeta debe contener un `manifiesto.json` con la forma
+`{"version": 2, "perfiles": {"<nombre>": {"archivo": "<ruta relativa>", "skills": ["<nombre>", ...], "permisos": {"fs": "solo-lectura|lab|escritura", "write": ["<ruta>", ...], "exec": "no|lab|si", "red": false, "board": "publish"}}}}`.
+El texto, las skills y los permisos del perfil se inyectan en el
+brief de ese agente; `validate` falla si el perfil o alguna skill no
+existen, si una tarea `write` cae fuera de `permisos.write`, o si el
+plan intenta ampliar los permisos del perfil (solo puede
+estrecharlos). En modo seguridad, un agente sin perfil se rechaza
+salvo `sin_perfil_motivo` explícito, que queda registrado; `launch`
+persiste agent/kind/reviews/perfil/permisos en la pizarra, con los
+hashes sha256 de perfil, manifiesto y skills. Límite honesto: esa
+puerta es validate+registro; la pizarra no puede impedir una
+escritura en el sistema de archivos de un agente con shell y el
+mismo uid — prevenirla exige frontera del sistema operativo
+(montaje solo-lectura, uid distinto o sandbox). Sin `perfil` ni
+`skills`, el brief es el genérico de siempre.
+
+Investigación profunda con protocolo pre-registrado (completo y antes
+de la primera question/claim/source; la pizarra bloquea el cierre
+`success` en nivel profundo sin él) y campaña de distribución con
+registro maestro de placements y canjes por ola (el cierre `success`
+exige al menos un placement `published` real, no solo planificado;
+detalle en `SKILL.md`), cada una en su pizarra:
+
+```bash
+rm -rf work/investigar && mkdir -p work/investigar
+B="python3 scripts/board.py --db work/investigar/board.db"
 $B init --objective "¿Conviene X?" --mode investigar --level profundo
+$B agent lider --role lead
 $B publish lider protocol "protocolo" --meta \
   '{"question":"¿X mejora Y?","threshold":"mejora >=10% en 2 raíces",
-    "decision":"si se cumple, adoptar; si no, quedarse"}'
+    "decision":"si se cumple, adoptar; si no, quedarse",
+    "queries":["X beneficios","X límites"],"inclusion":["fuentes primarias"],
+    "exclusion":["blogs sin datos"],"cutoff":"2027-01-31",
+    "stop_rule":"saturación de raíces independientes"}'
 $B snapshot --research
 
+rm -rf work/campana && mkdir -p work/campana
+B="python3 scripts/board.py --db work/campana/board.db"
 $B init --objective "Distribuir código de invitación" --mode campana
+$B agent lider --role lead
 $B publish lider placement "directorio" --meta \
   '{"url":"https://ejemplo.org/p/1","channel":"directorio",
     "disclosure":"Si usas mi código, ambos recibimos crédito.",
@@ -165,8 +286,10 @@ agentes en varias máquinas necesitarían otra capa. Las métricas solo
 existen si el líder registra modo, coste y cierre: la herramienta lo
 permite, la disciplina la pone quien la usa. Los revisores externos
 (Gemini/GLM) son opcionales, con cuotas gratuitas que degradan, y nunca
-deben ver código privado. No está publicado en PyPI: se usa desde el
-repo, tal cual.
+deben ver código privado. No está publicado en PyPI ni es un paquete instalable: se usa desde
+el repo, tal cual (`python3 scripts/board.py ...`). No hay
+`pyproject.toml` a propósito, para que `pip install .` falle con
+un error claro en vez de instalar un paquete vacío en silencio.
 
 ## Licencia
 

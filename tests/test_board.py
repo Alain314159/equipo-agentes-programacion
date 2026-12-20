@@ -905,13 +905,16 @@ class BoardMaxTest(BoardBase, unittest.TestCase):
         self.board("task", "t1", "--title", "tarea de prueba")
         self.board("task", "t2", "--title", "tarea y")
         # reserve --task exige tarea viva del propio agente (c04)
-        self.board("claim", "t1", "ana")
+        claim1 = self.board("claim", "t1", "ana")
         self.board("claim", "t2", "ana")
         r = self.board("reserve", "ana", "--files", "src/ui/*",
                        "--task", "t1", "--ttl-min", "30")
         self.assertIsNotNone(r["expires_at"])
         self.board("reserve", "ana", "--files", "src/db/*", "--task", "t2")
-        out = self.board("release", "ana", "--task", "t1")
+        # 495: release de tarea viva exige fencing token
+        self.board("release", "ana", "--task", "t1", expect_ok=False)
+        out = self.board("release", "ana", "--task", "t1",
+                         "--lease-token", claim1["lease_token"])
         self.assertEqual(out["released"], 1)
         self.board("reserve", "beto", "--files", "src/ui/main.kt")
         self.board("reserve", "beto", "--files", "src/db/api.kt",

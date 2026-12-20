@@ -7596,7 +7596,6 @@ def cmd_release(db, a):
     (o limpieza por lider con --by)."""
     run = require_open_run(db, "release")
     agent = canon_agent(db, a.agent)
-    _check_agent_token(db, agent, getattr(a, "agent_token", None))
     task_id = None
     if a.task:
         task_id = require_task_run(db, a.task, run)["id"]
@@ -7615,6 +7614,15 @@ def cmd_release(db, a):
                 raise SystemExit(
                     "release de reservas de otro agente exige"
                     " --by lider")
+        # Token: la limpieza por lider autentica al lider
+        # (--by-token), no exige el token del dueno; el release
+        # propio exige el token del agente si lo tiene.
+        if lead_by:
+            _check_agent_token(db, by_row["name"],
+                               getattr(a, "by_token", None))
+        else:
+            _check_agent_token(db, agent,
+                               getattr(a, "agent_token", None))
         agent_row = require_agent(db, agent)
         if agent_row["status"] != "active" and not lead_by:
             raise SystemExit(
@@ -10234,6 +10242,7 @@ def build_parser():
     s.add_argument("--lease-token", default=None)
     s.add_argument("--by", default=None)
     s.add_argument("--agent-token", default=None)
+    s.add_argument("--by-token", default=None)
     s.set_defaults(fn=cmd_release)
 
     s = sub.add_parser("snapshot"); s.add_argument("--json", action="store_true")

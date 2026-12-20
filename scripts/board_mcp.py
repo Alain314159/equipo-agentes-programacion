@@ -308,8 +308,13 @@ TOOLS = [
          ["agent", "files"])},
     {"name": "board_release",
      "description": "Libera las reservas de un agente (solo las de una "
-                    "tarea si se pasa task).",
-     "inputSchema": _schema({"agent": _REQ_STR, "task": _STR}, ["agent"])},
+                    "tarea si se pasa task). Reserva de tarea viva: "
+                    "lease_token de la tarea o by lider (con by_token "
+                    "si el lider tiene token); agent_token si el "
+                    "agente lo tiene.",
+     "inputSchema": _schema({"agent": _REQ_STR, "task": _STR,
+                             "lease_token": _STR, "by": _STR,
+                             "by_token": _STR}, ["agent"])},
     {"name": "board_verdict",
      "description": "Veredicto independiente sobre un finding/claim "
                     "(el autor no puede verificarse a si mismo).",
@@ -425,7 +430,8 @@ TOOLS = [
          "input_tokens": _TOKENS, "output_tokens": _TOKENS,
          "cost_usd": _USD, "provider": _STR, "agent": _STR,
          "report_resultado": _STR, "report_evidencia": _STR,
-         "report_pendiente": _STR}, ["outcome"])},
+         "report_pendiente": _STR, "report_coverage": _STR},
+        ["outcome"])},
 ]
 # Token por agente (paridad CLI): las tools que actuan como un
 # agente aceptan agent_token opcional y lo pasan a board.py; sin
@@ -1080,9 +1086,13 @@ def call_tool(db, name, args, inflight=None):
             t, args, "ttl_min", 0, MAX_TTL_MIN, exclusive_minimum=True))
         _pos(argv, _req_str(t, args, "agent"))
     elif t == "board_release":
-        _check_args(t, args, ("agent", "task"))
+        _check_args(t, args, ("agent", "task", "lease_token", "by",
+                              "by_token"))
         argv = ["release"]
         _add(argv, "--task", _opt_str(t, args, "task"))
+        _add(argv, "--lease-token", _opt_str(t, args, "lease_token"))
+        _add(argv, "--by", _opt_str(t, args, "by"))
+        _add(argv, "--by-token", _opt_str(t, args, "by_token"))
         _pos(argv, _req_str(t, args, "agent"))
     elif t == "board_verdict":
         _check_args(t, args, ("seq", "by", "status", "final_severity",
@@ -1196,7 +1206,8 @@ def call_tool(db, name, args, inflight=None):
                               "errors_after", "input_tokens",
                               "output_tokens", "cost_usd", "provider",
                               "agent", "report_resultado",
-                              "report_evidencia", "report_pendiente"))
+                              "report_evidencia", "report_pendiente",
+                              "report_coverage"))
         argv = ["close"]
         _add(argv, "--outcome", _req_enum(t, args, "outcome", OUTCOMES))
         _add(argv, "--reason", _opt_str(t, args, "reason"))
@@ -1223,14 +1234,25 @@ def call_tool(db, name, args, inflight=None):
              _opt_str(t, args, "report_evidencia"))
         _add(argv, "--report-pendiente",
              _opt_str(t, args, "report_pendiente"))
+        _add(argv, "--report-coverage",
+             _opt_str(t, args, "report_coverage"))
     else:
         raise InvalidParams(f"herramienta desconocida: {name}",
                             {"tool": name,
                              "available_tools": sorted(TOOL_NAMES)})
+    # Opciones ANTES del separador "--" de _pos: tras el, argparse
+    # las tomaria por posicionales (agent_token/extra inservibles
+    # en toda tool con posicional).
+    extras = []
     if agent_token:
-        argv = argv + ["--agent-token", agent_token]
-    if extra_argv:
-        argv = argv + extra_argv
+        extras += [f"--agent-token={agent_token}"]
+    extras += extra_argv
+    if extras:
+        if "--" in argv:
+            i = argv.index("--")
+            argv = argv[:i] + extras + argv[i:]
+        else:
+            argv = argv + extras
     return run_board(db, t, argv, timeout=timeout, inflight=inflight)
 
 

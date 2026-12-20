@@ -7,11 +7,13 @@ spec = importlib.util.spec_from_file_location(
                               "scripts", "board.py"))
 board = importlib.util.module_from_spec(spec); spec.loader.exec_module(board)
 import enjambre, gemini_worker as gw
+sys.path.insert(0, os.path.dirname(__file__))
+import harness
 
 class Base(unittest.TestCase):
     def setUp(self):
         os.environ.pop("ENJAMBRE_AGENT_TOKEN", None)
-        self.dir = tempfile.mkdtemp(); self.db = os.path.join(self.dir, "b.db")
+        self.dir = harness.tempdir(self); self.db = os.path.join(self.dir, "b.db")
         self.ok("init", "--objective", "x", "--mode", "auditar")
         self.lider = self.ok("agent", "lider", "--role", "lider",
                              "--mint-token")["agent_token"]

@@ -1926,10 +1926,16 @@ def launch(p, db, out, plan_dir=None):
             files = ",".join(sorted({norm_zona(f) for t in p["tasks"]
                                      if t["agent"] == a["name"]
                                      for f in t.get("files", [])}))
-            args = ["agent", a["name"],
-                    "--role=" + (a.get('perfil') or a.get('role')
-                                 or ('lider' if a["name"] == coord
-                                     else 'agente')),
+            rol = (a.get('perfil') or a.get('role')
+                   or ('lider' if a["name"] == coord else 'agente'))
+            if a["name"] == coord and not _board_modulo().is_lead(
+                    {"name": a["name"], "role": rol}):
+                # Coordinador con perfil/rol no-lider: en la
+                # pizarra nace lider (rotar tokens, ingest-usage
+                # y close exigen lider); el perfil sigue en su
+                # brief, el rol de pizarra es la puerta.
+                rol = "lider"
+            args = ["agent", a["name"], "--role=" + rol,
                     "--token-hash=" + hashlib.sha256(
                         agent_tokens[a["name"]].encode()).hexdigest()]
             if topics:

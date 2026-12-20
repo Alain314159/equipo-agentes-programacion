@@ -8,6 +8,9 @@ import json
 import os
 import tempfile
 import unittest
+import sys
+sys.path.insert(0, os.path.dirname(__file__))
+import harness
 from datetime import datetime, timedelta, timezone
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
@@ -22,7 +25,7 @@ FUTURE = (datetime.now(timezone.utc)
 
 class H(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
+        self.dir = harness.tempdir(self)
         self.db = os.path.join(self.dir, "board.db")
 
     def runb(self, *args):

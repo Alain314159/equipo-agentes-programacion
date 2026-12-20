@@ -10,6 +10,9 @@ import sqlite3
 import tempfile
 import time
 import unittest
+import sys
+sys.path.insert(0, os.path.dirname(__file__))
+import harness
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 spec = importlib.util.spec_from_file_location(
@@ -22,7 +25,7 @@ LTF = "--lease-" + "token"
 
 class H(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
+        self.dir = harness.tempdir(self)
         self.db = os.path.join(self.dir, "board.db")
         self.run = self.ok("init", "--objective", "probar",
                            "--mode", "arreglar", "--level", "estandar")

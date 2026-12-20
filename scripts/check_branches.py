@@ -25,7 +25,11 @@ merge-tree limpio no garantiza compatibilidad semantica ni de API
 viejas: fusiona limpio y rompe al ejecutar). La rama base repetida en
 la lista se deduplica y un check de un commit contra si mismo es
 trivial: no cuenta como limpio ni entra en tree_oids.
-Tope de ramas: con pares el coste es O(n^2) merges, asi que mas de
+Deadline global DEADLINE_SECONDS (o --deadline): el timeout por
+invocacion no acotaba el total (528 checks x 60 s = 8,8 h); al
+agotarse, puerta cerrada rc=2 con los checks pendientes declarados,
+nunca un gate colgado ni un limpio parcial. Tope de ramas: con
+pares el coste es O(n^2) merges, asi que mas de
 MAX_BRANCHES_PAIRS ramas con pares (o MAX_BRANCHES sin pares) es
 error rc=2 con la puerta cerrada, nunca truncamiento silencioso.
 tree_oid es EFIMERO (objeto suelto sin ref: un gc --prune lo borra);
@@ -43,10 +47,12 @@ import os
 import re
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 
 _OID_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 GIT_TIMEOUT = 60            # segundos por invocacion de git
+DEADLINE_SECONDS = 600.0    # techo global de la comprobacion
 MAX_BRANCHES_PAIRS = 32     # pares = O(n^2) merges: 32 -> 496 pares
 MAX_BRANCHES = 500          # sin pares el coste es lineal
 
@@ -62,7 +68,7 @@ def _git_env():
     return env
 
 
-def _git(repo, *argv):
+def _git(repo, *argv, timeout=None):
     """git en bytes, decodificado con surrogateescape.
 
     text=True (UTF-8 estricto) tumbaba el proceso con un nombre de
@@ -76,12 +82,13 @@ def _git(repo, *argv):
             ["git", "-c", "core.quotePath=false",
              "-c", "core.fsmonitor=false", "-C", repo, *argv],
             capture_output=True, stdin=subprocess.DEVNULL,
-            timeout=GIT_TIMEOUT, env=_git_env())
+            timeout=GIT_TIMEOUT if timeout is None else timeout,
+            env=_git_env())
     except subprocess.TimeoutExpired:
         return SimpleNamespace(
             returncode=124, stdout="",
             stderr=f"git {' '.join(argv[:1])} supero el timeout "
-                   f"de {GIT_TIMEOUT} s")
+                   f"de {GIT_TIMEOUT if timeout is None else timeout:g} s")
     except OSError as exc:  # git ausente/no ejecutable
         return SimpleNamespace(returncode=127, stdout="",
                                stderr=f"no se pudo ejecutar git: {exc}")
@@ -140,15 +147,15 @@ def _emit_json(obj):
     sys.stdout.write(json.dumps(obj, ensure_ascii=True, indent=1) + "\n")
 
 
-def resolve_ref(repo, ref):
+def resolve_ref(repo, ref, timeout=None):
     """OID de commit de una ref (rama, tag, SHA, HEAD~1...) o None."""
     r = _git(repo, "rev-parse", "--verify", "--quiet",
-             "--end-of-options", f"{ref}^{{commit}}")
+             "--end-of-options", f"{ref}^{{commit}}", timeout=timeout)
     oid = r.stdout.strip()
     return oid if r.returncode == 0 and _OID_RE.match(oid) else None
 
 
-def merge_tree(repo, a, b, a_oid, b_oid, kind):
+def merge_tree(repo, a, b, a_oid, b_oid, kind, timeout=None):
     """Simula merge de b en a (por OID, inmune a nombres de ref raros).
 
     Devuelve dict con clean, tree_oid (arbol fusionado, tambien en
@@ -158,7 +165,7 @@ def merge_tree(repo, a, b, a_oid, b_oid, kind):
     check = {"a": a, "b": b, "kind": kind, "a_oid": a_oid, "b_oid": b_oid,
              "clean": False, "tree_oid": None, "conflicted_files": []}
     r = _git(repo, "merge-tree", "--write-tree", "--name-only",
-             a_oid, b_oid)
+             a_oid, b_oid, timeout=timeout)
     lines = r.stdout.splitlines()
     if lines and _OID_RE.match(lines[0].strip()):
         check["tree_oid"] = lines[0].strip()
@@ -181,8 +188,17 @@ def merge_tree(repo, a, b, a_oid, b_oid, kind):
     return check
 
 
-def check_branches(repo, base, branches, pairs=True, against_base=True):
-    """Informe completo; no lanza por refs/repo malos, los reporta."""
+def check_branches(repo, base, branches, pairs=True, against_base=True,
+                   deadline=None):
+    """Informe completo; no lanza por refs/repo malos, los reporta.
+    deadline: segundos de techo global (defecto DEADLINE_SECONDS);
+    cada git recibe min(GIT_TIMEOUT, restante) y al agotarse se
+    para con puerta cerrada y pending_checks declarado."""
+    end = time.monotonic() + (DEADLINE_SECONDS if deadline is None
+                              else deadline)
+
+    def restante():
+        return end - time.monotonic()
     # Dedupe con orden estable y fuera la base de la lista de ramas:
     # base contra si misma es trivial y, combinada con pares, duplicaba
     # claves en tree_oids (checked=3, tree_oids=2) y daba all_clean
@@ -201,18 +217,35 @@ def check_branches(repo, base, branches, pairs=True, against_base=True):
     if not os.path.isdir(repo):
         report["error"] = f"repo no existe o no es un directorio: {repo}"
         return report, 2
-    probe = _git(repo, "rev-parse", "--git-dir")
+    if restante() <= 0:
+        report["error"] = "deadline global agotado antes de comprobar"
+        report["deadline_exceeded"] = True
+        return report, 2
+    probe = _git(repo, "rev-parse", "--git-dir",
+                 timeout=min(GIT_TIMEOUT, restante()))
     if probe.returncode != 0:
-        report["error"] = (f"no es un repositorio git: {repo}: "
-                           f"{probe.stderr.strip()[:200]}")
+        if restante() <= 0:
+            report["error"] = "deadline global agotado en el probe"
+            report["deadline_exceeded"] = True
+        else:
+            report["error"] = (f"no es un repositorio git: {repo}: "
+                               f"{probe.stderr.strip()[:200]}")
         return report, 2
 
     oids = {}
+    deadline_hit = False
     for ref in [base, *branches]:
         if ref not in oids:
-            oids[ref] = resolve_ref(repo, ref)
-            if oids[ref] is None:
+            if restante() <= 0:
+                deadline_hit = True
+                oids[ref] = None
+                continue
+            oids[ref] = resolve_ref(
+                repo, ref, timeout=min(GIT_TIMEOUT, restante()))
+            if oids[ref] is None and restante() > 0:
                 report["missing_refs"].append(ref)
+            elif oids[ref] is None:
+                deadline_hit = True
     report["ref_oids"] = oids
 
     todo = []
@@ -222,7 +255,12 @@ def check_branches(repo, base, branches, pairs=True, against_base=True):
         todo += [(x, y, "pair")
                  for x, y in itertools.combinations(branches, 2)]
     seen_pairs = set()
+    pending = 0
     for a, b, kind in todo:
+        if restante() <= 0:
+            deadline_hit = True
+            pending += 1
+            continue
         if (a, b) in seen_pairs:
             continue  # misma fusion ya pedida: una clave, un check
         seen_pairs.add((a, b))
@@ -235,17 +273,24 @@ def check_branches(repo, base, branches, pairs=True, against_base=True):
                 {"a": a, "b": b, "kind": kind, "oid": oids[a]})
             continue
         report["checks"].append(
-            merge_tree(repo, a, b, oids[a], oids[b], kind))
+            merge_tree(repo, a, b, oids[a], oids[b], kind,
+                       timeout=min(GIT_TIMEOUT, restante())))
 
+    if deadline_hit:
+        report["deadline_exceeded"] = True
+        report["pending_checks"] = pending
+        report["error"] = ("deadline global agotado: comprobacion "
+                           "parcial, puerta cerrada")
     conflicts = [c for c in report["checks"]
                  if not c["clean"] and "error" not in c]
     errors = [c for c in report["checks"] if "error" in c]
     # all_clean exige: sin conflictos, sin errores, sin refs ausentes y
     # al menos un check hecho (vacio nunca es "limpio").
     all_clean = bool(report["checks"]) and not conflicts and not errors \
-        and not report["missing_refs"]
+        and not report["missing_refs"] and not deadline_hit
     report["all_clean"] = all_clean
-    gate_errors = len(errors) + len(report["missing_refs"])
+    gate_errors = len(errors) + len(report["missing_refs"]) \
+        + (1 if deadline_hit else 0)
     if not report["checks"] and not gate_errors:
         gate_errors = 1  # nada comprobado (solo triviales): no es ok
     report["gate"] = _gate(
@@ -254,7 +299,8 @@ def check_branches(repo, base, branches, pairs=True, against_base=True):
         tree_oids={f"{c['a']}..{c['b']}": c["tree_oid"]
                    for c in report["checks"]},
         ok=all_clean)
-    if report["missing_refs"] or errors or not report["checks"]:
+    if report["missing_refs"] or errors or not report["checks"] \
+            or deadline_hit:
         return report, 2
     return report, 1 if conflicts else 0
 
@@ -279,11 +325,20 @@ def main(argv=None):
                    help="solo contra la base, sin pares entre ramas")
     p.add_argument("--no-base", action="store_true",
                    help="solo pares entre ramas, sin contra la base")
+    p.add_argument("--deadline", type=float, default=None,
+                   help="techo global en segundos "
+                        f"(defecto {DEADLINE_SECONDS:g})")
     p.add_argument("--json", action="store_true",
                    help="aceptado por compatibilidad: la salida es "
                         "siempre JSON")
     p.add_argument("branches", nargs="+")
     a = p.parse_args(argv)
+    if a.deadline is not None and not (0 < a.deadline <= 86400):
+        _emit_json({"error": "error de uso: --deadline debe estar en "
+                             "(0, 86400] segundos",
+                    "all_clean": False, "checks": [],
+                    "missing_refs": [], "gate": _gate(errors=1)})
+        return 2
     if a.no_pairs and a.no_base:
         _emit_json({"error": "--no-pairs y --no-base a la vez: nada que "
                              "comprobar", "all_clean": False,
@@ -293,7 +348,8 @@ def main(argv=None):
     try:
         report, code = check_branches(a.repo, a.base, a.branches,
                                       pairs=not a.no_pairs,
-                                      against_base=not a.no_base)
+                                      against_base=not a.no_base,
+                                      deadline=a.deadline)
     except Exception as exc:  # JSON siempre, tambien ante lo inesperado
         _emit_json({"error": f"error inesperado: {exc!r}",
                     "all_clean": False, "checks": [],

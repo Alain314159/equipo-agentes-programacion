@@ -10,16 +10,18 @@ honesta) y z40 parte board (--help rc).
 import importlib.util
 import json
 import os
+import select
 import shutil
 import socket
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import threading
 import unittest
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
+sys.path.insert(0, os.path.dirname(__file__))
+import harness  # noqa: E402
 BOARD_PY = os.path.join(ROOT, "scripts", "board.py")
 spec = importlib.util.spec_from_file_location("board_c05", BOARD_PY)
 board = importlib.util.module_from_spec(spec)
@@ -28,7 +30,7 @@ spec.loader.exec_module(board)
 
 class H(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
+        self.dir = harness.tempdir(self)
         self.db = os.path.join(self.dir, "board.db")
 
     def runb(self, *args, db=None):
@@ -428,6 +430,20 @@ class NestedServeBatchTest(H):
             [sys.executable, BOARD_PY, "--db", db or self.db,
              "serve", "--socket", sock],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+        def _matar():
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+        self.addCleanup(_matar)
+        # Banner con timeout: readline pelado colgaba hasta el
+        # timeout de CI si serve no imprimia (seq 492).
+        listos, _, _ = select.select([proc.stdout], [], [], 15)
+        self.assertTrue(listos, "serve no imprimio banner en 15 s")
         banner = proc.stdout.readline()
         self.assertIn('"ok": true', banner)
         return proc

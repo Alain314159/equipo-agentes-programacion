@@ -8,12 +8,14 @@ import importlib.util
 import json
 import os
 import sqlite3
-import tempfile
+import sys
 import threading
 import time
 import unittest
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
+sys.path.insert(0, os.path.dirname(__file__))
+import harness  # noqa: E402
 spec = importlib.util.spec_from_file_location(
     "board", os.path.join(ROOT, "scripts", "board.py"))
 board = importlib.util.module_from_spec(spec)
@@ -22,7 +24,7 @@ spec.loader.exec_module(board)
 
 class H(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
+        self.dir = harness.tempdir(self)
         self.db = os.path.join(self.dir, "board.db")
 
     def runb(self, *args):

@@ -8625,12 +8625,12 @@ def cmd_backup(db, a):
         raise SystemExit(f"backup destino es un directorio: {dest}")
     db_path = getattr(db, "db_path", None)
     if db_path and db_path != ":memory:":
-        # La propia db, su -wal/-shm o su marcador como destino
+        # La propia db, su -wal/-shm/-journal o su marcador como destino
         # (tambien por alias/symlink/hardlink) pierde escrituras
         # vivas al reemplazar el inodo: rechazado en el CLI, no
         # solo en la guardia MCP.
         for protected in (db_path, db_path + "-wal", db_path + "-shm",
-                          _marker_path(db_path)):
+                          db_path + "-journal", _marker_path(db_path)):
             if _same_path(dest, protected):
                 raise SystemExit(
                     f"backup destino es la propia pizarra o su"

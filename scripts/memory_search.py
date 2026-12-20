@@ -26,6 +26,10 @@ La cache es desechable: si esta corrupta/incompatible se aparta
 a :memory: con aviso, nunca traceback por la cache. WAL +
 busy_timeout para busquedas paralelas; directorio 0700 y archivo
 0600 (guarda el corpus en claro). Corpus vacio tambien poda.
+Trabajo acotado (como repo_map): MAX_FILES/MAX_ENTRIES/
+MAX_TOTAL_BYTES y deadline de indexado; al agotarse la busqueda es
+parcial y se declara (aviso + stats), nunca truncamiento silencioso
+ni poda de la cache con un conjunto incompleto.
 """
 import argparse
 import hashlib
@@ -46,6 +50,10 @@ MAX_LIMIT = 100
 MAX_QUERY_TERMS = 32
 SKIP_DIRS = {".git", ".hg", ".svn", "vendor", "node_modules"}
 BUSY_TIMEOUT_MS = 30000
+MAX_FILES = 10_000
+MAX_ENTRIES = 100_000       # entradas de directorio visitadas
+MAX_TOTAL_BYTES = 128_000_000
+DEADLINE_SECONDS = 120.0    # techo de reloj para collect+index
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS files(
@@ -101,7 +109,7 @@ def _regular_size_ok(path):
     return True
 
 
-def collect_files(paths):
+def collect_files(paths, stats=None, deadline=None):
     """Expande rutas a lista ordenada de archivos .md existentes.
 
     Directorios: se saltan SKIP_DIRS (.git, vendor, ...) anidados,
@@ -118,8 +126,16 @@ def collect_files(paths):
     """
     found = []
     seen_inodes = set()
+    reasons = set()
+    total_bytes = [0]
+    entries = [0]
+    if deadline is None:
+        deadline = time.monotonic() + DEADLINE_SECONDS
 
     def add(path):
+        if len(found) >= MAX_FILES:
+            reasons.add("max_files")
+            return
         try:
             st = os.stat(path)
         except OSError:
@@ -134,16 +150,27 @@ def collect_files(paths):
             return
         if not _regular_size_ok(path):
             return
+        if total_bytes[0] + st.st_size > MAX_TOTAL_BYTES:
+            reasons.add("max_total_bytes")
+            return
+        total_bytes[0] += st.st_size
         seen_inodes.add(key)
         found.append(path)
 
     for raw in paths:
+        if reasons or time.monotonic() > deadline:
+            if time.monotonic() > deadline:
+                reasons.add("deadline")
+            break
         p = os.path.abspath(os.path.expanduser(raw))
         if os.path.isdir(p):
             root_real = os.path.realpath(p)
             visited_dirs = set()
             stack = [p]
-            while stack:
+            while stack and not reasons:
+                if time.monotonic() > deadline:
+                    reasons.add("deadline")
+                    break
                 current = stack.pop()
                 try:
                     cst = os.stat(current)
@@ -153,42 +180,57 @@ def collect_files(paths):
                 if dkey in visited_dirs:
                     continue
                 visited_dirs.add(dkey)
+                subdirs = []
                 try:
-                    with os.scandir(current) as it:
-                        entries = sorted(it, key=lambda e: e.name)
+                    it = os.scandir(current)
                 except OSError:
                     continue
-                subdirs = []
-                for entry in entries:
-                    try:
-                        if entry.is_dir(follow_symlinks=True):
-                            real = os.path.realpath(entry.path)
-                            if entry.name in SKIP_DIRS \
-                                    or _rel_has_skip(real, root_real):
-                                # .git/vendor/... anidados: fuera, tambien
-                                # via alias symlink a ellos. Si la raiz
-                                # pedida es ella misma ese directorio, el
-                                # relativo de sus hijos no lo contiene y
-                                # se recorren.
-                                continue
-                            if not _within(real, root_real):
-                                continue  # symlink de directorio que escapa
-                            subdirs.append(entry.path)
-                        elif entry.name.endswith(".md"):
-                            real = os.path.realpath(entry.path)
-                            if _rel_has_skip(real, root_real):
-                                continue  # alias a un archivo en .git/...
-                            if entry.is_symlink() \
-                                    and not _within(real, root_real):
-                                continue  # symlink que escapa la raiz
-                            add(entry.path)
-                    except OSError:
-                        continue
+                # Perezoso con presupuesto (sorted(scandir) materializaba
+                # el directorio entero: 3000 .md sin techo ni aviso).
+                # El subconjunto acotado puede no ser el alfabetico; el
+                # resultado final si va ordenado y el corte se declara.
+                with it:
+                    for entry in it:
+                        if reasons:
+                            break
+                        entries[0] += 1
+                        if entries[0] > MAX_ENTRIES:
+                            reasons.add("max_entries")
+                            break
+                        try:
+                            if entry.is_dir(follow_symlinks=True):
+                                real = os.path.realpath(entry.path)
+                                if entry.name in SKIP_DIRS \
+                                        or _rel_has_skip(real, root_real):
+                                    # .git/vendor/... anidados: fuera, tambien
+                                    # via alias symlink a ellos. Si la raiz
+                                    # pedida es ella misma ese directorio, el
+                                    # relativo de sus hijos no lo contiene y
+                                    # se recorren.
+                                    continue
+                                if not _within(real, root_real):
+                                    continue  # symlink de directorio que escapa
+                                subdirs.append(entry.path)
+                            elif entry.name.endswith(".md"):
+                                real = os.path.realpath(entry.path)
+                                if _rel_has_skip(real, root_real):
+                                    continue  # alias a un archivo en .git/...
+                                if entry.is_symlink() \
+                                        and not _within(real, root_real):
+                                    continue  # symlink que escapa la raiz
+                                add(entry.path)
+                        except OSError:
+                            continue
                 stack.extend(reversed(subdirs))
         elif os.path.isfile(p):
             add(p)
         else:
             print(f"aviso: ruta no existe: {raw}", file=sys.stderr)
+    if stats is not None:
+        stats.update({"truncated": bool(reasons),
+                      "truncation_reasons": sorted(reasons),
+                      "entries": entries[0],
+                      "total_bytes": total_bytes[0]})
     return sorted(set(found))
 
 def blocks(text):
@@ -197,8 +239,10 @@ def blocks(text):
     Devuelve (linea, encabezado_vigente, texto). Bloques muy largos se
     parten por lineas y una linea unica enorme tambien por caracteres
     (linea constante), para acotar de verdad MAX_BLOCK_CHARS. Un `#`
-    dentro de un fence ``` / ~~~ no es encabezado, y un encabezado
-    exige espacio tras los # (o fin de linea).
+    dentro de un fence ``` / ~~~ no es encabezado (el cierre exige
+    mismo caracter y longitud >= la apertura), y un encabezado
+    exige espacio tras los # (o fin de linea), con hasta 3 espacios
+    de indentacion.
     """
     out = []
     heading = ""
@@ -232,20 +276,35 @@ def blocks(text):
                 out.append((cur_start, heading, "\n".join(cur)))
         buf.clear()
 
-    in_fence = False
+    fence = None  # (caracter, longitud) del fence abierto
     for i, line in enumerate(text.split("\n"), start=1):
-        stripped = line.lstrip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            in_fence = not in_fence
+        m = re.match(r" {0,3}(`{3,}|~{3,})(.*)$", line)
+        es_fence = False
+        if m:
+            marca, resto = m.group(1), m.group(2)
+            if fence is None:
+                # Apertura: en backticks el info no puede llevar
+                # backticks (CommonMark); en ~~~ si.
+                if marca[0] == "~" or "`" not in resto:
+                    fence = (marca[0], len(marca))
+                    es_fence = True
+            elif marca[0] == fence[0] and len(marca) >= fence[1] \
+                    and not resto.strip():
+                # Cierre: mismo caracter y longitud >= apertura
+                # (un fence de 4 no se cierra con 3: antes el
+                # heading tras el ``` interior salia como real).
+                fence = None
+                es_fence = True
+        if es_fence:
             if not buf:
                 start = i
             buf.append(line)
-        elif not in_fence and re.match(r"#{1,6}(\s|$)", line):
+        elif fence is None and re.match(r" {0,3}#{1,6}(\s|$)", line):
             flush()
-            heading = line.lstrip("#").strip()
+            heading = line.strip().lstrip("#").strip()
             start = i
             buf.append(line)
-        elif not line.strip() and not in_fence:
+        elif not line.strip() and fence is None:
             flush()
             start = i + 1
         else:
@@ -294,9 +353,15 @@ def _ensure_schema(db):
 
 
 def _harden_cache_files(cache):
+    """0600 solo sobre archivos regulares. Si la cache pedida era un
+    directorio (fallback a memoria), chmod 0600 le quitaba el +x y
+    el corpus de dentro dejaba de existir para un usuario no-root
+    (rojo CI en GitHub; en local como root no se veia)."""
     for suffix in ("", "-wal", "-shm", "-journal"):
+        path = cache + suffix
         try:
-            os.chmod(cache + suffix, 0o600)
+            if stat.S_ISREG(os.lstat(path).st_mode):
+                os.chmod(path, 0o600)
         except OSError:
             pass
 
@@ -416,7 +481,8 @@ def _read_bounded(path, expected=None, root_reals=None):
         os.close(fd)
 
 
-def index_files(db, files, roots=None, stats=None):
+def index_files(db, files, roots=None, stats=None, prune=True,
+                deadline=None):
     """Reindexa solo archivos nuevos o cambiados; poda los borrados.
 
     Cambio = difiere mtime, tamano, ctime o inode (el ctime no se puede
@@ -445,8 +511,11 @@ def index_files(db, files, roots=None, stats=None):
     reindexed = 0
     total_blocks = 0
     pruned = 0
+    deadline_hit = False
+    if deadline is None:
+        deadline = time.monotonic() + DEADLINE_SECONDS
     with db:
-        for path in sorted(known):
+        for path in sorted(known) if prune else []:
             if path in wanted:
                 continue
             under_root = any(_within(os.path.realpath(path), rr)
@@ -458,6 +527,9 @@ def index_files(db, files, roots=None, stats=None):
                 db.execute("DELETE FROM files WHERE path=?", (path,))
                 pruned += 1
         for path in files:
+            if time.monotonic() > deadline:
+                deadline_hit = True
+                break
             if not _utf8_ok(path):
                 # La cache TEXT no guarda surrogates: saltar con aviso
                 # en vez de tumbar toda la busqueda con UnicodeEncodeError.
@@ -517,7 +589,8 @@ def index_files(db, files, roots=None, stats=None):
                  st.st_ctime_ns, st.st_ino, st.st_dev))
             reindexed += 1
     if stats is not None:
-        stats.update({"pruned": pruned})
+        stats.update({"pruned": pruned,
+                      "deadline_exceeded": deadline_hit})
     return reindexed, total_blocks
 
 def _fold(text):
@@ -629,7 +702,14 @@ def main(argv=None):
 
     t0 = time.perf_counter()
     rutas = a.rutas or DEFAULT_PATHS
-    files = collect_files(rutas)
+    deadline = time.monotonic() + DEADLINE_SECONDS
+    collect_stats = {}
+    files = collect_files(rutas, stats=collect_stats, deadline=deadline)
+    parcial = collect_stats.get("truncated", False)
+    if parcial:
+        print("aviso: corpus parcial ("
+              + ", ".join(collect_stats["truncation_reasons"])
+              + "); resultados incompletos", file=sys.stderr)
     cache = None if a.no_cache else os.path.abspath(
         os.path.expanduser(a.cache)) if a.cache else ""
     if not files:
@@ -638,7 +718,10 @@ def main(argv=None):
         if cache is not None:
             db = _connect_cache(cache)
             try:
-                index_files(db, [], roots=rutas)
+                # Con collect parcial el conjunto no es fiable:
+                # no podar (borraria cache valida).
+                index_files(db, [], roots=rutas,
+                            prune=not parcial, deadline=deadline)
             except (sqlite3.Error, OSError) as exc:
                 print(f"aviso: no se pudo podar la cache ({exc})",
                       file=sys.stderr)
@@ -654,7 +737,9 @@ def main(argv=None):
         try:
             idx_stats = {}
             reindexed, _ = index_files(db, files, roots=rutas,
-                                       stats=idx_stats)
+                                       stats=idx_stats,
+                                       prune=not parcial,
+                                       deadline=deadline)
             t_index = time.perf_counter()
             results = search(db, a.consulta, files, a.limit)
         except (sqlite3.Error, OSError) as exc:
@@ -668,7 +753,9 @@ def main(argv=None):
             db = sqlite3.connect(":memory:")
             idx_stats = {}
             reindexed, _ = index_files(db, files, roots=rutas,
-                                       stats=idx_stats)
+                                       stats=idx_stats,
+                                       prune=not parcial,
+                                       deadline=deadline)
             t_index = time.perf_counter()
             results = search(db, a.consulta, files, a.limit)
         t_search = time.perf_counter()
@@ -677,8 +764,13 @@ def main(argv=None):
         if cache:
             _harden_cache_files(cache)
 
+    razones = list(collect_stats.get("truncation_reasons", []))
+    if idx_stats.get("deadline_exceeded"):
+        razones.append("deadline")
     stats = {"archivos": len(files), "reindexados": reindexed,
              "podados": idx_stats.get("pruned", 0),
+             "parcial": bool(razones),
+             "truncation_reasons": razones,
              "limite": clamp_limit(a.limit),
              "index_ms": round((t_index - t0) * 1000, 1),
              "search_ms": round((t_search - t_index) * 1000, 1)}

@@ -91,11 +91,55 @@ STOP = {"get", "set", "add", "remove", "value", "name", "type", "data",
         "class", "fun", "val", "var", "def", "function", "new", "this"}
 _HASH_EXTS = {".py", ".rb", ".sh"}
 _PHP_EXTS = {".php"}
-_COMMENT_RES = {
-    "all": re.compile(r"/\*|//|#"),
-    "hash": re.compile(r"#"),
-    "c": re.compile(r"/\*|//"),
+
+
+_SINGLE_STRING_EXTS = {".py", ".rb", ".sh", ".js", ".ts", ".tsx",
+                       ".jsx", ".mjs", ".php", ".scala"}
+_TOKEN_RES = {
+    "hash": re.compile(r"#|'|\""),
+    "c": re.compile(r"/\*|//|'|\"|`"),
+    "all": re.compile(r"/\*|//|#|'|\"|`"),
 }
+
+
+def _string_end(text, i, ext):
+    """Fin (exclusivo) del literal que abre en text[i], o None si la
+    comilla no abre string (p. ej. lifetime de Rust 'a, apostrofo).
+
+    Triple comilla solo .py; backtick multilinea (template JS / raw
+    Go, sin escapes en .go); comilla simple en familia C es char
+    literal corto ('x', '\\n') o no es literal; en .sh la simple no
+    tiene escapes. Un string sin cerrar en la linea termina en el
+    salto: nunca se traga el resto del archivo."""
+    q = text[i]
+    n = len(text)
+    if ext == ".py" and text.startswith(q * 3, i):
+        end = text.find(q * 3, i + 3)
+        return n if end == -1 else end + 3
+    if q == "'" and ext not in _SINGLE_STRING_EXTS:
+        # char literal: 'x' o '\\x' (familia C/Rust/Swift...)
+        j = i + 1
+        if j < n and text[j] == "\\":
+            j += 2
+        elif j < n and text[j] not in "\n'":
+            j += 1
+        else:
+            return None
+        return j + 1 if j < n and text[j] == "'" else None
+    escapes = not (q == "`" and ext == ".go") \
+        and not (q == "'" and ext == ".sh")
+    j = i + 1
+    while j < n:
+        c = text[j]
+        if escapes and c == "\\":
+            j += 2
+            continue
+        if c == q:
+            return j + 1
+        if c == "\n" and q != "`":
+            return j  # sin cerrar: el string acaba en la linea
+        j += 1
+    return n
 
 
 def strip_comments(text, ext=None):
@@ -106,19 +150,31 @@ def strip_comments(text, ext=None):
     real hasta EOF); familia C solo `//` y `/* */` (un `#include` no
     es comentario); .php admite ambos. ext=None conserva el modo
     historico (todos) para llamantes sin extension.
-    O(n): inicios localizados con regex lineal en C, bloques con find.
-    Un bloque sin cerrar se descarta hasta EOF.
-    """
+    Conoce strings: un marcador dentro de un literal ("https://...",
+    x="#") no abre comentario y el codigo tras el literal se conserva
+    (antes la clase tras la URL se perdia). El contenido del literal
+    se conserva tal cual. O(n): tokens con regex lineal, cierres con
+    find. Un bloque sin cerrar se descarta hasta EOF."""
     ext = (ext or "").lower()
-    rx = _COMMENT_RES["hash" if ext in _HASH_EXTS else
-                      "all" if ext in _PHP_EXTS or not ext else "c"]
+    family = ("hash" if ext in _HASH_EXTS else
+              "all" if ext in _PHP_EXTS or not ext else "c")
+    rx = _TOKEN_RES[family]
     out = []
     pos = 0
     for m in rx.finditer(text):
         if m.start() < pos:
-            continue  # dentro de un comentario ya saltado
+            continue  # dentro de un comentario/string ya saltado
+        tok = m.group()
+        if tok in ("'", '"', "`"):
+            end = _string_end(text, m.start(), ext)
+            if end is not None:
+                # el literal se copia al volcar el siguiente tramo:
+                # basta con saltar su interior en el escaneo
+                out.append(text[pos:end])
+                pos = end
+            continue
         out.append(text[pos:m.start()])
-        if m.group() == "/*":
+        if tok == "/*":
             end = text.find("*/", m.end())
             if end == -1:
                 out.append("\n" * text.count("\n", m.start()))
@@ -131,7 +187,6 @@ def strip_comments(text, ext=None):
             pos = len(text) if end == -1 else end
     out.append(text[pos:])
     return "".join(out)
-
 
 TEST_DIRS = {"test", "tests", "androidTest", "__tests__", "testdata"}
 

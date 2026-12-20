@@ -1,11 +1,13 @@
 """Regresion c06: rendimiento board (z20/z22/z46)."""
-import io, json, os, sqlite3, sys, tempfile, unittest
+import io, json, os, sqlite3, sys, unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+sys.path.insert(0, os.path.dirname(__file__))
+import harness  # noqa: E402
 import board  # noqa: E402
 
 class C06(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
+        self.dir = harness.tempdir(self)
         self.db = os.path.join(self.dir, "b.db")
         self.mem = os.path.join(self.dir, "mem.md")
         self.ok("init", "--objective", "obj", "--mode", "arreglar",

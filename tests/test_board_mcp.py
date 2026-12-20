@@ -281,8 +281,10 @@ class McpTest(unittest.TestCase):
         choque = self.one_call("board_reserve",
                                {"agent": "bob", "files": "src/*.py"})
         self.assertTrue(choque["result"]["isError"])
-        rel = self.structured("board_release", {"agent": "ana",
-                                                "task": "t1"})
+        # Release de tarea viva exige lease (d03 fencing).
+        rel = self.structured("board_release",
+                              {"agent": "ana", "task": "t1",
+                               "lease_token": claim["lease_token"]})
         self.assertEqual(rel["released"], 1)
         self.structured("board_reserve", {"agent": "bob",
                                           "files": "src/*.py"})

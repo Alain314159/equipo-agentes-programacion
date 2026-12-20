@@ -84,7 +84,7 @@ class PrivacyBlocked(Exception):
     """Bloqueo de privacidad: nada salio a ningun modelo."""
 
 
-# --- Escaner comun (ronda 4, seq 455) -------------------------------
+# --- Escaner comun (ronda 5, seq 507-522) ---------------------------
 # gemini_worker y pr_review llevan ESTE MISMO bloque duplicado a
 # proposito: son scripts que se copian sueltos y un import entre
 # hermanos romperia la ejecucion suelta. La asimetria entre ambos
@@ -112,7 +112,7 @@ _SECRET_PATTERNS = [
     ("token-npm", re.compile(r"\bnpm_[A-Za-z0-9]{20,}\b")),
     ("token-pypi", re.compile(r"\bpypi-[A-Za-z0-9_-]{20,}\b")),
     ("token-docker", re.compile(r"\bdckr_pat_[A-Za-z0-9_-]{16,}\b")),
-    ("clave-api-google", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("clave-api-google", re.compile(r"\bAIza[0-9A-Za-z_-]{35,}\b")),
     ("clave-aws", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
     ("token-slack", re.compile(
         r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"
@@ -141,8 +141,9 @@ _SECRET_PATTERNS = [
         r"[A-Za-z0-9_-]{27,}\b|\bmfa\.[A-Za-z0-9_-]{60,}\b")),
     # Telefono en enlace de WhatsApp: wa.me/<numero> es PII sola.
     ("telefono-sensible", re.compile(
-        r"(?i)\bwa\.me/(\+?\d{8,15})\b"
-        r"|whatsapp\.com/send\?phone=(\+?\d{8,15})")),
+        r"(?i)\bwa\.me/(\+?\d(?:[ -]?\d){7,14})(?![ -]?\d)"
+        r"|whatsapp\.com/send\?phone="
+        r"(\+?\d(?:[ -]?\d){7,14})(?![ -]?\d)")),
     ("webhook", re.compile(
         r"(?i)https?://hooks\.slack\.com/services/"
         r"([A-Za-z0-9/._~-]{10,})"
@@ -159,11 +160,14 @@ _SECRET_PATTERNS = [
         r"(?=[A-Za-z0-9._~%+/=-]*[A-Z])"
         r"[A-Za-z0-9._~%+/=-]{20,})")),
     ("token-url", re.compile(
-        r"(?i)[?&](?:access_token|refresh_token|api[_-]?key|apikey|"
+        r"(?i)[?&#](?:[a-z0-9]+[-_])*?"
+        r"(?:access_token|refresh_token|api[_-]?key|apikey|"
         r"api[_-]?token|auth[_-]?token|session[_-]?id|"
-        r"access[_-]?key|private[_-]?key|"
-        r"client_secret|secret|token|password|passwd|auth|key|"
-        r"signature|sig)=([^&\s\"\'<>]{4,})")),
+        r"access[_-]?key|private[_-]?key|security[_-]?token|"
+        r"client_secret|credential|secret|token|password|"
+        r"passwd|auth|key|"
+        r"signature|sig)"
+        r"=([^&\s\"'<>#]{4,})")),
     ("cookie", re.compile(
         r"(?i)\b(?:set-)?cookie\s*:\s*[^\n;]*?=\s*"
         r"([A-Za-z0-9._~+/=-]{12,})")),
@@ -177,24 +181,31 @@ _SECRET_PATTERNS = [
     # Cabecera de autorizacion: el esquema tambien puede ser
     # ApiKey/API-Key (Authorization: ApiKey <valor>); X-Api-Key:
     # <valor> y ApiKey: <valor> caen por asignacion sensible.
-    ("bearer", re.compile(r"(?i)\bBearer\s+([A-Za-z0-9._~+/=-]{12,})")),
+    ("bearer", re.compile(r"(?i)\bBearer\s+([A-Za-z0-9._~+/=-]{8,})")),
     ("autorizacion", re.compile(
         r"(?i)\bauthorization\s*:\s*"
         r"(?:bearer|token|basic|api[-_]?key)\s+"
-        r"([A-Za-z0-9._~+/=-]{12,})")),
+        r"([A-Za-z0-9._~+/=-]{8,})")),
+    # Digest: el secreto es response=/cnonce=, no username=.
+    ("autorizacion-digest", re.compile(
+        r"(?i)\bauthorization\s*:\s*digest\b[^\n]*?"
+        r"\b(?:response|cnonce)\s*=\s*\"?"
+        r"([A-Za-z0-9._~+/=-]{8,})")),
     ("credencial-url", re.compile(
         r"\b[a-z][a-z0-9+.-]*://[^\s/:@]+:([^\s/@]{3,})@")),
     # Fecha de nacimiento etiquetada o en prosa (numerica o con el
     # mes en palabra: "nacio el 12 de marzo de 1990").
     ("fecha-nacimiento", re.compile(
-        r"(?i)\b(?:nacido|nacida|nacimiento|fecha de nacimiento|"
-        r"fecha_de_nacimiento|cumpleanos|cumpleaños|"
-        r"naci[oó]|date of birth|date-of-birth|birthdate|"
-        r"birth_date|birthday|born|dob)\b[^\n]{0,24}?"
-        r"(\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{2,4}"
-        r"|\d{1,2}\s+de\s+(?:enero|febrero|marzo|abril|mayo|junio|"
-        r"julio|agosto|septiembre|setiembre|octubre|noviembre|"
-        r"diciembre)\s+de\s+\d{4}"
+        r"(?i)\b(?:nacido|nacida|fecha[_ -]de[_ -]nacimiento|"
+        r"fecha[_ -]nacimiento|nacimiento|cumpleanos|cumpleaños|"
+        r"naci[oó]|date[_ -]of[_ -]birth|birth[_ -]?date|"
+        r"birthday|born|dob)\b[^\n]{0,24}?"
+        r"(\d{4}[-.]\d{1,2}[-.]\d{1,2}|\d{1,2}/"
+        r"\d{1,2}/\d{2,4}|\d{1,2}[-.]\d{1,2}[-.]\d{2,4}"
+        r"|(?<!\d)\d{8}(?!\d)"
+        r"|\d{1,2}\s+(?:de\s+)?(?:enero|febrero|marzo|abril|mayo|"
+        r"junio|julio|agosto|septiembre|setiembre|octubre|"
+        r"noviembre|diciembre)\s+(?:de\s+)?\d{4}"
         r"|(?:january|february|march|april|may|june|july|august|"
         r"september|october|november|december)\s+\d{1,2},?\s+\d{4}"
         r"|\d{1,2}\s+(?:january|february|march|april|may|june|july|"
@@ -229,7 +240,7 @@ _PRIVATE_END_RE = re.compile(
 # sensibilidad se decide por segmentos, no por \b tras la palabra.
 # Parentesis de apertura opcional: password = ('sec' + 'ret').
 _ASSIGN_RE = re.compile(
-    r"(?<![\w.])(?P<q>[\"\'`]?)(?P<name>[A-Za-z_][\w .-]{0,79}?)"
+    r"(?<![\w.])(?P<q>[\"\'`]?)(?P<name>[A-Za-z0-9_][\w .-]{0,79}?)"
     r"(?P=q)\s*(?P<sep>:=|=>|\+=|[:=])\s*\(?\s*"
     r"(?:\"(?P<dq>[^\"\n]{0,500})\""
     r"|\'(?P<sq>[^\'\n]{0,500})\'"
@@ -239,7 +250,7 @@ _ASSIGN_RE = re.compile(
 # tras el tipo tambien es asignacion del nombre sensible).
 _TYPED_ASSIGN_RE = re.compile(
     r"(?<![\w.])(?P<name>[A-Za-z_][\w.-]{0,79})\s*:\s*"
-    r"[A-Za-z_][\w<>\[\]?., ]{0,60}?\s*=\s*\(?\s*"
+    r"[A-Za-z_][\w<>\[\]?.,]{0,60}?\s*=\s*\(?\s*"
     r"(?:\"(?P<dq>[^\"\n]{0,500})\""
     r"|\'(?P<sq>[^\'\n]{0,500})\'"
     r"|(?P<uq>(?![{\[])[^\s,;)\]}<>]{1,500}))")
@@ -247,7 +258,9 @@ _TYPED_ASSIGN_RE = re.compile(
 # secretKey, access-code) y la sensibilidad la decide
 # _sensitive_name por segmentos, igual que en asignaciones.
 _XML_SECRET_RE = re.compile(
-    r"<([A-Za-z][\w.-]*)(?:\s[^>]*)?>([^<]{3,})</\1>", re.I)
+    r"<(?:[A-Za-z][\w.-]*:)?([A-Za-z0-9][\w.-]*)"
+    r"(?:\s[^>]*)?>(?:<!\[CDATA\[)?([^<]{3,}?)"
+    r"(?:\]\]>)?</(?:[A-Za-z][\w.-]*:)?\1>", re.I)
 # Asignacion por corchete: config["password"] = "...",
 # os.environ['API_TOKEN'] = '...', headers["Authorization"] = ...
 _BRACKET_ASSIGN_RE = re.compile(
@@ -256,20 +269,21 @@ _BRACKET_ASSIGN_RE = re.compile(
     r"(?:\"(?P<dq>[^\"\n]{0,500})\""
     r"|\'(?P<sq>[^\'\n]{0,500})\'"
     r"|`(?P<bq>[^`\n]{0,500})`"
-    r"|(?P<uq>[^\s,;)\]}<>]{1,500}))")
+    r"|(?P<uq>(?![{\[])[^\s,;)\]}<>\"'`(]{1,500}))")
 # Llamada con nombre sensible literal y valor literal:
 # config.setdefault("password", "..."), os.putenv("API_TOKEN",
 # "...") y el default de getenv/environ.get/config.get, que es
 # un secreto de reserva escrito en el codigo.
 _CALL_ASSIGN_RE = re.compile(
     r"(?<![\w.])(?:[A-Za-z_][\w.]*\s*\.\s*)?"
-    r"(?:setdefault|putenv|setenv|getenv|get)\s*\(\s*"
+    r"(?:setdefault|putenv|setenv|getenv|fetch|setItem|setitem|"
+    r"set|put|add|insert|store|append|define|get)\s*\(\s*"
     r"(?P<q>[\"'])(?P<name>[A-Za-z_][\w .-]{0,79}?)(?P=q)"
     r"\s*,\s*\(?\s*"
     r"(?:\"(?P<dq>[^\"\n]{0,500})\""
     r"|\'(?P<sq>[^\'\n]{0,500})\'"
     r"|`(?P<bq>[^`\n]{0,500})`"
-    r"|(?P<uq>[^\s,;)\]}<>]{1,500}))")
+    r"|(?P<uq>(?![{\[])[^\s,;)\]}<>\"'`(]{1,500}))")
 # Atributo key/name + value (.NET appSettings, JSON name/value):
 # <add key="password" value="..."/> en cualquier orden.
 _ATTR_KEY_VALUE_RE = re.compile(
@@ -337,7 +351,8 @@ _SENSITIVE_COMPOUNDS = (
 _CODE_PREFIXES = {
     "access", "mfa", "security", "recovery", "verification",
     "auth", "login", "confirmation", "reset", "backup", "otp",
-    "pin", "totp", "factor", "secret", "private",
+    "pin", "totp", "factor", "secret", "private", "2fa", "sms",
+    "email", "phone", "whatsapp", "telegram", "authenticator",
 }
 _CODIGO_SUFFIXES = {
     "acceso", "verificacion", "verificación", "seguridad",
@@ -351,9 +366,18 @@ _CODIGO_SUFFIXES = {
 _SSH_PUBLIC_RE = re.compile(
     r"^(?:ssh-rsa|ssh-dss|ssh-ed25519|"
     r"ecdsa-sha2-nistp(?:256|384|521)|"
-    r"sk-ssh-ed25519@openssh\.com|"
-    r"sk-ecdsa-sha2-nistp256@openssh\.com)"
-    r"\s+[A-Za-z0-9+/=]{16,}(?:\s+\S.*)?$", re.S)
+    r"sk-[a-z0-9-]+@openssh\.com)"
+    r"\s+[A-Za-z0-9+/=]{8,}(?:\s+\S.*)?$", re.S)
+_SSH_TIPO_RE = re.compile(
+    r"^(?:ssh-rsa|ssh-dss|ssh-ed25519|"
+    r"ecdsa-sha2-nistp(?:256|384|521)|"
+    r"sk-[a-z0-9-]+@openssh\.com)$")
+# Blob base64 de clave publica: el prefijo codifica el algoritmo
+# (AAAAC3NzaC1=ssh-ed25519, AAAAB3NzaC1=ssh-rsa, AAAAE2VjZHNh=
+# ecdsa); es material publico salvo nombre private/privada.
+_SSH_BLOB_RE = re.compile(
+    r"^(?:AAAAC3NzaC1|AAAAB3NzaC1|AAAAE2VjZHNh|AAAAGnNrLX)"
+    r"[A-Za-z0-9+/=]{8,}$")
 _GENERIC_SEGMENTS = {"key", "clave", "llave"}
 _METADATA_SUFFIXES = {
     "length", "len", "count", "type", "field", "label", "text",
@@ -361,7 +385,22 @@ _METADATA_SUFFIXES = {
     "policy", "header", "name", "id", "url", "endpoint", "format",
     "pattern", "rule", "rules", "error", "message", "msg", "icon",
     "class", "style", "autocomplete", "visibility", "strength",
-    "score", "expiry", "expiration",
+    "score", "expiry", "expiration", "provider", "method", "store",
+    "domain", "path", "file", "dir", "directory", "timeout", "ttl",
+    "issuer", "question", "algorithm", "algo", "scheme", "protocol",
+    "host", "port", "location", "min", "max", "limit", "attempts",
+    "retries", "age", "days", "hours", "minutes", "seconds", "ms",
+    "size", "bytes", "chars", "characters",
+}
+# Metadato debil: exime salvo valor compacto tipo secreto (sin
+# espacios ni :// ni ruta): token_url="https://oauth2..." y
+# password_policy="minimo 12 caracteres" pasan, pero
+# token_url="abc123XYZ9secretoLargo..." sigue bloqueando.
+_METADATA_DEBIL = {
+    "name", "url", "endpoint", "header", "provider", "method",
+    "store", "domain", "issuer", "scheme", "algorithm", "algo",
+    "type", "format", "pattern", "question", "path", "file",
+    "dir", "directory", "location", "host",
 }
 _PLACEHOLDER_EXACT = {
     "", "example", "placeholder", "changeme", "change-me", "todo",
@@ -572,9 +611,26 @@ def _name_segments(name):
     return [p.lower() for p in re.split(r"[^A-Za-z0-9ñ]+", s) if p]
 
 
+_PLURAL_BASE = {
+    "credenciales": "credencial", "claves": "clave",
+    "llaves": "llave", "codigos": "codigo", "códigos": "codigo",
+}
+
+
 def _segment_base(seg):
-    """Segmento sin digitos pegados: token2/clave2/key2 -> base."""
-    return re.sub(r"^\d+|\d+$", "", seg or "")
+    """Segmento base: token2/clave2 -> token/clave (los digitos
+    finales no disfrazan; 2fa conserva su digito inicial) y
+    plural de sensible -> singular (tokens/passwords/api_keys/
+    recovery_codes/session_ids son el mismo contexto que el
+    singular, tambien en coleccion)."""
+    s = re.sub(r"\d+$", "", seg or "")
+    if s in _PLURAL_BASE:
+        return _PLURAL_BASE[s]
+    if len(s) > 2 and s.endswith("s") and s[:-1] in (
+            _SENSITIVE_SEGMENTS | _CODE_PREFIXES | _METADATA_SUFFIXES
+            | {"code", "codigo", "id", "key", "clave", "llave"}):
+        return s[:-1]
+    return s
 
 
 def _code_sensitive(bases, joined=""):
@@ -592,14 +648,86 @@ def _code_sensitive(bases, joined=""):
 
 
 def _es_clave_publica_ssh(name, value):
+    """Formato SSH publico por VALOR (ssh-.../sk-...@openssh.com
+    o su blob base64) es material publico con cualquier nombre
+    (ssh_key, authorized_keys, public_key) salvo private/
+    privada, donde el mismo formato sigue bloqueando."""
     bases = [_segment_base(s) for s in _name_segments(name)]
     joined = "".join(bases)
-    publica = any(s in ("public", "publica", "publico", "pública",
-                        "público") for s in bases) or any(
-        c in joined for c in ("publickey", "clavepublica",
-                              "llavepublica"))
-    return publica and bool(
-        _SSH_PUBLIC_RE.match((value or "").strip()))
+    if any(s in ("private", "privada", "privado") for s in bases) \
+            or "privatekey" in joined or "claveprivada" in joined \
+            or "llaveprivada" in joined:
+        return False
+    v = (value or "").strip()
+    return bool(_SSH_PUBLIC_RE.match(v) or _SSH_TIPO_RE.match(v)
+                or _SSH_BLOB_RE.match(v))
+
+
+def _valor_tipo_secreto(v):
+    """Compacto, largo y mixto: parece el valor, no un metadato.
+    URL, ruta y texto con espacios no lo son aunque lleven un
+    digito incidental (oauth2, puerto 8080, minimo 12)."""
+    if len(v) < 20 or any(c.isspace() for c in v) or "://" in v \
+            or "/" in v or "\\" in v:
+        return False
+    if not (any(c.isdigit() for c in v)
+            and any(c.isalpha() for c in v)):
+        return False
+    return (any(c.islower() for c in v)
+            and any(c.isupper() for c in v)) or len(v) >= 32 \
+        or any(not c.isalnum() and c not in "_-." for c in v)
+
+
+def _metadata_exempt(segs, value):
+    """Sufijo metadato de config legitima (auth_provider,
+    session_store, private_key_path, token_ttl, secret_question,
+    session_cookie_name...): exime salvo id de sesion/cookie,
+    id de credencial con valor mixto largo (token_id=...), o
+    metadato debil con valor tipo secreto. secret_santa es la
+    excepcion nominal. password_hint/token_name con valor de
+    nombre/pista siguen pasando (limite declarado)."""
+    if not segs:
+        return False
+    if segs[-2:] == ["secret", "santa"]:
+        return True
+    last = segs[-1]
+    v = (value or "").strip()
+    if last == "id":
+        if any(s in ("session", "cookie") for s in segs):
+            return False
+        return not (len(v) >= 8 and any(c.isdigit() for c in v)
+                    and any(c.isalpha() for c in v))
+    if last not in _METADATA_SUFFIXES:
+        return False
+    if last in _METADATA_DEBIL and _valor_tipo_secreto(v):
+        return False
+    return True
+
+
+def _effective_name(name, quoted_name=False):
+    """Nombre que manda en una asignacion sin comillas: el ultimo
+    componente (config.password, auth.provider) o la ultima
+    palabra (Authorization: Digest username=... no convierte
+    username en sensible; my password = ... si). Frases de
+    credencial conocidas se conservan enteras. Entre comillas
+    el nombre es literal y manda entero ("api token")."""
+    n = (name or "").strip()
+    if quoted_name or not n:
+        return n
+    if "." in n:
+        return n.rsplit(".", 1)[-1].strip()
+    words = n.split()
+    if len(words) <= 1:
+        return n
+    for k in (3, 2):
+        if len(words) >= k:
+            frase = " ".join(words[-k:]).lower()
+            if frase in ("clave de acceso", "api key",
+                         "access token", "private key",
+                         "secret key", "session id", "auth token",
+                         "client secret", "access code"):
+                return frase
+    return words[-1]
 
 
 def _sensitive_name(name):
@@ -616,8 +744,15 @@ def _sensitive_name(name):
     code = _code_sensitive(bases, joined)
     if not hits and not compound and not code:
         return False, False
+    # Generico = solo key/clave/llave sin contexto de credencial:
+    # api_keys/ssh_key/authorized_keys no son genericos; my_key/
+    # cache_key/primary_key si (identificador, no credencial).
+    contexto = {"api", "ssh", "gpg", "pgp", "deploy", "signing",
+                "encryption", "master", "access", "auth",
+                "session", "cookie", "authorized"}
     generic = bool(hits) and all(s in _GENERIC_SEGMENTS for s in hits) \
-        and not compound and not code
+        and not compound and not code \
+        and not any(b in contexto for b in bases)
     return True, generic
 
 
@@ -656,12 +791,11 @@ def _assign_is_secret(name, sep, value, quoted):
     segs = [_segment_base(s) for s in _name_segments(name)]
     if _es_clave_publica_ssh(name, v):
         return False
-    # Metadato (password_label="Contraseña", token_url="https://…",
-    # secret_name, password_hint): solo se salva si el valor no
-    # parece secreto de verdad.
-    if segs and segs[-1] in _METADATA_SUFFIXES and not any(
-            s in ("session", "cookie") for s in segs) and not (
-            len(v) >= 20 and any(c.isdigit() for c in v)):
+    # Metadato de config legitima (password_label, token_url,
+    # auth_provider, session_cookie_name...): ver
+    # _metadata_exempt; id de sesion/cookie y valor tipo secreto
+    # tras metadato debil siguen bloqueando.
+    if _metadata_exempt(segs, v):
         return False
     # Codigos cortos: pin/cvv/cvc/otp y *_code de credencial
     # (access_code=987654, security_code="123") numericos de 3+
@@ -676,6 +810,12 @@ def _assign_is_secret(name, sep, value, quoted):
             return False
         return bool(re.fullmatch(r"\d{3,}", v)) or len(v) >= 4
     if generic:
+        # *_key identificador (cache_key="user-123", my_key,
+        # primary_key): solo bloquea valor largo tipo secreto;
+        # api_key/ssh_key/secret_key no son genericos.
+        if len(segs) >= 2:
+            return len(v) >= 16 and any(c.isdigit() for c in v) \
+                and any(c.isalpha() for c in v)
         # key="primary" es un identificador; clave=abc123 (corta
         # pero mezcla letra+digito) es credencial y se redacta.
         if len(v) >= 6 and any(c.isdigit() for c in v) \
@@ -728,14 +868,16 @@ def _assign_is_secret(name, sep, value, quoted):
         or len(v) >= 16
         or (len(v) >= 10 and any(c.islower() for c in v)
             and any(c.isupper() for c in v))
-        # Literal todo-minusculas sin comillas (config/.env):
+        # Literal todo-minusculas sin comillas (config/.env),
+        # tambien segmento unico de 8-10 y con guion
+        # (token=abcdefgh, password=correct-horse): una
+        # referencia seria snake/camel/Pascal y ya salio arriba.
         # db_password=correcthorse, api_token=abcdefghijkl. Una
         # referencia seria snake_case/camelCase/PascalCase y ya
         # salio arriba; una palabra pelada larga con nombre
         # sensible compuesto es el valor, no una variable.
-        or (v.isalpha() and v.islower()
-            and (len(v) >= 12 or (len(v) >= 8 and len(segs) >= 2)))
-        or (len(segs) >= 2 and len(v) >= 10 and bool(
+        or (v.isalpha() and v.islower() and len(v) >= 8)
+        or (len(v) >= 8 and bool(
             re.fullmatch(r"[a-z]+(?:-[a-z]+)+", v))))
 
 
@@ -820,6 +962,8 @@ def _dni_valido(candidate):
 
 def _email_es_pii(email):
     local, _, domain = email.lower().partition("@")
+    if domain == "openssh.com":
+        return False  # tipo de clave SSH sk-...@openssh.com
     if domain in _EMAIL_SAFE_DOMAINS or domain.startswith(
             "example.") or domain.endswith(
             (".example", ".test", ".invalid", ".localhost",
@@ -1002,6 +1146,204 @@ _FSTRING_ASSIGN_RE = re.compile(
     r"(?<![\w.])(?P<name>[A-Za-z_][\w .-]{0,79}?)\s*"
     r"(?:[:=]|:=|=>)\s*[fF](?P<q>[\"'])(?P<body>[^\"'\n]{0,500})"
     r"(?P=q)" + _CONCAT_TAIL)
+# --- Expresion con nombre sensible (ronda 5, seq 507-509/515) -----
+# Principio: nombre sensible en CUALQUIER contexto de asignacion/
+# uso (asignacion, kwarg interior, coleccion, fallback tras
+# getenv/env, llamada set/put/add/fetch, CLI, concat/format/join
+# con variable entre medias) y los literales de la expresion son
+# el secreto. No se parchea forma a forma: se localiza la cabeza
+# (nombre sensible + separador/llamada/flag) y se analizan TODOS
+# los literales de su expresion; placeholder combinado, metadato
+# y clave SSH publica eximen igual que en asignacion simple.
+_HEAD_ASSIGN_RE = re.compile(
+    r"(?<![\w.-])(?P<q>[\"\'`]?)(?P<name>[A-Za-z0-9_][\w.-]{0,79}?)"
+    r"(?P=q)\s*(?P<sep>:=|=>|\+=|[:=])\s*")
+_HEAD_BRACKET_RE = re.compile(
+    r"\[\s*(?P<q>[\"'])(?P<name>[A-Za-z_][\w .-]{0,79}?)"
+    r"(?P=q)\s*\]\s*(?P<sep>:=|=>|\+=|=)\s*")
+_HEAD_CALL_RE = re.compile(
+    r"(?<![\w.])(?:[A-Za-z_][\w.]*\s*\.\s*)?"
+    r"(?:setdefault|putenv|setenv|getenv|fetch|setItem|setitem|set|put|"
+    r"add|insert|store|append|define|get)\s*\(\s*"
+    r"(?P<q>[\"'])(?P<name>[A-Za-z_][\w .-]{0,79}?)(?P=q)"
+    r"\s*,\s*")
+_HEAD_CALL_KW_RE = re.compile(
+    r"\(\s*(?:key|name)\s*=\s*(?P<q>[\"'])"
+    r"(?P<name>[A-Za-z_][\w .-]{0,79}?)(?P=q)\s*,\s*"
+    r"(?:default|value)\s*=\s*"
+    r"|\(\s*(?:default|value)\s*=\s*"
+    r"(?P<expr0>[^,()]{0,200}?)\s*,\s*(?:key|name)\s*=\s*"
+    r"(?P<q2>[\"'])(?P<name2>[A-Za-z_][\w .-]{0,79}?)(?P=q2)")
+# Fallback tras acceso a entorno/config con nombre sensible
+# literal o atributo: os.getenv("API_TOKEN") or "...",
+# process.env.API_TOKEN || "...", ENV["API_TOKEN"] ?? "...",
+# Deno.env.get/import.meta.env, ENV.fetch("API_TOKEN") { "..." }.
+_HEAD_FALLBACK_RE = re.compile(
+    r"(?i)(?:[A-Za-z_][\w.]*\.(?:getenv|get|fetch)|getenv|fetch)"
+    r"\s*\(\s*(?P<q>[\"'])(?P<name>[A-Za-z_][\w .-]{0,79}?)"
+    r"(?P=q)\s*\)\s*(?:\|\||\?\?|\bor\b|\{)\s*"
+    r"|\b(?:process\.env|import\.meta\.env)\."
+    r"(?P<name2>[A-Za-z_][\w]*)\s*(?:\|\||\?\?)\s*"
+    r"|\b(?:ENV|os\.environ|environ|process\.env)\s*\[\s*"
+    r"(?P<q3>[\"'])(?P<name3>[A-Za-z_][\w .-]{0,79}?)"
+    r"(?P=q3)\s*\]\s*(?:\|\||\?\?|\bor\b)\s*")
+# CLI: --password <valor> / --api-token=<valor>. El -p pelado es
+# ambiguo (puerto/pagina) y queda como limite declarado; solo
+# en herramientas donde -p ES la contrasena (sshpass/mysql).
+_HEAD_CLI_RE = re.compile(
+    r"(?<![\w-])--(?P<name>[A-Za-z][\w-]{1,79})"
+    r"(?:\s*=\s*|\s+)(?P<value>\"[^\"\n]*\"|'[^'\n]*'"
+    r"|[^\s;|&]+)")
+_HEAD_CLI_P_RE = re.compile(
+    r"(?i)\b(?:sshpass|mysql|mysqldump|mariadb|mariadb-dump)\b"
+    r"[^\n;]*?\s-p\s*(?P<value>\"[^\"\n]*\"|'[^'\n]*'"
+    r"|[^\s;|&]+)")
+_GETTER_REF_RE = re.compile(
+    r"(?i)\b[\w.]*(?:getenv|get|fetch)\s*\(\s*"
+    r"([\"'])[A-Za-z_][\w .-]*\1\s*\)"
+    r"|\b[\w.]*environ\s*\[\s*([\"'])[\w .-]+\2\s*\]"
+    r"|\b(?:process\.env|import\.meta\.env)\.[\w]+"
+    r"|\bENV\s*\[\s*([\"'])[\w .-]+\3\s*\]")
+
+
+def _expression_end(text, start):
+    """Fin de la expresion: coma/;/salto a profundidad 0 (el
+    salto continua si la linea acaba en operador o la siguiente
+    empieza por operador), cierre que pertenece a fuera, tope."""
+    depth, i, n = 0, start, min(len(text), start + 2000)
+    quote = None
+    while i < n:
+        c = text[i]
+        if quote:
+            if c == "\\" and quote != "`":
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+            elif c == "\n" and quote != "`":
+                quote = None
+            i += 1
+            continue
+        if c in "\"'`":
+            quote = c
+        elif c in "([{":
+            depth += 1
+        elif c in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif depth == 0 and c in ",;":
+            break
+        elif depth == 0 and c == "\n":
+            before = text[start:i].rstrip()
+            after = text[i + 1:i + 200].lstrip(" \t")
+            if before and before[-1] in "+.%|" \
+                    or after[:1] in ("+", "."):
+                i += 1
+                continue
+            break
+        i += 1
+    return i
+
+
+def _literal_spans(text, start, end):
+    """[(inicio_contenido, fin_contenido, contenido)] de los
+    literales entre comillas/backtick de text[start:end]."""
+    out, i = [], start
+    while i < end:
+        c = text[i]
+        if c not in "\"'`":
+            i += 1
+            continue
+        j = i + 1
+        while j < end:
+            if text[j] == "\\" and c != "`":
+                j += 2
+                continue
+            if text[j] == c or (text[j] == "\n" and c != "`"):
+                break
+            j += 1
+        if j < end and text[j] == c:
+            out.append((i + 1, j, text[i + 1:j]))
+            i = j + 1
+        else:
+            i = j + 1
+    return out
+
+
+def _expression_spans(text, name, expr_start, sep="="):
+    """Spans de los literales si la expresion tras un nombre
+    sensible construye un valor secreto (coleccion, concat con
+    variable, format/%, bytes, join con separador variable,
+    fallback, llamada con el valor). Placeholder combinado,
+    metadato, SSH publica y referencia a getter/entorno eximen."""
+    sensitive, generic = _sensitive_name(name)
+    if not sensitive:
+        return []
+    end = _expression_end(text, expr_start)
+    expr = text[expr_start:end]
+    if re.match(r"(?i)(?:getpass|input|prompt|raw_input)\s*\(",
+                expr.strip()):
+        return []
+    if (name or "").strip().lower() == "authorization" \
+            and re.match(r"(?i)digest\b", expr.strip()):
+        return []  # Digest: manda autorizacion-digest
+    # Enmascarar referencias getter/entorno (el literal es el
+    # NOMBRE buscado, no el valor): config.get("password") or "x"
+    masked = _GETTER_REF_RE.sub(
+        lambda m: " " * (m.end() - m.start()), expr)
+    parts = []
+    for s, e, content in _literal_spans(masked, 0, len(masked)):
+        c = re.sub(r"\$\{[^{}]*\}|\{[^{}]*\}", "", content)
+        if re.fullmatch(r"[A-Z][A-Z0-9]*(_[A-Z0-9]+)+",
+                        c.strip()):
+            continue  # nombre de variable de entorno, no valor
+        parts.append((expr_start + s, expr_start + e, c))
+    combined = "".join(c for _s, _e, c in parts)
+    if not combined.strip() or _is_placeholder(combined.strip()):
+        return []
+    segs = [_segment_base(s) for s in _name_segments(name)]
+    if _metadata_exempt(segs, combined.strip()) \
+            or _es_clave_publica_ssh(name, combined.strip()):
+        return []
+    if generic and not _assign_is_secret(
+            name, sep, combined.strip(), True):
+        return []
+    if len(combined.strip()) < 3:
+        return []
+    return [(s, e, "secreto-asignado")
+            for s, e, c in parts if c.strip()]
+
+
+def _cli_spans(text):
+    """--<nombre-sensible> <valor> y -p de sshpass/mysql."""
+    out = []
+    for m in _HEAD_CLI_RE.finditer(text):
+        name = m.group("name")
+        if not _sensitive_name(name)[0]:
+            continue
+        value = m.group("value")
+        quoted = value[:1] in "\"'"
+        v = value[1:-1] if quoted and len(value) >= 2 else value
+        if v.startswith("-") or _is_placeholder(v):
+            continue
+        if _assign_is_secret(name, "=", v, quoted):
+            s, e = m.span("value")
+            out.append((s + 1 if quoted else s,
+                        e - 1 if quoted else e,
+                        "secreto-asignado"))
+    for m in _HEAD_CLI_P_RE.finditer(text):
+        value = m.group("value")
+        quoted = value[:1] in "\"'"
+        v = value[1:-1] if quoted and len(value) >= 2 else value
+        if v.startswith("-") or _is_placeholder(v) or len(v) < 4:
+            continue
+        s, e = m.span("value")
+        out.append((s + 1 if quoted else s,
+                    e - 1 if quoted else e, "secreto-asignado"))
+    return out
+
+
 def _scan_spans(text):
     """[(inicio, fin, tipo, linea)] sin solapes; nunca el valor."""
     text = text or ""
@@ -1033,7 +1375,10 @@ def _scan_spans(text):
                 # El valor real puede ser la concatenacion entera.
                 value, end = _concat_chain(text, start, end)
             if not _assign_is_secret(
-                    m.group("name"), sep, value, bool(quoted)):
+                    _effective_name(
+                        m.group("name"),
+                        bool(m.groupdict().get("q"))),
+                    sep, value, bool(quoted)):
                 continue
             spans.append((start, end, "secreto-asignado"))
     for m in _JOIN_ASSIGN_RE.finditer(text):
@@ -1075,22 +1420,35 @@ def _scan_spans(text):
                 literal + cola):
             spans.append((m.start("body"), m.end(),
                           "secreto-asignado"))
+    # Cabezas con nombre sensible en cualquier contexto: la
+    # expresion entera (coleccion/concat/format/join/fallback/
+    # kwarg interior/llamada) aporta sus literales.
+    for regex in (_HEAD_ASSIGN_RE, _HEAD_BRACKET_RE,
+                  _HEAD_CALL_RE, _HEAD_CALL_KW_RE,
+                  _HEAD_FALLBACK_RE):
+        for m in regex.finditer(text):
+            name = m.groupdict().get("name") \
+                or m.groupdict().get("name2") \
+                or m.groupdict().get("name3")
+            if not name:
+                continue
+            if m.groupdict().get("expr0") is not None:
+                # setdefault(default=<expr>, key="password")
+                start = m.start("expr0")
+            else:
+                start = m.end()
+            spans.extend(_expression_spans(
+                text, _effective_name(
+                    name, bool(m.groupdict().get("q")
+                               or m.groupdict().get("q2")
+                               or m.groupdict().get("q3"))),
+                start, m.groupdict().get("sep") or "="))
+    spans.extend(_cli_spans(text))
     for m in _XML_SECRET_RE.finditer(text):
         tag, valor = m.group(1), m.group(2).strip()
-        sensible, generico = _sensitive_name(tag)
-        if not sensible or _is_placeholder(valor):
+        if not _sensitive_name(tag)[0] or _is_placeholder(valor):
             continue
-        if _es_clave_publica_ssh(tag, valor):
-            continue
-        segs = [_segment_base(s) for s in _name_segments(tag)]
-        if segs and segs[-1] in _METADATA_SUFFIXES and not (
-                len(valor) >= 20
-                and any(c.isdigit() for c in valor)):
-            continue
-        if generico:
-            if not _assign_is_secret(tag, "=", valor, True):
-                continue
-        elif len(valor) < 3:
+        if not _assign_is_secret(tag, "=", valor, True):
             continue
         spans.append((m.start(2), m.end(2), "secreto-asignado"))
     for m in _PROSA_SECRET_RE.finditer(text):
@@ -2260,43 +2618,68 @@ _CI_CERO_FALLOS = re.compile(
     r"|\b(no|sin|not|never)\s+(?:a\s+)?"
     r"(failures?|fallos|errors|errores|failed|issues|problemas)\b")
 # Conclusion verde NEGADA: "not success", "no verde", "success:
-# false", "verde: no", "0 passed", "success: not yet/pending",
-# "non-success", negacion con puntuacion o larga ("it was not in
-# any way shape or form a success"), postpuesta ("success was
-# not achieved"), valor aun-no/awaiting/tbd ("verde: aun no",
-# "success: todavia no"), "zero passed" y excepcion ("all tests
-# passed except 2", seq 455). Contiene la palabra verde pero dice
-# lo contrario o aun no ha terminado: cuenta como roja, nunca
-# como verde. "not only ... successful" no es negacion.
+# false/falso", "verde: no", "0 passed", "success: not yet/
+# pending", "non-success", negacion con puntuacion o larga sin
+# cota de palabras en la misma frase ("it was not in any way
+# shape or form whatsoever at all really truly a success"),
+# postpuesta ("success has not been achieved"), estado aun-no/
+# pending/tbd/expected antes o despues ("pending success",
+# "success expected"; no "success as expected"), cero aprobados
+# en cualquier forma ("none passed", "passed 0", "0/10 tests
+# passed"), excepcion ("passed with exceptions", "all tests
+# passed except 2") y verde anterior con estado actual no verde
+# ("previous success, current pending", seq 520). Contiene la
+# palabra verde pero dice lo contrario o aun no ha terminado:
+# cuenta como roja, nunca como verde. "not only ... successful",
+# "no failures, success" y "0 failed" no son negacion (los
+# limpia _CI_CERO_FALLOS antes de mirar aqui).
 _CI_VERDE_NEGADO = re.compile(
     r"(?i)\b(?:not|no|never|nunca|sin|isn'?t|aren'?t|wasn'?t)\b"
     r"(?!\s+(?:only|solo)\b)"
-    r"(?:[\s,;]+[\w']+){0,10}?[\s,;]+"
+    r"(?:[ \t,]+[\w']+)*?[ \t,]+"
     r"(?:success|successful|passed|passing|green|verde)\b"
     r"|\bnon[-\s]?(?:success|successful|passed|passing|green|"
     r"verde)\b"
     r"|\b(?:success|successful|passed|passing|green|verde)"
-    r"\s*[:=]\s*(?:false|no|not(?:[-\s]+yet)?|never|nunca|0|"
-    r"pending|pendiente|running|queued|in[-\s]progress|skipped|"
-    r"cancelled|canceled|unknown|n/a|awaiting|waiting|tbd|"
+    r"\s*[:=]\s*(?:false|falso|falsa|no|not(?:[-\s]+yet)?|"
+    r"never|nunca|0|none|pending|pendiente|running|queued|"
+    r"in[-\s]progress|skipped|cancelled|canceled|unknown|n/a|"
+    r"awaiting|waiting|tbd|expected|"
     r"not[-\s]started|(?:aun|aún|todavia|todavía)\s+no|"
     r"no\s+(?:aun|aún|todavia|todavía)|"
     r"por\s+(?:determinar|definir|confirmar))\b"
+    r"|\b(?:success|successful|passed|passing|green|verde)\s+"
+    r"(?:false|falso|falsa)\b"
     r"|\b(?:success|successful|passed|passing|green|verde)\b"
-    r"[^.\n]{0,30}?\b(?:not|never|nunca)\s+"
+    r"[^.\n]{0,30}?\b(?:not|never|nunca)\s+(?:been\s+)?"
     r"(?:achieved|reached|obtained|yet|alcanzado|logrado|"
     r"conseguido)\b"
     r"|\b(?:success|successful|passed|passing|green|verde)\s+"
     r"(?:(?:aun|aún|todavia|todavía)\s+no|"
     r"no\s+(?:aun|aún|todavia|todavía)|pending|pendiente|"
-    r"awaiting|tbd)\b"
-    r"|\b(?:awaiting|waiting\s+for)\b[^.\n]{0,20}?"
-    r"\b(?:success|successful|passed|passing|green|verde)\b"
-    r"|\b(?:0|zero|cero|ningun|ningún|ninguno)\s+"
+    r"awaiting|tbd|expected)\b"
+    r"|\b(?:success|successful|passed|passing|green|verde)\b"
+    r"[^.\n]{0,20}?\b(?:pending|pendiente|tbd|awaiting|queued|"
+    r"running)\b(?!\s*[:=]\s*0)"
+    r"|\b(?:awaiting|waiting\s+for|pending|pendiente|tbd|"
+    r"expected|queued|running|skipped|cancelled|canceled)\b"
+    r"[^.\n]{0,20}?\b(?:success|successful|passed|passing|"
+    r"green|verde)\b"
+    r"|\b(?:0|zero|cero|ningun|ningún|ninguno|none|no)\s+"
     r"(?:passed|tests?\s+passed|aprobados?)\b"
+    r"|\bpassed\s*[:=]?\s*(?:0|none|zero|cero)\b"
+    r"|\b0\s*(?:/|\s+of\s+)\s*\d+\b[^.\n]{0,20}?\bpassed\b"
+    r"|\bpassed\b[^.\n]{0,20}?\b0\s*(?:/|\s+of\s+)\s*\d+\b"
     r"|\b(?:success|successful|passed|passing|green|verde)\b"
     r"[^.\n]{0,40}?\b(?:except|excepto|salvo)\s+(?:for\s+)?"
-    r"(?:\d|one|two|three|un|una|dos|tres|the|el|la|los|las)\b")
+    r"(?:\d|one|two|three|un|una|dos|tres|the|el|la|los|las)\b"
+    r"|\b(?:success|successful|passed|passing|green|verde)\s+"
+    r"with\s+(?:exceptions?|failures?|errors?|issues?)\b"
+    r"|\b(?:previous|prior|earlier|anterior)\b[^.\n]{0,30}?"
+    r"\b(?:success|successful|passed|passing|green|verde)\b"
+    r"[^.\n]{0,40}?\b(?:current|currently|now|actual|ahora)\b"
+    r"[^.\n]{0,20}?\b(?:pending|pendiente|running|queued|"
+    r"failed|failure|in[-\s]progress)\b")
 # Conclusion estructurada en archivo: sujeto + verde ("tests
 # passed", "conclusion: success"). Un "success" pelado en un
 # archivo no es evidencia verificable.

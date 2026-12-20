@@ -242,7 +242,7 @@ class PrReviewIntegrationTest(unittest.TestCase):
 
     def git(self, *args):
         subprocess.run(["git", "-C", self.repo, *args], check=True,
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, timeout=30)
 
     def write(self, name, text):
         with open(os.path.join(self.repo, name), "w") as fh:

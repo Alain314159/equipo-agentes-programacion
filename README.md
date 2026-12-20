@@ -206,14 +206,24 @@ versionar el cambio; el snapshot es solo el `SKILL.md`, así que una
 skill que referencia `references/`, `workflows/` o `scripts/` propios
 necesita su instalación de origen para esos archivos — el brief lleva
 el texto, no esos adjuntos), y `equipo-programacion` resuelve a la
-`SKILL.md` de la raíz del repo, sin copiarse. Las raíces de
-resolución de un nombre lógico, en orden, son: `skills_dir` del plan
-(texto o lista), `ENJAMBRE_SKILLS_DIR` (rutas separadas por `:`),
-`skills/` del repo, el padre del repo y `~/workspace/custom-skills`;
-declarar `skills_dir`/`ENJAMBRE_SKILLS_DIR` es el override para usar
-otras copias. `perfiles_dir` del plan es solo un override de la
-biblioteca, y esa carpeta debe contener un `manifiesto.json` con la
-forma
+`SKILL.md` de la raíz del repo, sin copiarse, salvo que una raíz
+declarada traiga su propio `equipo-programacion/SKILL.md`, que manda
+como override. Las raíces de resolución de un nombre lógico, en
+orden, son: `skills_dir` del plan (texto o lista),
+`ENJAMBRE_SKILLS_DIR` (rutas separadas por `:`), `skills/` del repo,
+el padre del repo y `~/workspace/custom-skills`; declarar
+`skills_dir`/`ENJAMBRE_SKILLS_DIR` es el override para usar otras
+copias. Las raíces declaradas relativas —y `perfiles_dir` relativo—
+se resuelven contra el directorio del archivo del plan, nunca contra
+el CWD (por API con dict, contra la raíz del repo), y una raíz
+declarada inexistente o que no sea directorio es error de
+`validate`, sin caída silenciosa al snapshot del repo. Una skill por
+ruta debe quedar contenida, tras resolver symlinks, en
+`perfiles_dir` o en alguna raíz: ruta absoluta, traversal o symlink
+que salga se rechaza aunque el archivo se llame `SKILL.md` (para usar
+una copia externa se declara la raíz que la contiene).
+`perfiles_dir` del plan es solo un override de la biblioteca, y esa
+carpeta debe contener un `manifiesto.json` con la forma
 `{"version": 2, "perfiles": {"<nombre>": {"archivo": "<ruta relativa>", "skills": ["<nombre>", ...], "permisos": {"fs": "solo-lectura|lab|escritura", "write": ["<ruta>", ...], "exec": "no|lab|si", "red": false, "board": "publish"}}}}`.
 El manifiesto v2 exige `permisos` por perfil: sin permisos es error
 de esquema, en cualquier modo (omitirlos no desactiva la puerta en
@@ -228,7 +238,9 @@ perfil o alguna skill no existen, si una tarea `write` cae fuera de
 `permisos.write`, o si el plan intenta ampliar los permisos del
 perfil (solo puede estrecharlos). En modo seguridad, un agente sin
 perfil se rechaza salvo `sin_perfil_motivo` explícito (una línea, sin
-caracteres de control, máximo 200 caracteres, como `objective`),
+caracteres de control ni separadores Unicode de línea/párrafo
+U+2028/U+2029/U+0085, máximo 200 caracteres; `objective` y el
+`title` de tarea rechazan lo mismo),
 que queda registrado; `launch` persiste
 agent/kind/reviews/perfil/permisos en la pizarra, con los hashes
 sha256 de perfil, manifiesto y skills, y rechaza si un brief destino

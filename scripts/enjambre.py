@@ -5,10 +5,14 @@ Secuencia reproducible en código; juicio en agentes.
 Perfiles: biblioteca versionada en el repo (manifiesto.json + perfiles/ +
 skills/ junto a scripts/; las skills referenciadas viajan como snapshot
 versionado en skills/<nombre>/SKILL.md y equipo-programacion resuelve a la
-SKILL.md de la raíz); `perfiles_dir` del plan es un override compatible.
-Skills por nombre lógico (raíces en orden: skills_dir del plan,
-ENJAMBRE_SKILLS_DIR, skills/ del repo, padre del repo,
-~/workspace/custom-skills) o ruta contenida en perfiles_dir/raíces.
+SKILL.md de la raíz, salvo override en raíz declarada); `perfiles_dir`
+del plan es un override compatible. Skills por nombre lógico (raíces en
+orden: skills_dir del plan, ENJAMBRE_SKILLS_DIR, skills/ del repo, padre
+del repo, ~/workspace/custom-skills) o ruta contenida, tras symlinks, en
+perfiles_dir/raíces (sin excepción por llamarse SKILL.md). Raíces
+declaradas y perfiles_dir relativos resuelven contra el directorio del
+archivo del plan (por API dict, contra la raíz del repo), nunca el CWD;
+raíz declarada inexistente es error, sin fallback silencioso.
 Permisos: manifiesto v2 los exige por perfil (sin permisos, error de
 esquema); v1 legado sin permisos en seguridad aplica solo-lectura por
 defecto (write=[]) y fuera de seguridad conserva el comportamiento legado,
@@ -19,7 +23,7 @@ honesto: la pizarra no puede impedir una escritura en el sistema de
 archivos de un proceso con shell y el mismo uid; la puerta es
 validate+registro, prevenir exige frontera del sistema operativo.
 """
-import argparse, hashlib, json, os, re, secrets, shutil, subprocess, sys, tempfile
+import argparse, hashlib, json, os, re, secrets, shutil, subprocess, sys, tempfile, unicodedata
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
 BOARD = os.path.join(AQUI, "board.py")
@@ -128,16 +132,72 @@ def _lista_str(v):
     return isinstance(v, list) and all(isinstance(x, str) for x in v)
 
 
-def raices_skills(p):
-    """Raíces deterministas para skills por nombre lógico, en orden."""
-    raices = []
+def _rompe_linea(s):
+    """Controles Cc (incl. NEL U+0085 y C1) y separadores Zl/Zp
+    (U+2028/U+2029): parten la linea del brief igual que un \n."""
+    return any(unicodedata.category(c) in ("Cc", "Zl", "Zp") for c in s)
+
+
+def _base_plan(plan_dir):
+    """Base de rutas relativas declaradas: directorio del archivo del
+    plan; por API dict (sin archivo), la raiz del repo. Nunca el CWD."""
+    return os.path.realpath(plan_dir) if plan_dir else \
+        os.path.realpath(PERFILES_DEFECTO)
+
+
+def _abs_declarada(ruta, plan_dir):
+    expandida = os.path.expanduser(ruta)
+    if not os.path.isabs(expandida):
+        expandida = os.path.join(_base_plan(plan_dir), expandida)
+    return os.path.realpath(expandida)
+
+
+def _raices_declaradas(p, plan_dir=None):
+    """[(origen, declarada, resuelta)] de skills_dir + ENJAMBRE_SKILLS_DIR,
+    en orden de override. Relativas contra el plan/repo, nunca CWD."""
+    salida = []
     declaradas = p.get("skills_dir") if isinstance(p, dict) else None
     if _es_str(declaradas):
         declaradas = [declaradas]
-    if _lista_str(declaradas or []):
-        raices += declaradas or []
+    if isinstance(declaradas, list):
+        for r in declaradas:
+            if _es_str(r) and r.strip():
+                salida.append(("skills_dir", r, _abs_declarada(r, plan_dir)))
     env = os.environ.get("ENJAMBRE_SKILLS_DIR", "")
-    raices += [r for r in env.split(os.pathsep) if r]
+    for r in env.split(os.pathsep):
+        if r:
+            salida.append(("ENJAMBRE_SKILLS_DIR", r,
+                           _abs_declarada(r, plan_dir)))
+    return salida
+
+
+def errores_raices_declaradas(p, plan_dir=None):
+    """Raiz declarada invalida/inexistente: error duro. Caer en silencio
+    al snapshot del repo hacia el mismo plan resolver distinto segun CWD
+    o entorno (seq 366). Las raices por defecto no se exigen: un clon
+    limpio sin ~/workspace/custom-skills sigue validando."""
+    errs = []
+    declaradas = p.get("skills_dir") if isinstance(p, dict) else None
+    if declaradas is not None:
+        lista = [declaradas] if _es_str(declaradas) else declaradas
+        if not isinstance(lista, list) or any(
+                not _es_str(r) or not r.strip() for r in lista):
+            errs.append("skills_dir debe ser texto no vacio o lista de "
+                        "textos no vacios")
+    for origen, declarada, resuelta in _raices_declaradas(p, plan_dir):
+        if not os.path.isdir(resuelta):
+            errs.append(
+                f"{origen} declarado inexistente o no es directorio: "
+                f"{declarada!r} (resuelto a {resuelta} contra el "
+                "directorio del plan/repo, nunca el CWD; sin fallback "
+                "silencioso al snapshot del repo)")
+    return errs
+
+
+def raices_skills(p, plan_dir=None):
+    """Raíces deterministas para skills por nombre lógico, en orden."""
+    raices = [resuelta for _, _, resuelta in
+              _raices_declaradas(p, plan_dir)]
     # skills/ del repo (snapshot versionado) antes que el padre del repo y
     # que ~/workspace/custom-skills: un clon limpio valida sin definir nada.
     # skills_dir/ENJAMBRE_SKILLS_DIR declarados siguen mandando (override).
@@ -153,28 +213,47 @@ def raices_skills(p):
 
 
 def _contenido_en(ruta_real, base_real):
+    if base_real == os.sep:
+        return ruta_real.startswith(os.sep)
     return ruta_real == base_real or ruta_real.startswith(base_real + os.sep)
 
 
-def resolver_skill(p, ref, base_perfiles, quien):
-    """(ruta_absoluta, error). Nombre lógico o ruta contenida; nunca CWD."""
-    if not _es_str(ref) or not ref.strip() or "\n" in ref:
+def resolver_skill(p, ref, base_perfiles, quien, plan_dir=None):
+    """(ruta_absoluta, error). Nombre lógico o ruta contenida; nunca CWD.
+    Contencion real tras symlinks en perfiles_dir/raices, tambien para un
+    archivo llamado SKILL.md (seq 367: sin excepcion por el nombre)."""
+    if not _es_str(ref) or not ref.strip() or _rompe_linea(ref):
         return None, f"{quien}: skill debe ser texto no vacio: {ref!r}"
     ref = ref.strip()
-    raices = raices_skills(p)
+    raices = raices_skills(p, plan_dir)
     if "/" not in ref and "\\" not in ref and not ref.endswith(".md"):
         if not SKILL_LOGICA_RE.match(ref):
             return None, f"{quien}: nombre logico de skill invalido: {ref}"
         if ref == "equipo-programacion":
-            # Es la propia SKILL.md del repo: resuelve a la raíz, no se
-            # copia a skills/ ni depende de raíces externas.
+            # Override tambien para la propia skill si una raiz declarada
+            # trae su copia; si no, la SKILL.md de la raiz del repo (no
+            # se copia a skills/ ni depende de raices por defecto).
+            for _, _, raiz in _raices_declaradas(p, plan_dir):
+                cand = os.path.join(raiz, ref, "SKILL.md")
+                if os.path.isfile(cand):
+                    real = os.path.realpath(cand)
+                    if not _contenido_en(real, raiz):
+                        return None, (f"{quien}: skill fuera de raices "
+                                      f"permitidas: {ref} (symlink sale de "
+                                      f"la raiz declarada {raiz})")
+                    return real, None
             propia = os.path.join(PERFILES_DEFECTO, "SKILL.md")
             if os.path.isfile(propia):
                 return os.path.realpath(propia), None
         for raiz in raices:
             cand = os.path.join(raiz, ref, "SKILL.md")
             if os.path.isfile(cand):
-                return os.path.realpath(cand), None
+                real = os.path.realpath(cand)
+                if not _contenido_en(real, raiz):
+                    return None, (f"{quien}: skill fuera de raices "
+                                  f"permitidas: {ref} (symlink sale de la "
+                                  f"raiz {raiz})")
+                return real, None
         return None, (f"{quien}: skill inexistente {ref} "
                       f"(buscada en raices: {', '.join(raices)})")
     expandida = os.path.expanduser(ref)
@@ -183,16 +262,20 @@ def resolver_skill(p, ref, base_perfiles, quien):
     else:
         candidatos = [os.path.join(base_perfiles, expandida)] + \
                      [os.path.join(r, expandida) for r in raices]
+    bases = [os.path.realpath(base_perfiles)] + raices
+    existentes = []
     for cand in candidatos:
         if os.path.isfile(cand):
             real = os.path.realpath(cand)
-            bases = [os.path.realpath(base_perfiles)] + raices
-            if any(_contenido_en(real, b) for b in bases) or \
-                    os.path.basename(real) == "SKILL.md":
+            if any(_contenido_en(real, b) for b in bases):
                 return real, None
-            return None, (f"{quien}: skill fuera de raices permitidas: {ref} "
-                          "(nombre logico o ruta contenida en perfiles_dir/"
-                          "raices de skills, o archivo SKILL.md)")
+            existentes.append(real)
+    if existentes:
+        return None, (f"{quien}: skill fuera de raices permitidas: {ref} "
+                      "(ruta absoluta, traversal o symlink fuera de "
+                      "perfiles_dir/raices de skills; llamarse SKILL.md "
+                      "no exime: declara skills_dir/perfiles_dir que la "
+                      "contenga)")
     return None, f"{quien}: skill inexistente {ref}"
 
 
@@ -341,7 +424,7 @@ def _sha256(ruta):
         return hashlib.sha256(fh.read()).hexdigest()
 
 
-def perfil_info(p, a_, cache=None):
+def perfil_info(p, a_, cache=None, plan_dir=None):
     """Resolución completa del agente: errores, texto, skills absolutas,
     permisos efectivos y hashes. Sin perfil ni skills: como antes."""
     quien = f"agente {a_.get('name') if isinstance(a_, dict) else '?'}"
@@ -363,7 +446,8 @@ def perfil_info(p, a_, cache=None):
     base = PERFILES_DEFECTO
     if isinstance(p, dict) and p.get("perfiles_dir") is not None:
         if _es_str(p["perfiles_dir"]) and p["perfiles_dir"].strip():
-            base = os.path.expanduser(p["perfiles_dir"])
+            # relativo contra el directorio del plan/repo, nunca el CWD
+            base = _abs_declarada(p["perfiles_dir"], plan_dir)
         else:
             info["errs"].append("perfiles_dir debe ser texto no vacio")
     base = os.path.abspath(base)
@@ -442,8 +526,11 @@ def perfil_info(p, a_, cache=None):
                         "solo-lectura por defecto (write=[])")
             # v2 sin permisos: ya es error de esquema en cargar_manifiesto
     refs += extra
+    if refs:
+        # override declarado roto: error, no snapshot en silencio
+        info["errs"] += errores_raices_declaradas(p, plan_dir)
     for ref in refs:
-        ruta, err = resolver_skill(p, ref, base, quien)
+        ruta, err = resolver_skill(p, ref, base, quien, plan_dir)
         if err:
             info["errs"].append(err)
         elif ruta not in info["skills"]:
@@ -460,22 +547,23 @@ def perfil_info(p, a_, cache=None):
     return info
 
 
-def perfil_agente(p, a_):
+def perfil_agente(p, a_, plan_dir=None):
     # (errores, texto_perfil, skills absolutas). Sin perfil ni skills
     # devuelve ([], "", []) y el plan se comporta como antes.
-    info = perfil_info(p, a_)
+    info = perfil_info(p, a_, plan_dir=plan_dir)
     return info["errs"], info["texto"], info["skills"]
 
 
-def validate(p):
+def validate(p, plan_dir=None):
     errs = []
     if not isinstance(p, dict):
         return ["plan debe ser objeto JSON"]
     objetivo = p.get("objective")
     if not _es_str(objetivo) or not objetivo.strip():
         errs.append("objective obligatorio (texto no vacio)")
-    elif "\n" in objetivo or "\r" in objetivo:
-        errs.append("objective de una linea (sin saltos: inyecta el brief)")
+    elif _rompe_linea(objetivo):
+        errs.append("objective de una linea (sin controles ni separadores "
+                    "unicode U+2028/U+2029/U+0085: inyecta el brief)")
     mode = p.get("mode", "crear")
     if mode not in MODOS:
         errs.append(f"mode invalido: {mode!r}")
@@ -487,9 +575,7 @@ def validate(p):
     if "perfiles_dir" in p and not (_es_str(p["perfiles_dir"])
                                     and p["perfiles_dir"].strip()):
         errs.append("perfiles_dir debe ser texto no vacio")
-    if "skills_dir" in p and not (_es_str(p["skills_dir"])
-                                  or _lista_str(p["skills_dir"])):
-        errs.append("skills_dir debe ser texto o lista de textos")
+    errs += errores_raices_declaradas(p, plan_dir)
     agents = p.get("agents")
     if not isinstance(agents, list) or not agents:
         errs.append("agents debe ser lista no vacia"); agents = []
@@ -522,12 +608,12 @@ def validate(p):
             # motivo entra en el brief y no debe inyectar instrucciones.
             if not (_es_str(motivo) and motivo.strip()
                     and len(motivo) <= 200
-                    and not any(ord(c) < 32 or ord(c) == 127
-                                for c in motivo)):
+                    and not _rompe_linea(motivo)):
                 errs.append(f"agente {nombre}: sin_perfil_motivo texto no "
                             "vacio de una linea, sin caracteres de control "
+                            "ni separadores unicode U+2028/U+2029/U+0085 "
                             "y maximo 200 caracteres")
-        infos[nombre] = perfil_info(p, a_, cache)
+        infos[nombre] = perfil_info(p, a_, cache, plan_dir)
         errs += infos[nombre]["errs"]
     if len(set(nombres)) != len(nombres):
         errs.append("agentes duplicados")
@@ -583,8 +669,10 @@ def validate(p):
             errs.append(f"{tid}: kind desconocido {t.get('kind')!r} "
                         f"(validos: {', '.join(sorted(KINDS | set(KIND_ALIAS)))})")
         if "title" in t and not (_es_str(t["title"]) and t["title"].strip()
-                                 and "\n" not in t["title"]):
-            errs.append(f"{tid}: title texto no vacio de una linea")
+                                 and not _rompe_linea(t["title"])):
+            errs.append(f"{tid}: title texto no vacio de una linea, sin "
+                        "controles ni separadores unicode "
+                        "U+2028/U+2029/U+0085")
         for f in ("dentro", "fuera", "contrato", "evidencia", "parada"):
             if not _es_str(t.get(f)) or not t[f].strip():
                 errs.append(f"{tid}: falta {f} (texto no vacio)")
@@ -681,7 +769,8 @@ def validate(p):
                     estado[avance] = 1
                     pila.append((avance, iter(depends_de(por_id[avance]))))
                     camino.append(avance)
-    return errs
+    # sin duplicados exactos (raiz declarada se chequea en plan y agente)
+    return list(dict.fromkeys(errs))
 
 
 def board(db, *args):
@@ -768,10 +857,10 @@ def _brief(p, a_, info, db_abs, coord):
     return txt
 
 
-def launch(p, db, out):
+def launch(p, db, out, plan_dir=None):
     """Atómico: pizarra y briefs se montan en temporal; un fallo no deja
     db ni briefs a medias y el reintento no queda envenenado."""
-    errs = validate(p)
+    errs = validate(p, plan_dir)
     if errs:
         raise SystemExit("\n".join(errs))
     if not _es_str(db) or not db.strip() or not _es_str(out) or not out.strip():
@@ -795,7 +884,7 @@ def launch(p, db, out):
                            "sobrescribe briefs preexistentes)")
     coord = p.get("coordinator") or p["agents"][0]["name"]
     cache = {}
-    infos = {a["name"]: perfil_info(p, a, cache) for a in p["agents"]}
+    infos = {a["name"]: perfil_info(p, a, cache, plan_dir) for a in p["agents"]}
     briefs_txt = {a["name"]: _brief(p, a, infos[a["name"]], db_abs, coord)
                   for a in p["agents"]}
     padre_db = os.path.dirname(db_abs) or "."
@@ -1029,10 +1118,11 @@ if __name__ == "__main__":
             p = json.load(fh)
     except Exception as e:
         raise SystemExit(f"plan invalido {a.plan}: {e}")
+    plan_dir = os.path.dirname(os.path.abspath(a.plan))
     if a.cmd == "validate":
-        e = validate(p)
+        e = validate(p, plan_dir)
         print(json.dumps({"ok": not e, "errors": e}, ensure_ascii=False))
         sys.exit(1 if e else 0)
     if not a.db:
         ap.error("launch exige --db")
-    print(json.dumps(launch(p, a.db, a.out), ensure_ascii=False, indent=1))
+    print(json.dumps(launch(p, a.db, a.out, plan_dir), ensure_ascii=False, indent=1))

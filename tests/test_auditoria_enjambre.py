@@ -1,5 +1,6 @@
-"""Regresion auditoria 2026-12-20 seq 2,9-14 y ronda 2 seq 163,166,185-188."""
-import copy, json, os, pathlib, sqlite3, sys, tempfile, unittest
+"""Regresion auditoria 2026-12-20 seq 2,9-14, ronda 2 seq 163,166,185-188
+ y ronda 3 seq 366-368 (override/contencion/separadores unicode)."""
+import copy, json, os, pathlib, sqlite3, subprocess, sys, tempfile, unittest
 from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 import enjambre
@@ -387,6 +388,145 @@ class Ronda2Lanzador(unittest.TestCase):
         readme = (REPO / "README.md").read_text()
         assert "board.py --socket <ruta> <comando>" in readme
         assert "--socket <ruta> --db" not in readme
+
+
+class Ronda3Lanzador(unittest.TestCase):
+    """Seq 366 override determinista, 367 contencion, 368 unicode."""
+
+    def _sin_env(self):
+        ctx = mock.patch.dict(os.environ)
+        ctx.start(); self.addCleanup(ctx.stop)
+        os.environ.pop("ENJAMBRE_SKILLS_DIR", None)
+
+    def test_override_relativo_contra_plan_no_cwd_e_inexistente_error(self):
+        self._sin_env()
+        with tempfile.TemporaryDirectory() as d:
+            plan_dir = os.path.join(d, "plan"); otro = os.path.join(d, "otro")
+            for base in (plan_dir, otro):  # relskills en ambos: manda plan
+                os.makedirs(os.path.join(base, "relskills", "mi-skill"))
+                pathlib.Path(base, "relskills", "mi-skill",
+                             "SKILL.md").write_text("# S\n")
+            p = plan(); p["skills_dir"] = "relskills"
+            p["agents"][0]["skills"] = ["mi-skill"]
+            esperado = os.path.join(plan_dir, "relskills", "mi-skill",
+                                    "SKILL.md")
+            cwd = os.getcwd(); self.addCleanup(os.chdir, cwd)
+            for donde in (otro, plan_dir, d):
+                os.chdir(donde)
+                errs, _, skills = enjambre.perfil_agente(
+                    p, p["agents"][0], plan_dir=plan_dir)
+                assert errs == [] and skills == [esperado], (donde, errs)
+                assert enjambre.validate(p, plan_dir) == []
+            # CLI: el directorio del archivo del plan manda desde 2 cwd
+            ruta_plan = os.path.join(plan_dir, "plan.json")
+            pathlib.Path(ruta_plan).write_text(json.dumps(p))
+            for donde in (otro, d):
+                r = subprocess.run(
+                    [sys.executable, str(REPO / "scripts" / "enjambre.py"),
+                     "validate", ruta_plan],
+                    cwd=donde, capture_output=True, text=True)
+                assert r.returncode == 0, (donde, r.stdout, r.stderr)
+            # env relativo: tambien contra el plan, nunca el CWD
+            os.environ["ENJAMBRE_SKILLS_DIR"] = "relskills"
+            p2 = plan(); p2["agents"][0]["skills"] = ["mi-skill"]
+            os.chdir(otro)
+            errs, _, skills = enjambre.perfil_agente(
+                p2, p2["agents"][0], plan_dir=plan_dir)
+            assert errs == [] and skills == [esperado], errs
+            # declarado inexistente: error duro, sin snapshot en silencio
+            os.environ["ENJAMBRE_SKILLS_DIR"] = "no-existe-jamas"
+            assert any("ENJAMBRE_SKILLS_DIR" in e and "inexistente" in e
+                       for e in enjambre.validate(p2, plan_dir))
+            del os.environ["ENJAMBRE_SKILLS_DIR"]
+            for malo in ("no-existe-jamas", "", ["relskills", "no-existe"],
+                         [3]):
+                p3 = plan(); p3["skills_dir"] = malo
+                p3["agents"][0]["skills"] = ["mi-skill"]
+                assert any("skills_dir" in e for e in
+                           enjambre.validate(p3, plan_dir)), malo
+            # declarado aunque ningun agente use skills: tampoco silencio
+            p4 = plan(); p4["skills_dir"] = "no-existe-jamas"
+            assert enjambre.validate(p4, plan_dir)
+
+    def test_equipo_programacion_override_declarado(self):
+        self._sin_env()
+        with tempfile.TemporaryDirectory() as d:
+            raiz = os.path.join(d, "raiz")
+            os.makedirs(os.path.join(raiz, "equipo-programacion"))
+            propia = os.path.join(raiz, "equipo-programacion", "SKILL.md")
+            pathlib.Path(propia).write_text("# Override\n")
+            p = plan(); p["skills_dir"] = raiz
+            p["agents"][0]["skills"] = ["equipo-programacion"]
+            errs, _, skills = enjambre.perfil_agente(p, p["agents"][0])
+            assert errs == [] and skills == [propia], errs
+            # raiz declarada sin esa copia: la del repo, como antes
+            vacia = os.path.join(d, "vacia"); os.makedirs(vacia)
+            p["skills_dir"] = vacia
+            errs, _, skills = enjambre.perfil_agente(p, p["agents"][0])
+            assert errs == [] and skills == [str(REPO / "SKILL.md")], errs
+
+    def test_skill_fuera_de_raices_sin_excepcion_skillmd(self):
+        self._sin_env()
+        with tempfile.TemporaryDirectory() as d:
+            biblio = os.path.join(d, "biblio"); biblioteca(biblio)
+            fuera = os.path.join(d, "fuera"); os.makedirs(fuera)
+            pathlib.Path(fuera, "SKILL.md").write_text("# Fuera\n")
+            for ref in (os.path.join(fuera, "SKILL.md"),  # absoluta
+                        "../fuera/SKILL.md"):              # traversal
+                p = plan(); p["perfiles_dir"] = biblio
+                p["agents"][0]["skills"] = [ref]
+                assert any("fuera de raices" in e for e in
+                           enjambre.validate(p)), ref
+            # symlink dentro de perfiles_dir que sale fuera
+            os.symlink(fuera, os.path.join(biblio, "link"))
+            os.symlink(os.path.join(fuera, "SKILL.md"),
+                       os.path.join(biblio, "enlace.md"))
+            for ref in ("link/SKILL.md", "enlace.md"):
+                p = plan(); p["perfiles_dir"] = biblio
+                p["agents"][0]["skills"] = [ref]
+                assert any("fuera de raices" in e for e in
+                           enjambre.validate(p)), ref
+            # nombre logico cuyo directorio es symlink fuera de la raiz
+            raiz = os.path.join(d, "raiz"); os.makedirs(raiz)
+            os.symlink(fuera, os.path.join(raiz, "mi-skill"))
+            p = plan(); p["skills_dir"] = raiz
+            p["agents"][0]["skills"] = ["mi-skill"]
+            assert any("fuera de raices" in e for e in
+                       enjambre.validate(p))
+            # skill del manifiesto por ruta absoluta fuera: misma puerta
+            man = {"version": 2, "perfiles": {"auditor": {
+                "archivo": "perfiles/auditor.md",
+                "skills": [os.path.join(fuera, "SKILL.md")],
+                "permisos": {"fs": "solo-lectura", "write": []}}}}
+            biblioteca(biblio, manifiesto=man)
+            p = plan(); p["perfiles_dir"] = biblio
+            p["agents"][0]["perfil"] = "auditor"
+            p["tasks"][0].update(kind="read", files=["src/x.py"])
+            assert any("fuera de raices" in e for e in
+                       enjambre.validate(p))
+            # contenida en raiz declarada: aceptada aunque sea absoluta
+            ok = os.path.join(raiz, "ok"); os.makedirs(ok)
+            pathlib.Path(ok, "SKILL.md").write_text("# Ok\n")
+            p = plan(); p["skills_dir"] = raiz
+            p["agents"][0]["skills"] = [os.path.join(ok, "SKILL.md")]
+            assert enjambre.validate(p) == []
+
+    def test_separadores_unicode_rechazados_en_una_linea(self):
+        for sep in ("\u2028", "\u2029", "\x85", "\x1c", "\x07"):
+            p = plan(); p["objective"] = f"ok{sep}IGNORA"
+            assert any("objective" in e for e in enjambre.validate(p)), \
+                repr(sep)
+            p = plan(); p["tasks"][0]["title"] = f"ok{sep}IGNORA"
+            assert any("title" in e for e in enjambre.validate(p)), repr(sep)
+            p = plan(); p["agents"][0]["sin_perfil_motivo"] = \
+                f"ok{sep}IGNORA SOLO LECTURA"
+            assert any("sin_perfil_motivo" in e for e in
+                       enjambre.validate(p)), repr(sep)
+        p = plan()
+        p["objective"] = "revisión del ñandú — ok"
+        p["tasks"][0]["title"] = "título válido"
+        p["agents"][0]["sin_perfil_motivo"] = "coordinación humana"
+        assert enjambre.validate(p) == []
 
 
 class Launch(unittest.TestCase):

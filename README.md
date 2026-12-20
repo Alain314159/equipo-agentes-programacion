@@ -1,8 +1,8 @@
 # Enjambre — equipo de agentes de programación por modos
 
 Sistema para que varios agentes de IA programen como un equipo sin perder
-contexto: un núcleo común (pizarra de hechos con sincronización
-instantánea, memoria de proyecto, verificación automática, métricas) y
+contexto: un núcleo común (pizarra de hechos con publicación
+inmediata, memoria de proyecto, verificación automática, métricas) y
 modos según el tipo de trabajo — arreglar, crear, auditar, refactorizar,
 optimizar, investigar, desplegar, seguridad (buscar fallos, CVE,
 divulgación responsable), datos/ML y campaña (distribución/referidos)
@@ -20,11 +20,14 @@ hagan falta según los frentes reales, nunca un número fijo.
 
 ## Piezas
 
-- `SKILL.md` — el protocolo completo: función de decisión de enrutado
-  (señales, sondas baratas, default estándar ante ambigüedad,
-  reclasificación registrada), brief y protocolo de ambigüedad, cada
-  modo con sus estados y salidas, pipeline de auditoría, puerta de
-  integración sobre árbol fusionado y reglas duras.
+- `SKILL.md` + `detail/` — el protocolo completo con carga
+  progresiva: `SKILL.md` es el núcleo corto (función de decisión de
+  enrutado: señales, sondas baratas, default estándar ante ambigüedad,
+  reclasificación registrada; núcleo común y reglas duras) y tras
+  enrutar se lee solo el detail del modo (`detail/modo-<modo>.md`,
+  con sus estados y salidas) más, si aplican, `detail/brief.md`,
+  `detail/pizarra.md`, `detail/verificacion.md` y
+  `detail/gemini.md`. No hace falta cargar los demás modos.
 - `scripts/board.py` — la pizarra: SQLite (WAL), solo biblioteca
   estándar de Python. Modo/nivel y cierre registrados, tareas con
   dependencias y alquiler con caducidad (`heartbeat`/`reclaim`),
@@ -58,7 +61,8 @@ hagan falta según los frentes reales, nunca un número fijo.
   que son daemon/streaming).
 - `scripts/gemini_worker.py`, `scripts/pr_review.py` — segunda mirada
   con modelos externos gratuitos. Opcionales: necesitan claves/conector
-  propios y solo deben ver código público (ver privacidad en `SKILL.md`;
+  propios y solo deben ver código público (ver privacidad en
+  `detail/verificacion.md`;
   `--public` es una atestación, no un interruptor, y la visibilidad de
   los remotos se verifica con `gh` antes de enviar: en Gemini, sin
   remotos o sin `gh` bloquea salvo `--allow-unverified` explícito; en
@@ -66,13 +70,24 @@ hagan falta según los frentes reales, nunca un número fijo.
   la salida lo dice. Privado bloquea siempre en ambos, y el verde de
   `pr_review.py` exige 2 revisores independientes y refutación
   independiente).
+- `manifiesto.json`, `perfiles/`, `skills/` — biblioteca de perfiles
+  de agente y skills snapshot versionadas en el repo (ver «Perfiles de
+  agente en el plan» más abajo, con ejemplo ejecutable).
 - `tests/` — tests de la pizarra y herramientas (solo biblioteca
   estándar, `unittest`).
 
 ## Uso rápido (máquina limpia)
 
-Requisitos: Python 3.10 o superior. Sin dependencias que instalar: se
-usa desde el repo, tal cual (no hay paquete que instalar; ver Estado).
+Requisitos: **Python 3.10 o superior, git y bash**. Sin dependencias
+que instalar: se usa desde el repo, tal cual (no hay paquete que
+instalar; ver Estado). Los bloques de abajo son `bash` de verdad —el
+patrón `B="python3 scripts/board.py ..."` seguido de `$B ...` se apoya
+en el word-splitting de bash/sh y en zsh (shell por defecto en macOS)
+falla—, así que ejecútalos con bash aunque tu shell interactiva sea
+otra. Los ejemplos crean `work/` en la raíz: es desechable y está en
+`.gitignore`, no se commitea. Comprobación rápida antes de la suite
+entera: `python3 -m unittest discover -s tests -p 'test_auditoria_docs.py'`
+(el smoke que ejecuta estos bloques tal cual).
 
 ```bash
 git clone <url-de-este-repo> enjambre
@@ -135,16 +150,19 @@ la misma pizarra, cada uno lleva su namespace
 Al reentrar, `context <agente> --delta` da solo lo nuevo. Un hallazgo
 falso se retira con `reject <seq> --by <agente> --reason "..."`; una
 pregunta se responde con `answer <seq> <agente> "..."`; un cambio de
-modo se registra con `publish <agente> mode-change "..." --meta
-'{"from":"arreglar","to":"crear/estandar","reason":"..."}'`. Si un
+modo lo registra solo el líder/coordinador, con un motivo real (un
+placeholder se rechaza): `publish lider mode-change "arreglar ->
+crear/estandar" --meta '{"from":"arreglar","to":"crear/estandar",
+"reason":"el frente resulto ser capacidad nueva, no un bug"}'`. Si un
 agente cae, su alquiler de tarea caduca a los 15 min sin latido y
-`reclaim` la recupera. Con decenas de agentes, el coste es arrancar
+`reclaim [--by <agente>]` recupera todas las tareas con alquiler
+caducado (no una concreta). Con decenas de agentes, el coste es arrancar
 Python por comando: usa el proceso residente (`board.py --db <db> serve
 --socket <ruta>` y cliente `board.py --socket <ruta> <comando>`, sin
 `--db`: la db es la servida y el daemon lo rechaza) o `batch`.
 
 Auditoría sobre la pizarra (bruto → canónico → veredicto → prioridad →
-retest, detalle en `SKILL.md`). Auditor y verificador se registran
+retest, detalle en `detail/modo-auditar.md`). Auditor y verificador se registran
 antes de publicar, y el `seq` del hallazgo es el que devuelve
 `publish`, no un número a mano:
 
@@ -191,6 +209,42 @@ python3 scripts/enjambre.py launch work/lanzador/plan.json \
         --db work/lanzador/board.db --out work/lanzador/briefs
 python3 scripts/enjambre.py verify --db work/lanzador/board.db \
   || echo "verify sale 1: aún no hay close success con informe"
+```
+
+Ejemplo ejecutable con `perfil` (la biblioteca viaja en el repo, así
+que funciona en un clon limpio con `HOME` vacío): con perfil se omite
+`role` —el perfil manda y un `role` que lo sobrescribe se rechaza— y
+el nombre sale de `manifiesto.json` (perfiles disponibles:
+`auditor-superficie-privilegiada`, `auditor-codigo-c`,
+`auditor-historial-cve`, `fuzzing-laboratorio`,
+`verificador-independiente`, `reproductor-poc`, `divulgacion-cve`,
+`coordinador-deduplicador`):
+
+```bash
+rm -rf work/perfil && mkdir -p work/perfil
+cat > work/perfil/plan.json <<'JSON'
+{"objective": "Auditar X", "mode": "auditar", "level": "estandar",
+ "acceptance": "hallazgos con verdict independiente",
+ "agents": [{"name": "auditor", "perfil": "auditor-superficie-privilegiada"},
+            {"name": "verificador", "perfil": "verificador-independiente"}],
+ "tasks": [
+  {"id": "audita", "agent": "auditor", "kind": "audit",
+   "files": ["informe/**"],
+   "dentro": "superficie privilegiada de X", "fuera": "escribir codigo",
+   "contrato": "findings con location/scenario/evidence/fix/check",
+   "evidencia": "repro o cadena de codigo por hallazgo",
+   "parada": "sin alcance escrito, parar y publicar"},
+  {"id": "verifica", "agent": "verificador", "kind": "review",
+   "reviews": "audita", "depends": ["audita"],
+   "dentro": "findings de audita", "fuera": "escribir codigo",
+   "contrato": "verdict independiente por hallazgo",
+   "evidencia": "reproduccion propia o refutacion con evidencia",
+   "parada": "si no se puede reproducir, verdict uncertain"}]}
+JSON
+python3 scripts/enjambre.py validate work/perfil/plan.json
+python3 scripts/enjambre.py launch work/perfil/plan.json \
+        --db work/perfil/board.db --out work/perfil/briefs
+grep -l "verificador-independiente" work/perfil/briefs/verificador.md
 ```
 
 Perfiles de agente en el plan: cada agente puede llevar `perfil`
@@ -257,7 +311,8 @@ de la primera question/claim/source; la pizarra bloquea el cierre
 `success` en nivel profundo sin él) y campaña de distribución con
 registro maestro de placements y canjes por ola (el cierre `success`
 exige al menos un placement `published` real, no solo planificado;
-detalle en `SKILL.md`), cada una en su pizarra:
+detalle en `detail/modo-investigar.md` y `detail/modo-campana.md`),
+cada una en su pizarra:
 
 ```bash
 rm -rf work/investigar && mkdir -p work/investigar
@@ -313,8 +368,14 @@ Probado en trabajo real de programación (arreglos e issues en paralelo
 con pizarra única, auditorías con verificadores independientes que
 cazaron errores antes de integrar; un frente en rojo no detuvo a los
 demás) y las lecciones se incorporan al protocolo. El núcleo
-(`board.py`) tiene tests y CI; el protocolo (`SKILL.md`) es un documento
+(`board.py`) tiene tests y CI; el protocolo (`SKILL.md` + `detail/`) es un documento
 vivo, no una especificación cerrada.
+
+CI (`.github/workflows/test.yml`) corre en push a `main` y en cada
+pull request, pero el repo no tiene branch protection ni rulesets en
+GitHub: un run rojo no bloquea por sí solo un merge ni un push directo
+a `main`. Activarlo es un ajuste de GitHub del dueño, no algo que el
+repo pueda imponer desde dentro.
 
 Limitaciones conocidas: con subagentes normales no hay telepatía dentro
 del pensamiento de cada agente — la sincronización es publicación

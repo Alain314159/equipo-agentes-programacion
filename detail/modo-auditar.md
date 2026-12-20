@@ -1,0 +1,104 @@
+<!-- Detail de SKILL.md (carga progresiva): leer entero tras enrutar; no cargar los demas modos. -->
+
+## Modo AUDITAR
+
+Producto: informe priorizado de hallazgos **verificados**, no codigo.
+Riesgo principal: inventar. No se implementa nada auditando; lo aprobado
+pasa a arreglar/crear/refactorizar.
+
+1. **Inventario determinista antes que IA** (gratis): SBOM (syft),
+   OSV-Scanner para CVE (priorizar por explotacion real KEV/EPSS y
+   alcanzabilidad, no solo CVSS), endoflife.date para vigencia (aviso a
+   180 dias), outdated por ecosistema, Semgrep/CodeQL, Gitleaks, Trivy
+   si hay contenedores (fijar por SHA), axe-core/Lighthouse si hay web,
+   cobertura y mutacion acotada para tests, licencias SPDX.
+   Dependabot o Renovate, uno, no ambos.
+2. **Frentes en paralelo solo en dimensiones que el proyecto tenga**:
+   tecnologias y vigencia; alternativas y reinvencion (codigo propio que
+   una libreria probada ya hace; tabla de comparacion justa: encaje,
+   mantenimiento, seguridad, licencia, coste total 3 anos, salida;
+   coste de migracion estimado; "mas moderno" no es evidencia; el
+   "no cambiar" tambien se registra); arquitectura/deuda (donde duele
+   cambiar: churn x complejidad); seguridad alcanzable; rendimiento
+   medido; accesibilidad; tests; datos e infraestructura.
+3. **Hallazgo falsable obligatorio**: archivo:linea o dependencia@version,
+   escenario concreto de fallo o coste, evidencia (salida de herramienta,
+   version y fecha, enlace oficial), arreglo propuesto y como se
+   comprobaria. Sin eso no entra. Lista de no-reportar: estilo de linter,
+   preferencias sin impacto.
+4. **Verificacion adversarial**: verificador independiente intenta
+   refutar cada hallazgo; veredicto confirmado/incierto/descartado;
+   severidad final la pone el verificador. Solo confirmado entra al
+   informe principal.
+5. **Priorizacion** impacto x riesgo x exposicion / esfuerzo:
+   hacer ya / planificar / vigilar / no hacer, con siguiente paso concreto.
+
+**Pipeline en la pizarra** (bruto -> canonico -> veredicto -> prioridad
+-> retest; la pizarra es el registro, no un informe paralelo):
+- **Bruto**: cada candidato entra como `publish <autor> finding
+  "<titulo>" --meta '{"location":"ruta:linea","scenario":"...",
+  "evidence":"...","fix":"...","check":"..."}'` (nace `proposed`,
+  nadie se autoverifica). Lo que no cumple el formato no entra.
+- **Canonico**: deduplicar por causa raiz, no por sintoma: variantes de
+  la misma clase se fusionan en un hallazgo canonico y los demas se
+  retiran con `reject --reason "duplicado de #<seq>"`; severidad
+  propuesta y dimension en el meta (`impact/risk/exposure/effort`,
+  `bucket`).
+- **Veredicto**: verificador independiente (nunca el autor; la pizarra
+  lo bloquea) con `B verdict <seq> --by <verificador> --status
+  confirmed|uncertain|rejected --final-severity critica|alta|media|baja
+  --reason "..." --evidence "..."`. Solo `confirmed` entra al informe
+  principal; `uncertain` va aparte con que lo resolveria.
+- **Prioridad**: `B snapshot --findings` da confirmados ordenados por
+  bucket (hacer-ya/planificar/vigilar/no-hacer) y puntuacion; el informe
+  sale de ahi, no de memoria. Siguiente paso y dueno por hallazgo.
+- **Retest**: tras el arreglo, el verificador repite el `check` del
+  hallazgo y publica el resultado enlazado; sin retest verde o excepcion
+  con caducidad, la auditoria no se cierra.
+Exito = hallazgos confirmados sin falsos positivos que se convierten en
+decisiones, no longitud del informe.
+
+### Auditoria estricta (nivel profundo, y por defecto en seguridad)
+
+Evidencia: ningun metodo solo caza todo (7 SAST juntos perdieron 70,9%
+de CVE reales; fuzzing y SAST apenas se solapan; auditor IA sin filtro
+~80% falsos positivos). Rigor = capas que fallan distinto.
+0. **Alcance y criterio escritos antes de leer**: commit exacto,
+   dentro/fuera, criterio nombrado (ASVS nivel, MASVS en movil, CWE) y
+   cobertura declarada por dimension (exhaustivo automatizado / manual
+   dirigido / muestreado con regla: un defecto en la muestra = buscar
+   la clase en todo). "Sin hallazgos" sin alcance no dice nada.
+1. **Threat model ligero antes de repartir frentes**: activos,
+   fronteras de confianza, STRIDE por frontera, matriz de autorizacion
+   (endpoint x auth requerida x aplicada) si hay endpoints. Decide
+   donde va el tiempo manual.
+2. **Taint nombrado**: mapa de entradas; source->sanitizer->sink con
+   cadena archivo:linea completa o no es hallazgo de inyeccion.
+   Sanitizador correcto para ESE sink. Incluir segundo orden (dato
+   guardado que vuelve).
+3. **Puntos ciegos obligatorios** (lo que las auditorias pierden):
+   logica de negocio (saltar/repetir/reordenar pasos, valores del
+   cliente), autorizacion entre usuarios/tenants (dos cuentas por rol,
+   IDOR en lectura/escritura/borrado/export), concurrencia TOCTOU e
+   idempotencia, fail-open y escrituras parciales, migraciones
+   viejo/nuevo conviviendo, secretos en historial completo (revocar
+   antes que limpiar), dependencias transitivas e install scripts,
+   configuracion efectiva desplegada y permisos reales, terceros con
+   acceso, backups nunca restaurados.
+4. **Tres puertas del verificador**: alcanzabilidad, explotabilidad
+   con prerrequisitos reales, impacto calibrado en este sistema.
+   Disposicion cerrada: verdadero positivo / falso positivo / riesgo
+   aceptado con caducidad / no aplica; desestimar exige camino roto
+   probado, no duda. Hallazgo de comportamiento sin reproduccion
+   ejecutada = maximo incierto, nunca confirmado. Gemini como critico
+   cruzado solo sobre confirmados.
+5. **Variantes**: tras cada confirmado, buscar la clase entera en todo
+   el codigo antes de cerrar (metodo Project Zero). Causa raiz, no
+   instancia.
+6. **Informe comprobable + retest**: alcance, metodologia, hallazgos
+   condicion-criterio-causa-efecto-recomendacion, dueno y fecha por
+   hallazgo; la auditoria termina verificando arreglos o excepcion con
+   caducidad, no en el informe. Precision propia registrada
+   (confirmados/descartados); frente que descarta >80% tiene mal el
+   prompt o la dimension. Declarar no cubierto siempre; recall real
+   ~50% en el mejor caso: reduce riesgo, no certifica ausencia.

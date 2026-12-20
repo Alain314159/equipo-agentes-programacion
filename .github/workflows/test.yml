@@ -1,17 +1,24 @@
 name: test
 
+# push solo a main: una rama con PR ya corre por pull_request, y con
+# push sin filtro cada PR de rama del propio repo duplicaba runs y
+# checks (mismos jobs dos veces). Las ramas sin PR no corren CI hasta
+# abrirlo; main siempre corre.
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
   contents: read
 
-# push + pull_request sobre la misma rama no duplican runs: el nuevo
-# cancela al anterior en curso.
+# Un run nuevo cancela al anterior solo en pull_request (pushes a main
+# nunca se cancelan entre si: cada commit de main queda verificado).
+# El grupo incluye el repo de cabecera: dos PR de forks distintos con
+# la misma rama (p. ej. "main") no se cancelan entre si.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -24,20 +31,27 @@ jobs:
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
-      # Acciones fijadas por SHA de commit (seq 96), verificados el
-      # 2026-12-20 contra el repo oficial por dos vias coincidentes:
-      # gh api repos/actions/<repo>/git/refs/tags/<tag> y
-      # git ls-remote https://github.com/actions/<repo>.git.
-      # Ambos tags apuntan directo a commit (sin tag anotado).
-      # Actualizaciones: dependabot github-actions semanal.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      # Acciones fijadas por SHA de commit, verificados el 2026-12-20
+      # contra el repo oficial con gh api
+      # repos/actions/<repo>/git/refs/tags/<tag>: checkout v7.0.1 y
+      # setup-python v7.1.0 (versiones de los PR Dependabot #1 y #2)
+      # apuntan directo a commit, sin tag anotado. El comentario lleva
+      # la version exacta para que Dependabot lo actualice con el SHA.
+      # Actualizaciones: dependabot github-actions semanal, agrupadas.
+      # persist-credentials: false: ningun paso hace push/fetch
+      # autenticado y los tests del PR ejecutan codigo del PR; el
+      # token no debe quedar en .git/config a su alcance.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
       - name: Compilar scripts y tests
         run: python -m compileall -q scripts tests
-      - name: Smoke README (bloques ejecutables tal cual)
-        run: python -m unittest discover -s tests -p 'test_auditoria_docs.py' -v
+      # Sin paso smoke aparte: el discover de abajo ya incluye
+      # test_auditoria_docs.py (bloques README ejecutables); correrlo
+      # antes lo duplicaba en cada pata de la matriz sin senal nueva.
       - name: Tests (solo biblioteca estandar)
         run: python -m unittest discover -s tests -v
 
@@ -50,8 +64,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Instalar ruff (version fijada)

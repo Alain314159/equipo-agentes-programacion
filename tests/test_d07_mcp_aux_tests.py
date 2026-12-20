@@ -7,6 +7,7 @@ import ast
 import glob
 import importlib.util
 import os
+import re
 import sys
 import time
 import unittest
@@ -167,43 +168,129 @@ class AuxD07Test(unittest.TestCase):
         self.assertIn("def g", out)
 
 class GuardasTestsD07(unittest.TestCase):
-    """506/492: la clase no vuelve (mkdtemp sin limpieza y
-    subprocess.run sin timeout en cualquier archivo de tests)."""
+    """506/492 + 637: la clase no vuelve. La guarda anterior era
+    ciega a mkdtemp a nivel modulo, mkdtemp con addCleanup ajeno en
+    la misma funcion, subprocess.run(timeout=None), run(**{}) y
+    TemporaryDirectory sin with/cleanup (sonda v16 verde).
+    Ahora cada creacion exige limpieza QUE REFERENCIA su variable
+    (addCleanup/addClassCleanup/atexit.register con ella,
+    <var>.cleanup() o rmtree(<var>)) o ser contexto de un with;
+    y cada subprocess.run/check_* exige timeout explicito no-None
+    (**kwargs no prueba nada)."""
 
-    def _funciones(self, tree):
+    def _archivos(self):
+        return sorted(glob.glob(os.path.join(HERE, "test_*.py"))) + \
+            [os.path.join(HERE, "harness.py")]
+
+    def _padres(self, tree):
+        padres = {}
         for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                yield node
+            for child in ast.iter_child_nodes(node):
+                padres[child] = node
+        return padres
+
+    def _ambito(self, node, padres):
+        cur = node
+        while cur in padres:
+            cur = padres[cur]
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                ast.Module)):
+                return cur
+        return None
+
+    def _limpieza_ok(self, call, padres, tree):
+        # with tempfile.TemporaryDirectory() as d: ...
+        padre = padres.get(call)
+        if isinstance(padre, ast.withitem) and \
+                padre.context_expr is call:
+            return True
+        # Asignacion a variable/atributo: limpieza que la referencia
+        # en el mismo ambito (funcion o modulo).
+        if not isinstance(padre, ast.Assign) or len(padre.targets) != 1:
+            return False
+        def _norm(node):
+            return re.sub(r"ctx=\w+\(\)", "ctx=X", ast.dump(node))
+        objetivo = _norm(padre.targets[0])
+        ambito = self._ambito(call, padres) or tree
+        for node in ast.walk(ambito):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            attr = func.attr if isinstance(func, ast.Attribute) else None
+            if attr in ("addCleanup", "addClassCleanup", "register",
+                        "rmtree"):
+                if any(_norm(sub) == objetivo
+                       for a in node.args for sub in ast.walk(a)):
+                    return True
+            if attr == "cleanup" and \
+                    _norm(func.value) == objetivo:
+                return True
+        return False
 
     def test_mkdtemp_siempre_con_limpieza(self):
         malos = []
-        for path in sorted(glob.glob(os.path.join(HERE, "test_*.py"))):
+        for path in self._archivos():
             with open(path, encoding="utf-8") as fh:
                 tree = ast.parse(fh.read())
-            for fn in self._funciones(tree):
-                nombres = {n.attr for n in ast.walk(fn)
-                           if isinstance(n, ast.Attribute)}
-                if "mkdtemp" in nombres and not (
-                        nombres & {"addCleanup", "addClassCleanup",
-                                   "register"}):
-                    malos.append(f"{os.path.basename(path)}:{fn.lineno}")
+            padres = self._padres(tree)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and \
+                        isinstance(node.func, ast.Attribute) and \
+                        node.func.attr in ("mkdtemp",
+                                           "TemporaryDirectory"):
+                    if not self._limpieza_ok(node, padres, tree):
+                        malos.append(
+                            f"{os.path.basename(path)}:{node.lineno}"
+                            f" {node.func.attr} sin limpieza propia")
         self.assertEqual(malos, [])
 
     def test_subprocess_run_siempre_con_timeout(self):
         malos = []
-        for path in sorted(glob.glob(os.path.join(HERE, "test_*.py"))):
+        for path in self._archivos():
             with open(path, encoding="utf-8") as fh:
                 tree = ast.parse(fh.read())
             for node in ast.walk(tree):
-                if isinstance(node, ast.Call) \
-                        and isinstance(node.func, ast.Attribute) \
-                        and node.func.attr == "run" \
-                        and getattr(node.func.value, "id", None) \
-                        == "subprocess" \
-                        and not any(k.arg in ("timeout", None)
-                                    for k in node.keywords):
-                    malos.append(f"{os.path.basename(path)}:{node.lineno}")
+                if not (isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Attribute)
+                        and node.func.attr in (
+                            "run", "check_output", "check_call", "call")
+                        and getattr(node.func.value, "id", None)
+                        == "subprocess"):
+                    continue
+                timeout = [k for k in node.keywords
+                           if k.arg == "timeout"]
+                if not timeout or (isinstance(timeout[0].value,
+                                              ast.Constant)
+                                   and timeout[0].value.value is None):
+                    malos.append(
+                        f"{os.path.basename(path)}:{node.lineno}"
+                        " subprocess sin timeout real")
         self.assertEqual(malos, [])
+
+    def test_sonda_bypass_637(self):
+        # La sonda de v16 (antes verde) ahora cae en la guarda.
+        sonda = (
+            "import subprocess, tempfile\n"
+            "d = tempfile.mkdtemp()\n"
+            "class T:\n"
+            "    def test_x(self):\n"
+            "        e = tempfile.mkdtemp()\n"
+            "        self.addCleanup(print, 'ajeno')\n"
+            "        subprocess.run(['x'], timeout=None)\n"
+            "        subprocess.run(['x'], **{})\n"
+            "        t = tempfile.TemporaryDirectory()\n")
+        tree = ast.parse(sonda)
+        padres = self._padres(tree)
+        creaciones = [n for n in ast.walk(tree)
+                      if isinstance(n, ast.Call)
+                      and isinstance(n.func, ast.Attribute)
+                      and n.func.attr in ("mkdtemp",
+                                          "TemporaryDirectory")]
+        self.assertEqual(len(creaciones), 3)
+        self.assertFalse(any(self._limpieza_ok(n, padres, tree)
+                             for n in creaciones))
+
+
 
 
 if __name__ == "__main__":

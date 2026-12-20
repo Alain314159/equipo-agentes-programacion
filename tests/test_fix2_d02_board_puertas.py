@@ -6,7 +6,6 @@ residuos 74/152/156/270."""
 import importlib.util
 import json
 import os
-import tempfile
 import unittest
 import sys
 sys.path.insert(0, os.path.dirname(__file__))

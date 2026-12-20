@@ -21,6 +21,7 @@ ajenos o la db; es integridad de proceso, no frontera OS. El
 lease_token nunca se revela por nombre ni token_hash en salidas.
 """
 import argparse
+import collections
 import contextlib
 import functools
 import stat as _stat
@@ -184,6 +185,44 @@ INDEXES = [
     ("idx_events_finding_locnull",
      "CREATE INDEX IF NOT EXISTS idx_events_finding_locnull"
      " ON events(type) WHERE type='finding' AND location_norm IS NULL"),
+    # 674/675: autor del run (stuck-many/report GROUP BY) y dueno de
+    # tarea por run/estado (EXISTS de stuck sin escanear running).
+    ("idx_events_run_author",
+     "CREATE INDEX IF NOT EXISTS idx_events_run_author"
+     " ON events(run_id, author)"),
+    ("idx_tasks_owner_run_status",
+     "CREATE INDEX IF NOT EXISTS idx_tasks_owner_run_status"
+     " ON tasks(owner, run_id, status)"),
+    ("idx_tasks_run_status_owner",
+     "CREATE INDEX IF NOT EXISTS idx_tasks_run_status_owner"
+     " ON tasks(run_id, status, owner)"),
+    # 675/679: pendientes de ack por evento (unacked/ack_gate) sin
+    # escanear deliveries enteras ni eventos->deliveries por fila.
+    ("idx_deliveries_pending_event",
+     "CREATE INDEX IF NOT EXISTS idx_deliveries_pending_event"
+     " ON deliveries(event_seq)"
+     " WHERE ack_at IS NULL OR ack_impact='bloqueado'"),
+    ("idx_events_run_severity",
+     "CREATE INDEX IF NOT EXISTS idx_events_run_severity"
+     " ON events(run_id, severity, status, seq)"),
+    ("idx_tasks_lease_missing",
+     "CREATE INDEX IF NOT EXISTS idx_tasks_lease_missing"
+     " ON tasks(id) WHERE status IN ('running','blocked','review')"
+     " AND owner IS NOT NULL"
+     " AND (lease_token IS NULL OR lease_token='')"),
+    ("idx_deliveries_recipient_pending",
+     "CREATE INDEX IF NOT EXISTS idx_deliveries_recipient_pending"
+     " ON deliveries(recipient, event_seq)"
+     " WHERE ack_at IS NULL OR ack_impact='bloqueado'"),
+    # Agregados de report (ack/fanout/por agente/latencia) sin
+    # lookup a la tabla por cada una de 100k entregas.
+    ("idx_deliveries_event_cover",
+     "CREATE INDEX IF NOT EXISTS idx_deliveries_event_cover"
+     " ON deliveries(event_seq, recipient, ack_at, ack_impact,"
+     " created_at)"),
+    ("idx_reservations_expires",
+     "CREATE INDEX IF NOT EXISTS idx_reservations_expires"
+     " ON reservations(expires_at)"),
 ]
 
 EVENT_TYPES = {"discovery", "blocker", "question", "decision",
@@ -264,6 +303,11 @@ BOARD_STATE_CAPS = {"decisions": 50, "open_questions": 100,
                     "tasks": 500, "agents": 500,
                     "reservations": 500, "blockers": 20}
 MAX_NEXT_ACTIONS_PER_TYPE = 100
+# 677: inbox acotado por defecto (antes 5000 pendientes = 5,2 MB);
+# --limit sube hasta el techo duro, nunca sin cota.
+MAX_INBOX_DEFAULT = 500
+MAX_INBOX_LIMIT = 5000
+MAX_INBOX_DIGEST = 200
 MAX_AGENT_NAME_CHARS = 64
 MAX_ROLE_CHARS = 64
 MAX_WAIT_SECONDS = 86400
@@ -370,8 +414,10 @@ def write_txn(db, attempts=5):
                 raise
             time.sleep(delay + random.uniform(0, delay))
             delay = min(delay * 2, 1.0)
+    _clear_view_cache(db)
     try:
         yield
+        _clear_view_cache(db)
         # Version de estado CAS: toda mutacion la avanza, tambien las
         # que no crean evento (verdict/reject/task/agent/ack...).
         try:
@@ -701,32 +747,56 @@ def _is_invisible_char(c):
             or (o & 0xFFFE) == 0xFFFE)
 
 
+@functools.lru_cache(maxsize=8192)
+def _char_invisible(c):
+    return _is_invisible_char(c)
+
+
+@functools.lru_cache(maxsize=8192)
+def _char_category(c):
+    return unicodedata.category(c)
+
+
 def _strip_format(s):
     """Quita invisibles: Cf (ZWSP/ZWNJ/ZWJ, FEFF, soft-hyphen, bidi,
     tags), selectores de variacion (incl. suplementarios E0100-E01EF),
     CGJ, default-ignorables Mn, Cn/Co y blancos sin glifo. Los Zs
-    raros (NBSP, figure/narrow space) y Zl/Zp pasan a espacio."""
+    raros (NBSP, figure/narrow space) y Zl/Zp pasan a espacio.
+    681: ASCII no tiene invisibles ni Zs raros: identidad sin
+    escanear caracter a caracter (las puertas lo llaman en bucle)."""
+    s = str(s or "")
+    if s.isascii():
+        return s
     out = []
-    for c in str(s or ""):
-        if _is_invisible_char(c):
+    for c in s:
+        if _char_invisible(c):
             continue
-        if unicodedata.category(c) in ("Zs", "Zl", "Zp"):
+        if _char_category(c) in ("Zs", "Zl", "Zp"):
             out.append(" ")
         else:
             out.append(c)
     return "".join(out)
 
 
+_ASCII_CTRL = re.compile(r"[\x00-\x1f\x7f]")
+_ASCII_CTRL_NL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+
+
 def _has_controls(s, allow_newline=False):
     """Cc/Cf/Zl/Zp/default-ignorable en un campo de una linea:
     ESC/ANSI, saltos y bidi no entran en nombre/rol/summary."""
-    for c in str(s or ""):
+    s = str(s or "")
+    if s.isascii():
+        # Cc ASCII = <0x20 y 0x7f; sin Cf/Zl/Zp/default-ignorable.
+        bad = _ASCII_CTRL_NL if allow_newline else _ASCII_CTRL
+        return bad.search(s) is not None
+    for c in s:
         if allow_newline and c in "\n\t":
             continue
         if c in "\u200b\u200c\u200d":
             continue  # ZWSP/ZWNJ/ZWJ: la identidad los pliega y
             # colisiona con error claro; bidi/tags si se rechazan
-        if unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") \
+        if _char_category(c) in ("Cc", "Cf", "Zl", "Zp") \
                 or ord(c) in _DEFAULT_IGNORABLE:
             return True
     return False
@@ -737,16 +807,19 @@ def _render_text(s):
     pizarras legadas envenenadas): Cc/Cf/Zl/Zp/ANSI/bidi y
     default-ignorables se sustituyen por U+FFFD visible; un salto
     de linea no puede fabricar una seccion/evento falso."""
+    s = str(s if s is not None else "")
+    if s.isascii() and not _ASCII_CTRL.search(s):
+        return s
     out = []
-    for c in str(s if s is not None else ""):
+    for c in s:
         if c in "\n\r":
             out.append(" ⏎ ")
         elif c == "\t":
             out.append(" ")
         elif c in "\u200c\u200d":
             out.append(c)
-        elif unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") \
-                or _is_invisible_char(c):
+        elif _char_category(c) in ("Cc", "Cf", "Zl", "Zp") \
+                or _char_invisible(c):
             out.append("�")
         else:
             out.append(c)
@@ -763,15 +836,18 @@ def _fold_accents(t, keep_enye=False):
     es seguro porque _strip_format ya quito todo Co de la entrada
     en los caminos de identidad/esqueleto; aqui ademas se quita
     cualquier PUA literal antes de proteger la ñ."""
-    t = unicodedata.normalize("NFC", str(t or ""))
+    t = str(t or "")
+    if t.isascii():
+        return t.casefold()
+    t = unicodedata.normalize("NFC", t)
     t = "".join(c for c in t
-                if unicodedata.category(c) not in ("Cn", "Co"))
+                if _char_category(c) not in ("Cn", "Co"))
     if keep_enye:
         t = t.replace("ñ", "\ue001").replace("Ñ", "\ue002")
     for _ in range(2):
         t = unicodedata.normalize("NFKD", t)
         t = "".join(c for c in t if not unicodedata.combining(c)
-                    and unicodedata.category(c) not in ("Mn", "Me"))
+                    and _char_category(c) not in ("Mn", "Me"))
         t = t.casefold()
         if t.isascii():
             break
@@ -786,6 +862,8 @@ def _skeleton(s, keep_enye=False):
     despues de NFKD/casefold, que pueden introducir glifos
     nuevos), acentos plegados, espacios colapsados."""
     t = _strip_format(s)
+    if t.isascii():
+        return " ".join(t.casefold().split())
     t = "".join(_CONFUSABLES.get(c, c) for c in t)
     t = _fold_accents(t, keep_enye=keep_enye)
     t2 = "".join(_CONFUSABLES.get(c, c) for c in t)
@@ -1018,6 +1096,126 @@ def _finite_number(v):
     return math.isfinite(v)
 
 
+_CLEAN_ROWS = ("qwertyuiop", "asdfghjkl", "zxcvbnm", "qwertzuiop",
+        "azertyuiop", "qazwsxedc", "wsxedcrfv", "edcrfvtgb",
+        "rfvtgbyhn", "tgbyhnujm")
+
+_CLEAN_FILLER_PHRASES = (
+    ("texto", "de", "relleno"), ("esto", "es", "relleno"),
+    ("es", "relleno"), ("relleno", "total"),
+    ("relleno", "para", "completar"), ("sin", "contenido"),
+    ("sin", "texto"), ("nada", "que", "decir"),
+    ("esto", "es", "una", "prueba"), ("esto", "es", "un", "ejemplo"),
+    ("esto", "es", "una", "ejemplo"), ("esto", "es", "un", "prueba"),
+    ("contenido", "de", "prueba"), ("texto", "de", "prueba"),
+    ("texto", "de", "ejemplo"), ("palabras", "sin", "sentido"),
+    ("texto", "sin", "sentido"), ("contenido", "sin", "sentido"),
+    ("cualquier", "cosa"), ("completar", "el", "campo"),
+    ("no", "hay", "contenido"), ("texto", "aqui"),
+    ("contenido", "aqui"), ("escribe", "aqui"),
+    ("escribir", "aqui"), ("filler", "text"),
+    ("placeholder", "text"), ("dummy", "text"),
+    ("this", "is", "filler"), ("this", "is", "a", "test"),
+    ("this", "is", "an", "example"), ("nothing", "to", "say"),
+    ("no", "real", "content"), ("insert", "text"),
+    ("your", "text", "here"), ("text", "here"),
+    # 599: vacio/pendiente/en-construccion semanticos ES/EN
+    ("contenido", "vacio"), ("contenido", "vacia"),
+    ("sin", "informacion"), ("sin", "descripcion"),
+    ("sin", "datos"), ("no", "hay", "nada"),
+    ("no", "dice", "nada"), ("nada", "escrito"),
+    ("pendiente", "de", "completar"),
+    ("pendiente", "de", "escribir"),
+    ("pendiente", "de", "rellenar"),
+    ("por", "completar"), ("en", "construccion"),
+    ("under", "construction"), ("coming", "soon"),
+    ("texto", "generico"), ("descripcion", "pendiente"),
+    ("escribe", "algo", "aqui"), ("escribir", "algo", "aqui"),
+    ("insertar", "descripcion"), ("no", "disponible"),
+    ("not", "available"), ("empty", "content"),
+    ("no", "information"), ("no", "description"),
+    ("to", "be", "completed"), ("to", "be", "written"),
+    ("pending", "completion"), ("palabras", "vacias"),
+    # 677: variantes EN/ES con coartada generica
+    ("rellenar", "aqui"), ("por", "rellenar"),
+    ("sin", "rellenar"), ("pagina", "vacia"),
+    ("pagina", "vacio"), ("descripcion", "vacia"),
+    ("descripcion", "generica"), ("generica", "de", "relleno"),
+    ("ejemplo", "de", "relleno"), ("solo", "un", "ejemplo"),
+    ("check", "back", "later"), ("come", "back", "soon"),
+    ("come", "back", "later"), ("no", "description", "yet"),
+    ("fill", "in"), ("description", "here"),
+    ("pagina", "en", "blanco"), ("blank", "page"),
+    ("empty", "page"), ("falta", "descripcion"),
+    ("falta", "contenido"), ("contenido", "pendiente"),
+    # z10: variantes semanticas comunes ES/EN
+    ("a", "completar"), ("to", "be", "done"),
+    ("to", "be", "determined"), ("work", "in", "progress"),
+    ("sample", "text"), ("example", "text"),
+    ("por", "definir"), ("sin", "definir"),
+    ("ninguno", "todavia"), ("ninguna", "todavia"),
+    ("nada", "por", "ahora"), ("no", "hay", "datos", "todavia"),
+    ("datos", "por", "venir"), ("your", "description", "goes",
+     "here"), ("descripcion", "aqui"),
+    ("escribe", "la", "descripcion", "aqui"),
+    ("rellena", "este", "campo"), ("fill", "this", "field"),
+    ("fill", "in", "the", "blank"), ("todo", "completar"),
+    ("por", "escribir"), ("sin", "escribir"),
+    ("a", "determinar"), ("to", "be", "filled"),
+    # 462/v19 F3: diferimiento semantico ES/EN; el campo se
+    # promete para luego en vez de contener el dato.
+    ("texto", "provisional"), ("a", "rellenar"),
+    ("a", "definir"), ("se", "completara"),
+    ("completara", "mas", "adelante"), ("mas", "adelante"),
+    ("por", "hacer"), ("sin", "hacer"), ("queda", "pendiente"),
+    ("quedan", "pendientes"), ("queda", "por", "hacer"),
+    ("queda", "por", "definir"), ("queda", "por", "completar"),
+    ("aun", "no"), ("todavia", "no"), ("en", "curso"),
+    ("en", "proceso"), ("en", "preparacion"),
+    ("en", "elaboracion"), ("mas", "tarde"), ("ya", "veremos"),
+    ("pendiente", "de", "definir"), ("por", "ahora", "nada"),
+    ("nada", "de", "momento"), ("nada", "por", "el", "momento"),
+    ("contenido", "por", "venir"), ("descripcion", "por",
+     "venir"), ("por", "venir"), ("rellenar", "luego"),
+    ("se", "completa", "despues"), ("completa", "despues"),
+    ("se", "escribe"), ("falta", "completar"),
+    ("falta", "definir"), ("falta", "escribir"),
+    ("sin", "completar"), ("to", "do"), ("not", "yet"),
+    ("in", "progress"), ("work", "pending"),
+    ("pending", "for", "now"), ("to", "be", "added"),
+    ("will", "fill"), ("fill", "later"), ("fill", "me"),
+    ("change", "me"), ("edit", "me"), ("replace", "me"),
+    ("your", "text"), ("your", "description"),
+    ("add", "description", "later"), ("description", "coming"),
+    ("coming", "eventually"), ("text", "to", "come"),
+    ("content", "to", "come"), ("description", "to", "come"))
+
+_CLEAN_GENERICOS = {"aqui", "total", "solo", "esto", "es", "un",
+             "una", "texto", "contenido", "pagina",
+             "descripcion", "de", "del", "la", "el", "los",
+             "las", "en", "esta", "este", "estos", "estas",
+             "zona", "equipo", "favor", "manana", "todavia",
+             "aun", "ya", "mas", "adelante", "pronto", "breve",
+             "momento", "ahora", "por", "para", "con", "sin",
+             "que", "se", "lo", "al", "su", "sus", "calma",
+             "gracias", "thanks", "please", "later", "soon",
+             "now", "here", "this", "that", "the", "a", "an",
+             "for", "of", "to", "in", "on", "will", "be",
+             "added", "add", "fill", "coming", "eventually",
+             "pending", "provisional", "definir", "rellenar",
+             "completar", "escribir", "venir", "hacer", "curso",
+             "proceso", "pendiente", "palabras", "adicionales",
+             "varias", "distintas", "superar", "minimo",
+             "exigido", "campo", "completo", "completa"}
+
+# Indice por primera palabra: escanear palabras x frases era
+# O(palabras x 200) en cada puerta (681).
+_CLEAN_FILLER_BY_FIRST = {}
+for _ph in _CLEAN_FILLER_PHRASES:
+    _CLEAN_FILLER_BY_FIRST.setdefault(_ph[0], []).append(_ph)
+del _ph
+
+
 def _clean_text(v, minimum=2, numeric_placeholder=False):
     """Texto real, no placeholder ni relleno repetido: tokens
     normalizados sin acentos/confundeables ('sí.', 'nó', 'tódo',
@@ -1028,6 +1226,12 @@ def _clean_text(v, minimum=2, numeric_placeholder=False):
     '1234567890' no valen). Textos cortos legitimos de una palabra
     ('test' como motivo) siguen valiendo."""
     if not isinstance(v, str):
+        return False
+    # 681: cota ANTES de escanear. Ningun campo legitimo pasa de
+    # MAX_TEXT_CHARS (summary/titulo 4096, detail/evidence/meta
+    # 65536); un titulo de 7,5 MB quemaba decenas de segundos CPU
+    # en _visible/_skeleton antes de que cmd_task mirara la cota.
+    if len(v) > MAX_TEXT_CHARS:
         return False
     t = _visible_text(v)
     if len(t) < minimum:
@@ -1100,10 +1304,8 @@ def _clean_text(v, minimum=2, numeric_placeholder=False):
         return False
     # Teclado: token que es tramo de una fila qwerty/asdf/zxcv
     # ('asdf', 'qwer', 'zxcv'); ninguna palabra real es tramo asi.
-    rows = ("qwertyuiop", "asdfghjkl", "zxcvbnm", "qwertzuiop",
-            "azertyuiop", "qazwsxedc", "wsxedcrfv", "edcrfvtgb",
-            "rfvtgbyhn", "tgbyhnujm")
-    if any(len(tok) >= 3 and tok.isalpha() and any(
+    rows = _CLEAN_ROWS
+    if any(3 <= len(tok) <= 10 and tok.isalpha() and any(
             tok in row or tok in row[::-1] for row in rows)
            for tok in tokens + compact + compact_raw):
         return False
@@ -1111,17 +1313,25 @@ def _clean_text(v, minimum=2, numeric_placeholder=False):
     # finales no distinguen ('test123 test124' = test test).
     bare = [tok.rstrip("0123456789") or tok for tok in tokens]
     if len(bare) >= 2:
-        for size in range(1, len(bare) // 2 + 1):
-            if len(bare) % size == 0 and all(
-                    bare[i:i + size] == bare[:size]
-                    for i in range(0, len(bare), size)):
-                return False
+        # Periodo minimo por funcion prefijo (KMP) O(n): el bucle
+        # por tamanos era O(n^2) con textos de miles de tokens.
+        pi = [0] * len(bare)
+        k = 0
+        for i in range(1, len(bare)):
+            while k and bare[i] != bare[k]:
+                k = pi[k - 1]
+            if bare[i] == bare[k]:
+                k += 1
+            pi[i] = k
+        period = len(bare) - pi[-1]
+        if period <= len(bare) // 2 and len(bare) % period == 0:
+            return False
         if len(set(bare)) == 1:
             return False
         # Repeticion dominante con un token de coartada:
         # 'aviso aviso aviso real' (maximo >= mitad de los tokens).
         if len(bare) >= 3 and max(
-                bare.count(tok) for tok in set(bare)) * 2 >= len(bare):
+                collections.Counter(bare).values()) * 2 >= len(bare):
             return False
     if all(tok in PLACEHOLDERS | PLACEHOLDERS_SOFT
            or len(set(tok)) == 1 for tok in bare) and (
@@ -1171,100 +1381,11 @@ def _clean_text(v, minimum=2, numeric_placeholder=False):
              "seven", "eight", "nine", "ten")):
         if len(words) >= 2 and all(w in seq_words for w in words):
             return False
-    filler_phrases = (
-        ("texto", "de", "relleno"), ("esto", "es", "relleno"),
-        ("es", "relleno"), ("relleno", "total"),
-        ("relleno", "para", "completar"), ("sin", "contenido"),
-        ("sin", "texto"), ("nada", "que", "decir"),
-        ("esto", "es", "una", "prueba"), ("esto", "es", "un", "ejemplo"),
-        ("esto", "es", "una", "ejemplo"), ("esto", "es", "un", "prueba"),
-        ("contenido", "de", "prueba"), ("texto", "de", "prueba"),
-        ("texto", "de", "ejemplo"), ("palabras", "sin", "sentido"),
-        ("texto", "sin", "sentido"), ("contenido", "sin", "sentido"),
-        ("cualquier", "cosa"), ("completar", "el", "campo"),
-        ("no", "hay", "contenido"), ("texto", "aqui"),
-        ("contenido", "aqui"), ("escribe", "aqui"),
-        ("escribir", "aqui"), ("filler", "text"),
-        ("placeholder", "text"), ("dummy", "text"),
-        ("this", "is", "filler"), ("this", "is", "a", "test"),
-        ("this", "is", "an", "example"), ("nothing", "to", "say"),
-        ("no", "real", "content"), ("insert", "text"),
-        ("your", "text", "here"), ("text", "here"),
-        # 599: vacio/pendiente/en-construccion semanticos ES/EN
-        ("contenido", "vacio"), ("contenido", "vacia"),
-        ("sin", "informacion"), ("sin", "descripcion"),
-        ("sin", "datos"), ("no", "hay", "nada"),
-        ("no", "dice", "nada"), ("nada", "escrito"),
-        ("pendiente", "de", "completar"),
-        ("pendiente", "de", "escribir"),
-        ("pendiente", "de", "rellenar"),
-        ("por", "completar"), ("en", "construccion"),
-        ("under", "construction"), ("coming", "soon"),
-        ("texto", "generico"), ("descripcion", "pendiente"),
-        ("escribe", "algo", "aqui"), ("escribir", "algo", "aqui"),
-        ("insertar", "descripcion"), ("no", "disponible"),
-        ("not", "available"), ("empty", "content"),
-        ("no", "information"), ("no", "description"),
-        ("to", "be", "completed"), ("to", "be", "written"),
-        ("pending", "completion"), ("palabras", "vacias"),
-        # 677: variantes EN/ES con coartada generica
-        ("rellenar", "aqui"), ("por", "rellenar"),
-        ("sin", "rellenar"), ("pagina", "vacia"),
-        ("pagina", "vacio"), ("descripcion", "vacia"),
-        ("descripcion", "generica"), ("generica", "de", "relleno"),
-        ("ejemplo", "de", "relleno"), ("solo", "un", "ejemplo"),
-        ("check", "back", "later"), ("come", "back", "soon"),
-        ("come", "back", "later"), ("no", "description", "yet"),
-        ("fill", "in"), ("description", "here"),
-        ("pagina", "en", "blanco"), ("blank", "page"),
-        ("empty", "page"), ("falta", "descripcion"),
-        ("falta", "contenido"), ("contenido", "pendiente"),
-        # z10: variantes semanticas comunes ES/EN
-        ("a", "completar"), ("to", "be", "done"),
-        ("to", "be", "determined"), ("work", "in", "progress"),
-        ("sample", "text"), ("example", "text"),
-        ("por", "definir"), ("sin", "definir"),
-        ("ninguno", "todavia"), ("ninguna", "todavia"),
-        ("nada", "por", "ahora"), ("no", "hay", "datos", "todavia"),
-        ("datos", "por", "venir"), ("your", "description", "goes",
-         "here"), ("descripcion", "aqui"),
-        ("escribe", "la", "descripcion", "aqui"),
-        ("rellena", "este", "campo"), ("fill", "this", "field"),
-        ("fill", "in", "the", "blank"), ("todo", "completar"),
-        ("por", "escribir"), ("sin", "escribir"),
-        ("a", "determinar"), ("to", "be", "filled"),
-        # 462/v19 F3: diferimiento semantico ES/EN; el campo se
-        # promete para luego en vez de contener el dato.
-        ("texto", "provisional"), ("a", "rellenar"),
-        ("a", "definir"), ("se", "completara"),
-        ("completara", "mas", "adelante"), ("mas", "adelante"),
-        ("por", "hacer"), ("sin", "hacer"), ("queda", "pendiente"),
-        ("quedan", "pendientes"), ("queda", "por", "hacer"),
-        ("queda", "por", "definir"), ("queda", "por", "completar"),
-        ("aun", "no"), ("todavia", "no"), ("en", "curso"),
-        ("en", "proceso"), ("en", "preparacion"),
-        ("en", "elaboracion"), ("mas", "tarde"), ("ya", "veremos"),
-        ("pendiente", "de", "definir"), ("por", "ahora", "nada"),
-        ("nada", "de", "momento"), ("nada", "por", "el", "momento"),
-        ("contenido", "por", "venir"), ("descripcion", "por",
-         "venir"), ("por", "venir"), ("rellenar", "luego"),
-        ("se", "completa", "despues"), ("completa", "despues"),
-        ("se", "escribe"), ("falta", "completar"),
-        ("falta", "definir"), ("falta", "escribir"),
-        ("sin", "completar"), ("to", "do"), ("not", "yet"),
-        ("in", "progress"), ("work", "pending"),
-        ("pending", "for", "now"), ("to", "be", "added"),
-        ("will", "fill"), ("fill", "later"), ("fill", "me"),
-        ("change", "me"), ("edit", "me"), ("replace", "me"),
-        ("your", "text"), ("your", "description"),
-        ("add", "description", "later"), ("description", "coming"),
-        ("coming", "eventually"), ("text", "to", "come"),
-        ("content", "to", "come"), ("description", "to", "come"))
     covered = set()
     phrase_covered = set()
-    for phrase in filler_phrases:
-        n = len(phrase)
-        for i in range(len(words) - n + 1):
+    for i, word in enumerate(words):
+        for phrase in _CLEAN_FILLER_BY_FIRST.get(word, ()):
+            n = len(phrase)
             if tuple(words[i:i + n]) != phrase:
                 continue
             # 'esto es una prueba de concepto...' es texto real
@@ -1286,23 +1407,7 @@ def _clean_text(v, minimum=2, numeric_placeholder=False):
                          "provisional", "eventualmente", "later",
                          "eventually")}
     covered.update(single)
-    genericos = {"aqui", "total", "solo", "esto", "es", "un",
-                 "una", "texto", "contenido", "pagina",
-                 "descripcion", "de", "del", "la", "el", "los",
-                 "las", "en", "esta", "este", "estos", "estas",
-                 "zona", "equipo", "favor", "manana", "todavia",
-                 "aun", "ya", "mas", "adelante", "pronto", "breve",
-                 "momento", "ahora", "por", "para", "con", "sin",
-                 "que", "se", "lo", "al", "su", "sus", "calma",
-                 "gracias", "thanks", "please", "later", "soon",
-                 "now", "here", "this", "that", "the", "a", "an",
-                 "for", "of", "to", "in", "on", "will", "be",
-                 "added", "add", "fill", "coming", "eventually",
-                 "pending", "provisional", "definir", "rellenar",
-                 "completar", "escribir", "venir", "hacer", "curso",
-                 "proceso", "pendiente", "palabras", "adicionales",
-                 "varias", "distintas", "superar", "minimo",
-                 "exigido", "campo", "completo", "completa"}
+    genericos = _CLEAN_GENERICOS
     if phrase_covered and len(phrase_covered) * 2 >= len(words):
         return False
     # Coartada generica larga: frase + vocabulario generico
@@ -1883,6 +1988,10 @@ def validate_pattern(pattern, kind="file"):
     cotas de longitud/segmentos/estrellas (sin ReDoS ni overlap
     explosivo), clase invalida [z-a] y clase con / explicito se
     rechazan aqui, no envenenan la pizarra para otros agentes."""
+    if len(str(pattern or "")) > 4096:
+        raise SystemExit(
+            f"patron demasiado largo: {len(str(pattern))} caracteres"
+            f" (max {MAX_PATTERN_CHARS})")
     if kind == "file":
         # Fail-closed (z13 F1/F7): '..' tras segmento glob no tiene
         # resolucion unica (** = cero+ directorios) y las llaves
@@ -2216,15 +2325,103 @@ def _literal_segments(pattern):
     return tuple(segs)
 
 
-def _patterns_may_overlap(p1, p2):
-    """Prefiltro sano (sin falsos negativos): si ambos patrones
-    tienen segmento literal en la misma posicion y difieren, no
-    existe ruta comun. Solo entonces se paga el NFA producto."""
-    a, b = _literal_segments(p1), _literal_segments(p2)
-    for x, y in zip(a, b):
-        if x != y:
+@functools.lru_cache(maxsize=8192)
+def _pattern_shape(pattern):
+    """Forma para el prefiltro de solape (678): prefijo/sufijo
+    literal, segmentos anclados al inicio/fin y conteo minimo/
+    exacto de segmentos. Un literal es tambien directorio
+    (literal/**): ancla inicio, no fin, sin maximo."""
+    p = norm_path(pattern)
+    segs = tuple(p.split("/")) if p else ()
+    glob = _has_glob(p)
+    first_meta = min((p.find(c) for c in "*?[" if c in p),
+                     default=len(p))
+    prefix = p[:first_meta]
+    suffix = None
+    if glob:
+        last_meta = max(p.rfind(c) for c in "*?[")
+        # ']' de clase tambien es meta: el sufijo literal empieza
+        # tras el ultimo meta de cualquier tipo.
+        last_meta = max(last_meta, p.rfind("]"))
+        suffix = p[last_meta + 1:]
+    barriers = [i for i, seg in enumerate(segs) if "**" in seg]
+    if not glob:
+        start, end, exact, minimum = segs, (), None, len(segs)
+    elif not barriers:
+        start, end, exact, minimum = segs, segs, len(segs), len(segs)
+    else:
+        start = segs[:barriers[0]]
+        end = segs[barriers[-1] + 1:]
+        exact = None
+        minimum = sum(1 for seg in segs if seg != "**")
+    return (p, glob, prefix, suffix, segs, start, end, exact, minimum)
+
+
+def _segment_may_overlap(a, b):
+    if not _has_glob(a) and not _has_glob(b):
+        return a == b
+    if not _has_glob(a):
+        return _nfa_match(_glob_tokens(b), a)
+    if not _has_glob(b):
+        return _nfa_match(_glob_tokens(a), b)
+    # Ambos glob en el segmento: prefijo/sufijo literal compatibles.
+    for x, y in ((a, b), (b, a)):
+        pre_x = re.split(r"[*?\[]", x, maxsplit=1)[0]
+        pre_y = re.split(r"[*?\[]", y, maxsplit=1)[0]
+        if not (pre_x.startswith(pre_y) or pre_y.startswith(pre_x)):
+            return False
+        suf_x = re.split(r"[*?\[\]]", x)[-1]
+        suf_y = re.split(r"[*?\[\]]", y)[-1]
+        if not (suf_x.endswith(suf_y) or suf_y.endswith(suf_x)):
             return False
     return True
+
+
+def _patterns_may_overlap(p1, p2):
+    """Prefiltro sano (sin falsos negativos) antes del NFA producto
+    (678): antes solo miraba segmentos literales iniciales, asi un
+    glob inicial ('**/*.py') pagaba el NFA contra 2000 reservas
+    bajo el write-lock (1,44 s CPU; 128 patrones = minutos).
+    Ahora: prefijo literal de caracteres, sufijo literal (solo
+    patrones glob: un literal-directorio no tiene sufijo fijo),
+    segmentos anclados inicio/fin y conteo de segmentos."""
+    a = _pattern_shape(p1)
+    b = _pattern_shape(p2)
+    if not a[0] or not b[0]:
+        return False
+    if not (a[2].startswith(b[2]) or b[2].startswith(a[2])):
+        return False
+    if a[3] is not None and b[3] is not None and not (
+            a[3].endswith(b[3]) or b[3].endswith(a[3])):
+        return False
+    if a[7] is not None and b[7] is not None and a[7] != b[7]:
+        return False
+    if a[7] is not None and a[7] < b[8]:
+        return False
+    if b[7] is not None and b[7] < a[8]:
+        return False
+    for x, y in zip(a[5], b[5]):
+        if not _segment_may_overlap(x, y):
+            return False
+    for x, y in zip(reversed(a[6]), reversed(b[6])):
+        if not _segment_may_overlap(x, y):
+            return False
+    # Anclas de inicio contra el patron exacto ajeno en su posicion
+    # (y viceversa): el segmento i de un exacto es fijo.
+    for shape, other in ((a, b), (b, a)):
+        if other[7] is not None:
+            for i, seg in enumerate(shape[5]):
+                if i < len(other[4]) and not _segment_may_overlap(
+                        seg, other[4][i]):
+                    return False
+            for i, seg in enumerate(reversed(shape[6])):
+                pos = other[7] - 1 - i
+                if pos >= 0 and not _segment_may_overlap(
+                        seg, other[4][pos]):
+                    return False
+    return True
+
+
 
 
 def _overlap(p1, p2):
@@ -2258,21 +2455,34 @@ def _superseded_by_vigente(db, run_id=None):
 
 
 def _subscriptions(db):
+    """676: desde el JSON de agents (201 filas) + solo since_seq>0,
+    no 201x32 filas de agent_topics/files por publish/connect. La
+    deriva JSON<->tablas la detecta _reconcile_needed al conectar y
+    _migrate la sincroniza antes de backfill; aqui ambas fuentes ya
+    coinciden (si no, manda el JSON, que es lo que ve el agente)."""
     subs = {}
-    for ag in db.execute("SELECT name,status,backfill_from_seq FROM agents"):
-        subs[ag["name"]] = {"status": ag["status"], "topics": [],
-                            "files": [], "topic_since": {},
-                            "file_since": {},
+    for ag in db.execute(
+            "SELECT name,status,backfill_from_seq,topics,files"
+            " FROM agents"):
+        topics = jlist(ag["topics"])
+        files = jlist(ag["files"])
+        subs[ag["name"]] = {"status": ag["status"], "topics": topics,
+                            "files": files,
+                            "topic_since": {t: 0 for t in topics},
+                            "file_since": {f: 0 for f in files},
                             "backfill_from": ag["backfill_from_seq"] or 0}
-    for r in db.execute("SELECT agent,topic,since_seq FROM agent_topics"):
-        if r["agent"] in subs:
-            subs[r["agent"]]["topics"].append(r["topic"])
-            subs[r["agent"]]["topic_since"][r["topic"]] = r["since_seq"] or 0
-    for r in db.execute("SELECT agent,pattern,since_seq FROM agent_files"):
-        if r["agent"] in subs:
-            subs[r["agent"]]["files"].append(r["pattern"])
-            subs[r["agent"]]["file_since"][r["pattern"]] = \
-                r["since_seq"] or 0
+    for r in db.execute(
+            "SELECT agent,topic,since_seq FROM agent_topics"
+            " WHERE since_seq>0"):
+        sub = subs.get(r["agent"])
+        if sub is not None and r["topic"] in sub["topic_since"]:
+            sub["topic_since"][r["topic"]] = r["since_seq"] or 0
+    for r in db.execute(
+            "SELECT agent,pattern,since_seq FROM agent_files"
+            " WHERE since_seq>0"):
+        sub = subs.get(r["agent"])
+        if sub is not None and r["pattern"] in sub["file_since"]:
+            sub["file_since"][r["pattern"]] = r["since_seq"] or 0
     return subs
 
 
@@ -2303,7 +2513,32 @@ def _event_recipients(db, e, subs, ignore_backfill_from=False):
         return set()
     topics, files = jlist(e["topics"]), jlist(e["files"])
     out = set()
+    # 679: indice de suscripciones literales (backfill/migracion
+    # sobre 60k eventos x 201 agentes x 32 topics era el grueso de
+    # _migrate). Solo candidatos: topic literal exacto, patrones
+    # glob de topic, agentes con files (si el evento trae files) o
+    # broadcast. El resto ni se evalua; semantica identica porque
+    # pattern_match topic literal solo casa el valor exacto
+    # normalizado (o bajo su jerarquia: 'a' casa 'a/b').
+    candidates = None
+    index = subs.get("_index") if isinstance(subs, dict) else None
+    if index is not None and (topics or files):
+        candidates = set(index["glob_topic_agents"])
+        for t in topics:
+            nt = norm_topic(t)
+            candidates.update(index["topic_exact"].get(nt, ()))
+            # Patron literal 'a' casa valores 'a/b': prefijos.
+            parts = nt.split("/")
+            for i in range(1, len(parts)):
+                candidates.update(
+                    index["topic_exact"].get("/".join(parts[:i]), ()))
+        if files:
+            candidates.update(index["file_agents"])
     for name, s in subs.items():
+        if name == "_index":
+            continue
+        if candidates is not None and name not in candidates:
+            continue
         if name == e["author"] or s["status"] != "active":
             continue
         if e["seq"] <= s["backfill_from"] \
@@ -2342,6 +2577,20 @@ def _backfill_deliveries(db, only_agent=None,
         if only_agent not in subs:
             return 0
         subs = {only_agent: subs[only_agent]}
+    else:
+        topic_exact, glob_topic_agents, file_agents = {}, set(), set()
+        for name, sub in subs.items():
+            for pat in sub["topics"]:
+                if _has_glob(pat):
+                    glob_topic_agents.add(name)
+                else:
+                    topic_exact.setdefault(norm_topic(pat),
+                                           set()).add(name)
+            if sub["files"]:
+                file_agents.add(name)
+        subs["_index"] = {"topic_exact": topic_exact,
+                          "glob_topic_agents": glob_topic_agents,
+                          "file_agents": file_agents}
     superseded = _superseded_by_vigente(db, rid)
     floor = subs[only_agent]["backfill_from"] if only_agent else 0
     # 577: agente nuevo no hereda deuda historica ya ack-eada por
@@ -2409,6 +2658,20 @@ def _backfill_deliveries(db, only_agent=None,
             created += cur.rowcount
     return created
 
+@functools.lru_cache(maxsize=4096)
+def _subs_canonical(topics_text, files_text):
+    """(topics, files) normalizados si el JSON ya es canonico
+    (ordenado, normalizado, sin duplicados); None si hay deriva.
+    Cacheado por texto: connect lo pide por agente y comando."""
+    topics = jlist(topics_text)
+    files = jlist(files_text)
+    want_t = norm_topics(topics)
+    want_f = norm_files(files)
+    if topics != want_t or files != want_f:
+        return None
+    return (tuple(want_t), tuple(want_f))
+
+
 def _reconcile_needed(db):
     """Deriva barata de versiones mezcladas. La parte cara (entregas
     perdidas) solo mira eventos posteriores al watermark
@@ -2416,20 +2679,28 @@ def _reconcile_needed(db):
     asi que sus eventos se reconcilian al conectar; el historial ya
     reconciliado no se reescanea en cada comando."""
     try:
-        subs_topics = {}
-        for r in db.execute("SELECT agent,topic FROM agent_topics"):
-            subs_topics.setdefault(r[0], set()).add(r[1])
-        subs_files = {}
-        for r in db.execute("SELECT agent,pattern FROM agent_files"):
-            subs_files.setdefault(r[0], set()).add(r[1])
+        # 676: canonico cacheado por texto JSON (los agentes
+        # comparten suscripciones y cada connect revalidaba
+        # 201x32 normas) y deriva JSON<->tablas por GROUP_CONCAT
+        # (201 filas agregadas en C, no 12.864 filas a Python ni
+        # json_each con NOT IN por elemento: 132 ms/connect).
+        want_by_agent = {}
         for ag in db.execute("SELECT name,topics,files FROM agents"):
-            want_t = set(norm_topics(jlist(ag["topics"])))
-            want_f = set(norm_files(jlist(ag["files"])))
-            if want_t != subs_topics.get(ag["name"], set()) or \
-                    want_f != subs_files.get(ag["name"], set()):
+            want = _subs_canonical(ag["topics"], ag["files"])
+            if want is None:
                 return True
-            if jlist(ag["topics"]) != sorted(want_t) or \
-                    jlist(ag["files"]) != sorted(want_f):
+            want_by_agent[ag["name"]] = want
+        for idx, table, key in ((0, "agent_topics", "topic"),
+                                (1, "agent_files", "pattern")):
+            seen = {}
+            for r in db.execute(
+                    f"SELECT agent, GROUP_CONCAT({key}, char(31))"
+                    f" FROM {table} GROUP BY agent"):
+                seen[r[0]] = set(r[1].split("\x1f")) if r[1] else set()
+            for name, want in want_by_agent.items():
+                if seen.get(name, set()) != set(want[idx]):
+                    return True
+            if set(seen) - set(want_by_agent):
                 return True
         if db.execute(
                 "SELECT 1 FROM agents ag WHERE ag.last_seen_seq>0 AND NOT"
@@ -2489,7 +2760,7 @@ def _reconcile_needed(db):
         return True
 
 
-def _migration_needed(db):
+def _migration_schema_needed(db):
     if db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
         return True
     if not SCHEMA_TABLES <= _tables(db):
@@ -2502,7 +2773,37 @@ def _migration_needed(db):
     for table, col, _ddl in MIGRATION_COLUMNS:
         if col not in cols.get(table, set()):
             return True
-    return _reconcile_needed(db)
+    return False
+
+
+def _migration_needed(db):
+    if _schema_cached(db, "migration_schema",
+                      lambda: _migration_schema_needed(db)):
+        return True
+    # Reconcile cacheado por estado visible: data_version mueve
+    # commits ajenos, total_changes las escrituras propias y
+    # state_version/max_seq el avance del run. connect lo llama
+    # dos veces (fuera y dentro de la txn) sin cambios entre medias.
+    try:
+        run = db.execute(
+            "SELECT state_version,reconciled_seq FROM run WHERE id=1"
+        ).fetchone()
+        key = (db.execute("PRAGMA data_version").fetchone()[0],
+               db.total_changes,
+               tuple(run) if run else None,
+               db.execute("SELECT COALESCE(MAX(seq),0) FROM events")
+               .fetchone()[0])
+    except sqlite3.Error:
+        return _reconcile_needed(db)
+    cached = getattr(db, "_reconcile_cache", None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    result = _reconcile_needed(db)
+    try:
+        db._reconcile_cache = (key, result)
+    except (AttributeError, TypeError):
+        pass
+    return result
 
 
 _FULL_SCHEMA = None
@@ -2521,7 +2822,51 @@ def _full_schema():
     return _FULL_SCHEMA
 
 
-def _schema_gaps(db):
+# 676: validacion de esquema cacheada por huella de sqlite_master.
+# _schema_problems/_schema_gaps/_is_board_schema son funcion pura
+# del esquema (sql de objetos + user_version): misma huella, mismo
+# resultado, sin 129 PRAGMA por connect. La huella se calcula con
+# UNA consulta; en la conexion se reutiliza mientras schema_version
+# y data_version no cambien (DDL propio o ajeno los mueve).
+_SCHEMA_CACHE = {}
+
+
+def _schema_fingerprint(db):
+    try:
+        key = (db.execute("PRAGMA schema_version").fetchone()[0],
+               db.execute("PRAGMA data_version").fetchone()[0],
+               db.execute("PRAGMA user_version").fetchone()[0])
+    except sqlite3.Error:
+        key = None
+    cached = getattr(db, "_schema_fp", None)
+    if key is not None and cached is not None and cached[0] == key:
+        return cached[1]
+    h = hashlib.sha256()
+    h.update(repr(key).encode())
+    for row in db.execute(
+            "SELECT type,name,tbl_name,sql FROM sqlite_master"
+            " ORDER BY type,name"):
+        h.update(repr(tuple(row)).encode())
+    fp = h.hexdigest()
+    try:
+        db._schema_fp = (key, fp)
+    except (AttributeError, TypeError):
+        pass
+    return fp
+
+
+def _schema_cached(db, kind, compute):
+    fp = _schema_fingerprint(db)
+    hit = _SCHEMA_CACHE.get((kind, fp))
+    if hit is None:
+        if len(_SCHEMA_CACHE) > 128:
+            _SCHEMA_CACHE.clear()
+        hit = compute()
+        _SCHEMA_CACHE[(kind, fp)] = hit
+    return hit
+
+
+def _schema_gaps_uncached(db):
     """(tablas que faltan, {tabla: columnas que faltan}) frente al
     esquema completo actual."""
     full = _full_schema()
@@ -2534,6 +2879,10 @@ def _schema_gaps(db):
             if miss:
                 missing_cols[table] = miss
     return missing_tables, missing_cols
+
+
+def _schema_gaps(db):
+    return _schema_cached(db, "gaps", lambda: _schema_gaps_uncached(db))
 
 
 def _legacy_migratable_gaps(db, version):
@@ -2562,7 +2911,7 @@ def _legacy_migratable_gaps(db, version):
     return (not miss_t and not miss_c), miss_t, miss_c
 
 
-def _is_board_schema(db):
+def _is_board_schema_uncached(db):
     """True si es pizarra (legada o actual) o db vacia; False si es
     una db ajena con tablas que no son de pizarra."""
     tables = _tables(db)
@@ -2574,6 +2923,11 @@ def _is_board_schema(db):
         if not cols <= set(_cols(db, table)):
             return False
     return True
+
+
+def _is_board_schema(db):
+    return _schema_cached(
+        db, "is_board", lambda: _is_board_schema_uncached(db))
 
 
 _EXPECTED_SCHEMA = None
@@ -2691,7 +3045,7 @@ def _expected_schema():
     return _EXPECTED_SCHEMA
 
 
-def _schema_problems(db):
+def _schema_problems_uncached(db):
     """Objetos/definiciones fuera de la huella: tablas/vistas/
     triggers/indices extra, indice unico degradado (o definicion
     distinta), columnas extra/ocultas/de otro tipo/NOT NULL o
@@ -2792,6 +3146,14 @@ def _schema_problems(db):
     return problems
 
 
+def _schema_problems(db):
+    # Copia superficial: el llamante no debe mutar la cache.
+    hit = _schema_cached(
+        db, "problems", lambda: _schema_problems_uncached(db))
+    return {k: (list(v) if isinstance(v, list) else dict(v))
+            for k, v in hit.items()}
+
+
 def _schema_poisoned(problems):
     return bool(problems["extra_objects"] or problems["bad_objects"]
                 or problems["extra_columns"])
@@ -2872,28 +3234,36 @@ def _migrate(db):
                    " WHERE confidence='verified' AND status='proposed'")
     # Suscripciones: union JSON legado + normalizadas, conservando
     # since_seq de las que ya existian.
+    _old_topics, _old_files = {}, {}
+    for r in db.execute(
+            "SELECT agent,topic,since_seq FROM agent_topics"):
+        _old_topics.setdefault(r[0], {})[norm_topic(r[1])] = r[2]
+    for r in db.execute(
+            "SELECT agent,pattern,since_seq FROM agent_files"):
+        _old_files.setdefault(r[0], {})[norm_path(r[1])] = r[2]
     for ag in db.execute("SELECT name,topics,files FROM agents").fetchall():
-        old_t = {norm_topic(r[0]): r[1] for r in db.execute(
-            "SELECT topic,since_seq FROM agent_topics WHERE agent=?",
-            (ag["name"],))}
-        old_f = {norm_path(r[0]): r[1] for r in db.execute(
-            "SELECT pattern,since_seq FROM agent_files WHERE agent=?",
-            (ag["name"],))}
+        old_t = _old_topics.get(ag["name"], {})
+        old_f = _old_files.get(ag["name"], {})
         topics = (set(norm_topics(jlist(ag["topics"]))) | set(old_t)) - {""}
         files = (set(norm_files(jlist(ag["files"]))) | set(old_f)) - {""}
+        canon = _subs_canonical(ag["topics"], ag["files"])
+        if canon is not None and set(canon[0]) == topics \
+                and set(canon[1]) == files \
+                and set(old_t) == topics and set(old_f) == files:
+            continue  # ya sincronizado: no reescribir 32x201 filas
         db.execute("UPDATE agents SET topics=?,files=? WHERE name=?",
                    (json.dumps(sorted(topics)), json.dumps(sorted(files)),
                     ag["name"]))
         db.execute("DELETE FROM agent_topics WHERE agent=?", (ag["name"],))
         db.execute("DELETE FROM agent_files WHERE agent=?", (ag["name"],))
-        for t in sorted(topics):
-            db.execute("INSERT OR IGNORE INTO agent_topics"
-                       "(agent,topic,since_seq) VALUES(?,?,?)",
-                       (ag["name"], t, old_t.get(t, 0)))
-        for f in sorted(files):
-            db.execute("INSERT OR IGNORE INTO agent_files"
-                       "(agent,pattern,since_seq) VALUES(?,?,?)",
-                       (ag["name"], f, old_f.get(f, 0)))
+        db.executemany(
+            "INSERT OR IGNORE INTO agent_topics"
+            "(agent,topic,since_seq) VALUES(?,?,?)",
+            [(ag["name"], t, old_t.get(t, 0)) for t in sorted(topics)])
+        db.executemany(
+            "INSERT OR IGNORE INTO agent_files"
+            "(agent,pattern,since_seq) VALUES(?,?,?)",
+            [(ag["name"], f, old_f.get(f, 0)) for f in sorted(files)])
     for ag in db.execute(
             "SELECT name,last_seen_seq FROM agents"
             " WHERE last_seen_seq>0").fetchall():
@@ -2984,10 +3354,14 @@ def _migrate(db):
         if e["location_norm"] != want:
             db.execute("UPDATE events SET location_norm=? WHERE seq=?",
                        (want, e["seq"]))
-    db.execute(
-        "DELETE FROM deliveries WHERE id NOT IN"
-        " (SELECT COALESCE(MIN(CASE WHEN ack_at IS NOT NULL THEN id END),"
-        " MIN(id)) FROM deliveries GROUP BY event_seq,recipient)")
+    if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index'"
+            " AND name='idx_deliveries_unique'").fetchone():
+        db.execute(
+            "DELETE FROM deliveries WHERE id NOT IN"
+            " (SELECT COALESCE(MIN(CASE WHEN ack_at IS NOT NULL"
+            " THEN id END), MIN(id)) FROM deliveries"
+            " GROUP BY event_seq,recipient)")
     for _name, ddl in INDEXES:
         try:
             db.execute(ddl)
@@ -3324,12 +3698,76 @@ def strip_reserved(meta):
     return {k: v for k, v in meta.items() if k not in RESERVED_META}
 
 
+@functools.lru_cache(maxsize=8192)
+def _meta_parse(text):
+    try:
+        m = json.loads(text or "{}")
+        return m if isinstance(m, dict) else {}
+    except (ValueError, RecursionError):
+        return {}
+
+
 def meta_of(row):
     try:
-        m = json.loads(row["meta"] or "{}")
-        return m if isinstance(m, dict) else {}
-    except (ValueError, TypeError, KeyError, IndexError, RecursionError):
+        text = row["meta"] or "{}"
+    except (TypeError, KeyError, IndexError):
         return {}
+    if not isinstance(text, str):
+        return {}
+    if len(text) > 4096:
+        try:
+            m = json.loads(text)
+            return m if isinstance(m, dict) else {}
+        except (ValueError, RecursionError):
+            return {}
+    # Copia superficial: los llamantes pueden tocar claves de
+    # primer nivel sin envenenar la cache compartida.
+    return dict(_meta_parse(text))
+
+
+# 675: cache de vistas por alcance de lectura. report recalculaba
+# findings_view 11 veces (240k _event_view) y research/campaign/
+# security varias; success_criteria otro tanto. El alcance lo abren
+# solo comandos de lectura (report/next-actions/snapshot) y
+# success_criteria; write_txn lo vacia al entrar/salir, asi una
+# escritura nunca deja vistas viejas dentro del alcance.
+@contextlib.contextmanager
+def _cached_views(db):
+    stack = getattr(db, "_view_cache_stack", None)
+    if stack:
+        yield
+        return
+    try:
+        db._view_cache_stack = [{}]
+    except (AttributeError, TypeError):
+        yield
+        return
+    try:
+        yield
+    finally:
+        db._view_cache_stack = []
+
+
+def _view_cached(db, key, compute):
+    stack = getattr(db, "_view_cache_stack", None)
+    if not stack:
+        return compute()
+    cache = stack[0]
+    if key not in cache:
+        cache[key] = compute()
+    hit = cache[key]
+    if isinstance(hit, list):
+        return list(hit)
+    if isinstance(hit, dict):
+        return {k: (list(v) if isinstance(v, list) else v)
+                for k, v in hit.items()}
+    return hit
+
+
+def _clear_view_cache(db):
+    stack = getattr(db, "_view_cache_stack", None)
+    if stack:
+        stack[0].clear()
 
 
 def public_meta(row):
@@ -3367,13 +3805,17 @@ def find_agent(db, name):
     if not target:
         return None
     raw = str(name or "").strip()
-    fallback = None
+    # 676: exacto por PK primero (antes escaneo de agentes con
+    # norm_agent por fila en cada comando); solo si no hay exacto
+    # se busca colision normalizada, con el mismo orden de antes.
+    row = db.execute("SELECT * FROM agents WHERE name=?",
+                     (raw,)).fetchone()
+    if row is not None:
+        return row
     for row in db.execute("SELECT * FROM agents"):
-        if row["name"] == raw:
+        if norm_agent(row["name"]) == target:
             return row
-        if fallback is None and norm_agent(row["name"]) == target:
-            fallback = row
-    return fallback
+    return None
 
 
 def require_agent(db, name, what="agente"):
@@ -3390,6 +3832,7 @@ def canon_agent(db, name, what="agente"):
 
 
 LEAD_NAMES = ("lider", "coordinador", "coordinadora")
+_LEAD_NORMS = frozenset(norm_agent(n) for n in LEAD_NAMES)
 
 
 def is_lead(row):
@@ -3401,7 +3844,7 @@ def is_lead(row):
     'principalmente verificador' no lideran."""
     if row is None:
         return False
-    if norm_agent(row["name"]) in {norm_agent(n) for n in LEAD_NAMES}:
+    if norm_agent(row["name"]) in _LEAD_NORMS:
         return True
     if any(_alias_same(row["name"], n) for n in LEAD_NAMES):
         return False
@@ -4270,6 +4713,15 @@ def publish(db, author, type_, summary, severity="info",
         raise SystemExit(f"severidad invalida: {severity}")
     if confidence not in CONFIDENCES:
         raise SystemExit(f"confianza invalida: {confidence}")
+    # 681: cota de longitud antes que cualquier escaneo del texto.
+    for _what, _val, _max in (("summary", summary, MAX_SUMMARY_CHARS),
+                              ("detail", detail or "", MAX_TEXT_CHARS),
+                              ("evidence", evidence or "",
+                               MAX_TEXT_CHARS)):
+        if len(_val or "") > _max:
+            raise SystemExit(
+                f"{_what} demasiado largo: {len(_val)} caracteres"
+                f" (max {_max})")
     if not _visible_text(summary):
         raise SystemExit("summary vacio (sin caracteres visibles)")
     if _has_controls(summary):
@@ -4281,14 +4733,6 @@ def publish(db, author, type_, summary, severity="info",
         raise SystemExit(
             "detail/evidence con controles Cc/Cf/ANSI (solo se"
             " permiten salto de linea y tabulador)")
-    for _what, _val, _max in (("summary", summary, MAX_SUMMARY_CHARS),
-                              ("detail", detail or "", MAX_TEXT_CHARS),
-                              ("evidence", evidence or "",
-                               MAX_TEXT_CHARS)):
-        if len(_val) > _max:
-            raise SystemExit(
-                f"{_what} demasiado largo: {len(_val)} caracteres"
-                f" (max {_max})")
     _check_clean(summary, "summary")
     _check_clean(detail or "", "detail")
     _check_clean(evidence or "", "evidence")
@@ -4475,8 +4919,8 @@ def publish(db, author, type_, summary, severity="info",
                 " autorizado registrado")
     if type_ == "poc":
         scopes = _current_events(
-            db, "type='security-scope' AND status<>'rejected'").fetchone()
-        if run["mode"] == "seguridad" and scopes is None:
+            db, "type='security-scope' AND status<>'rejected'")
+        if run["mode"] == "seguridad" and not scopes:
             raise SystemExit("seguridad: poc sin security-scope previo")
     if type_ == "disclosure" and meta.get("findings"):
         for seq in meta["findings"]:
@@ -4815,21 +5259,45 @@ def cmd_init(db, a):
          "run_id": run_id, "recreated": bool(getattr(db, "recreated", False))})
 
 
-def _current_events(db, where="", params=()):
+# Vistas internas (report/success/next-actions) no necesitan
+# detail/evidence de decenas de miles de eventos (675).
+_EVENT_LIGHT_COLS = ("seq,ts,author,type,severity,confidence,summary,"
+                     "topics,files,task_id,supersedes,status,reply_to,"
+                     "meta,run_id")
+
+
+def _current_events(db, where="", params=(), light=False):
+    return _view_cached(
+        db, ("current", where, tuple(params), light),
+        lambda: _current_events_uncached(db, where, params, light))
+
+
+def _current_events_uncached(db, where="", params=(), light=False):
     run = current_run(db)
     rid = run["run_id"] if run else None
+    cols = _EVENT_LIGHT_COLS if light else "*"
     if rid:
-        sql = "SELECT * FROM events WHERE run_id=?"
+        sql = f"SELECT {cols} FROM events WHERE run_id=?"
         base = (rid,)
     else:
-        sql = "SELECT * FROM events WHERE run_id IS NULL"
+        sql = f"SELECT {cols} FROM events WHERE run_id IS NULL"
         base = ()
     if where:
         sql += " AND " + where
-    return db.execute(sql + " ORDER BY seq", (*base, *params))
+    return db.execute(sql + " ORDER BY seq",
+                      (*base, *params)).fetchall()
 
 
-def _vigente_events(db, type_=None, superseded=None):
+def _vigente_events(db, type_=None, superseded=None, light=False):
+    if superseded is None:
+        return _view_cached(
+            db, ("vigente", type_, light),
+            lambda: _vigente_events_uncached(db, type_, None, light))
+    return _vigente_events_uncached(db, type_, superseded, light)
+
+
+def _vigente_events_uncached(db, type_=None, superseded=None,
+                             light=False):
     """Eventos del run vigente, no rechazados ni superados.
     Sin superseded explicito: anti-join SQL por tipo (indice
     run/type/seq), sin escanear el run ni cargar superados
@@ -4841,15 +5309,17 @@ def _vigente_events(db, type_=None, superseded=None):
         if type_:
             where += " AND e.type=?"
             params = (*params, type_)
+        cols = (",".join("e." + c for c in _EVENT_LIGHT_COLS.split(","))
+                if light else "e.*")
         return db.execute(
-            f"SELECT e.* FROM events e WHERE {where} ORDER BY e.seq",
+            f"SELECT {cols} FROM events e WHERE {where} ORDER BY e.seq",
             params).fetchall()
     where = "status<>'rejected'"
     params = ()
     if type_:
         where += " AND type=?"
         params = (type_,)
-    return [e for e in _current_events(db, where, params)
+    return [e for e in _current_events(db, where, params, light=light)
             if e["seq"] not in superseded]
 
 
@@ -4876,7 +5346,9 @@ def _chain_authors(db, event):
     (esqueleto anti-alias + tallo numerado), no por identidad."""
     if not event["supersedes"]:
         return [event["author"]]
-    return [e["author"] for e in _event_chain(db, event)]
+    return _view_cached(
+        db, ("chain_authors", event["seq"]),
+        lambda: [e["author"] for e in _event_chain(db, event)])
 
 
 def _object_fingerprint(db, kind, ident, extra=None):
@@ -5069,15 +5541,22 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
     bloquea). Resolver despues de salir si cuenta: la evaluacion
     es sobre el estado vigente."""
     checks = {}
-    vigente_types = {e["type"] for e in _vigente_events(db)}
+    # 675: tipos vigentes en SQL ligero, no SELECT * del run entero.
+    _where, _params = _vigente_where(run["run_id"])
+    vigente_types = {r[0] for r in db.execute(
+        f"SELECT DISTINCT e.type FROM events e WHERE {_where}",
+        _params)}
     bound_seq = hard_until[0] if hard_until else None
     bound_ts = hard_until[1] if hard_until else None
 
     def _has(*types):
         if bound_seq is None:
             return bool(vigente_types & set(types))
-        return any(e["type"] in types and e["seq"] <= bound_seq
-                   for e in _current_events(db))
+        marks = ",".join("?" * len(types))
+        return db.execute(
+            f"SELECT 1 FROM events WHERE run_id=? AND seq<=?"
+            f" AND type IN ({marks}) LIMIT 1",
+            (run["run_id"], bound_seq, *types)).fetchone() is not None
 
     def _seq_antes(seq):
         return bound_seq is None or (seq is not None
@@ -5100,7 +5579,7 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
                     "interface-change", "integration"):
             checks["phase0"] = has
     elif mode == "auditar":
-        fv = findings_view(db)
+        fv = findings_view(db, light=True)
         if not hard_only or any(
                 _seq_antes(d["seq"]) for k in fv for d in fv[k]):
             checks["findings_con_verdict"] = \
@@ -5156,7 +5635,7 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
                 checks["cobertura_o_findings"] = bool(
                     fv["confirmed"] or fv["rejected"] or cobertura)
     elif mode == "refactorizar":
-        zv = zones_view(db)
+        zv = zones_view(db, light=True)
         all_tasks = [t for t in db.execute(
             "SELECT * FROM tasks WHERE run_id=?", (run["run_id"],))
             if not hard_only or bound_ts is None
@@ -5217,7 +5696,7 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
             checks["evidencia_test_o_errores"] = bool(
                 ok_test or errors_ok)
     elif mode == "investigar":
-        rv = research_view(db)
+        rv = research_view(db, light=True)
         # Artefactos pendientes de un modo visitado bloquean (556):
         # pregunta abierta en estandar tambien, no solo claims o
         # profundo. En hard_only cada puerta solo si su artefacto
@@ -5246,7 +5725,7 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
             checks["protocol"] = bool(rv["protocols"]) and \
                 rv["protocol_pre_registered"]
     elif mode == "campana":
-        cv = campaign_view(db)
+        cv = campaign_view(db, light=True)
         if not hard_only or any(_seq_antes(pl["seq"])
                                 for pl in cv["placements"]) or any(
                 _seq_antes(rd["seq"]) for rd in cv["redemptions"]):
@@ -5257,7 +5736,7 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
             checks["sin_caducados_sin_resolver"] = not cv["expired"]
             checks["sin_regresion_canjes"] = not cv["count_regressions"]
     elif mode == "seguridad":
-        sv = security_view(db)
+        sv = security_view(db, light=True)
         if not hard_only or _has(
                     "poc", "disclosure", "security-scope", "finding"):
             checks["alcance_autorizado"] = sv["scope"]
@@ -5313,12 +5792,16 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
                 not pending_requests
     elif mode == "datos":
         pair = _measurement_pair(db, None)
+        _w, _p = _vigente_where(run["run_id"])
+        _split_rows = db.execute(
+            f"SELECT e.seq,e.meta FROM events e WHERE {_w}"
+            " AND e.meta LIKE '%\"split\"%'", _p).fetchall()
         split = any(_clean_text(meta_of(e).get("split"), 5)
-                    for e in _vigente_events(db))
+                    for e in _split_rows)
         split_antes = any(
             _clean_text(meta_of(e).get("split"), 5)
             and _seq_antes(e["seq"])
-            for e in _vigente_events(db))
+            for e in _split_rows)
         if not hard_only or _has("measurement") or split_antes:
             checks["baseline_y_after"] = pair is not None
             checks["split_declarado"] = split
@@ -5368,8 +5851,9 @@ def _mode_exit_bounds(db, run):
     modo (from=modo, to!=modo). Sin mode-change registrado
     (legado) no hay bound: la puerta dura usa todo el run."""
     bounds = {}
+    superseded = _superseded_seqs(db)
     for e in _current_events(db, "type='mode-change'"):
-        if e["seq"] in _superseded_seqs(db):
+        if e["seq"] in superseded:
             continue
         try:
             from_mode, _fl = _parse_mode_level(
@@ -5383,7 +5867,7 @@ def _mode_exit_bounds(db, run):
     return bounds
 
 
-def success_criteria(db, run, errors_after=None, errors_before=None):
+def _success_criteria_uncached(db, run, errors_after=None, errors_before=None):
     """Criterio de exito: modo vigente completo + puertas duras de
     modos visitados acotadas a lo existente al salir de cada uno
     + puertas por artefacto pendiente sin mirar el modo visitado
@@ -5413,8 +5897,8 @@ def success_criteria(db, run, errors_after=None, errors_before=None):
                        if e["reply_to"]}
         checks["hypothesis_con_experiment"] = all(
             e["seq"] in experiments for e in hypotheses)
-    contracts = [e for e in _vigente_events(db)
-                 if e["type"] in ("contract", "interface-change")]
+    contracts = [e for t in ("contract", "interface-change")
+                 for e in _vigente_events(db, t)]
     if contracts:
         checks["contract_sin_breaking_pendiente"] = not any(
             meta_of(e).get("breaking") is True for e in contracts)
@@ -5423,10 +5907,10 @@ def success_criteria(db, run, errors_after=None, errors_before=None):
         checks["integration_resuelta"] = all(
             meta_of(e).get("state") == "merged"
             for e in integrations)
-    fv = findings_view(db)
+    fv = findings_view(db, light=True)
     if fv["pending"] or fv["uncertain"]:
         checks["findings_sin_verdict"] = False
-    rv = research_view(db)
+    rv = research_view(db, light=True)
     if rv["questions_total"] and rv["questions_answered"] \
             != rv["questions_total"]:
         checks["preguntas_sin_responder"] = False
@@ -5438,7 +5922,7 @@ def success_criteria(db, run, errors_after=None, errors_before=None):
             and c["primary_sources"] >= 1)]
     if claims_pendientes:
         checks["claims_sin_fuentes"] = False
-    cv = campaign_view(db)
+    cv = campaign_view(db, light=True)
     if cv["warnings"] or cv["expired"] or cv["without_disclosure"] \
             or cv["count_regressions"] or any(
             pl["meta"].get("status") in ("planned", "pending")
@@ -5459,7 +5943,7 @@ def success_criteria(db, run, errors_after=None, errors_before=None):
         if _approval_for(db, m.get("scope")) is None:
             checks["approval_request_pendiente"] = False
             break
-    zv = zones_view(db)
+    zv = zones_view(db, light=True)
     if zv["total"] and zv["migrated"] != zv["total"]:
         checks["paridad_pendiente"] = False
     if _vigente_events(db, "measurement") or _vigente_events(
@@ -5468,12 +5952,18 @@ def success_criteria(db, run, errors_after=None, errors_before=None):
             checks["mediciones_sin_par"] = False
     if _vigente_events(db, "security-scope") or _vigente_events(
             db, "poc") or _vigente_events(db, "disclosure"):
-        sv = security_view(db)
+        sv = security_view(db, light=True)
         if sv["poc_missing"] or not sv["disclosure_done"] or (
                 not sv["confirmed"] and sv["scope"]
                 and not sv["coverage_declared"]):
             checks["seguridad_pendiente"] = False
     return checks
+
+def success_criteria(db, run, errors_after=None, errors_before=None):
+    with _cached_views(db):
+        return _success_criteria_uncached(
+            db, run, errors_after, errors_before)
+
 
 
 def _leader_final_reports(db):
@@ -5525,7 +6015,10 @@ PENDING_ACK_SQL = "(d.ack_at IS NULL OR d.ack_impact='bloqueado')"
 
 def _ack_gate(db, run):
     """Pendientes de ack del run + important/critical sin entrega.
-    ack bloqueado sigue pendiente (desbloqueable con re-ack)."""
+    ack bloqueado sigue pendiente (desbloqueable con re-ack).
+    675: una sola consulta anti-join para sin-entrega (antes un
+    COUNT por evento: 60k consultas, 1,16 s CPU) con columnas
+    ligeras y superados por anti-join, sin cargar eventos."""
     pending = [dict(r) for r in db.execute(
         "SELECT d.recipient, d.event_seq, e.severity FROM deliveries d"
         " JOIN events e ON e.seq=d.event_seq WHERE e.run_id=?"
@@ -5533,25 +6026,25 @@ def _ack_gate(db, run):
         " AND e.status<>'rejected'"
         " AND " + PENDING_ACK_SQL +
         " ORDER BY d.id", (run["run_id"],))]
-    superseded = _superseded_seqs(db)
-    undelivered = []
-    for e in _current_events(
-            db, "severity IN ('important','critical')"
-            " AND status<>'rejected'"):
-        if e["seq"] in superseded:
-            continue
-        # Solo entregas vivas cuentan como entrega: una fila
-        # 'rechazado'/'superado' heredada no tapa el hueco.
-        n = db.execute(
-            "SELECT COUNT(*) c FROM deliveries WHERE event_seq=?"
-            " AND COALESCE(ack_impact,'') NOT IN"
-            " ('rechazado','superado')",
-            (e["seq"],)).fetchone()["c"]
-        if n == 0:
-            undelivered.append({"recipient": "(sin destinatarios)",
-                                "event_seq": e["seq"],
-                                "severity": e["severity"]})
+    # Solo entregas vivas cuentan como entrega: una fila
+    # 'rechazado'/'superado' heredada no tapa el hueco.
+    undelivered = [{"recipient": "(sin destinatarios)",
+                    "event_seq": r["seq"], "severity": r["severity"]}
+                   for r in db.execute(
+        "SELECT e.seq, e.severity FROM events e"
+        " WHERE e.run_id=? AND e.severity IN ('important','critical')"
+        " AND e.status<>'rejected'"
+        " AND NOT EXISTS (SELECT 1 FROM events s"
+        "  WHERE s.supersedes=e.seq AND s.status<>'rejected'"
+        "  AND (s.run_id=? OR s.run_id IS NULL))"
+        " AND NOT EXISTS (SELECT 1 FROM deliveries d"
+        "  WHERE d.event_seq=e.seq"
+        "  AND COALESCE(d.ack_impact,'') NOT IN"
+        "  ('rechazado','superado'))"
+        " ORDER BY e.seq", (run["run_id"], run["run_id"]))]
     return pending + undelivered
+
+
 
 
 def _tok_num(v):
@@ -6592,6 +7085,15 @@ def cmd_task(db, a):
     tiene dueno o esta done/running, ser dueno con token o lider.
     Cambiar depends/meta de una viva no se hace en silencio."""
     run = require_open_run(db, "crear/redefinir tareas")
+    # 681: cotas antes que _visible_text/_clean_text (el titulo de
+    # 7,5 MB del test 390 quemaba ~94 s CPU de suite).
+    if len(a.title or "") > MAX_TITLE_CHARS or \
+            len(a.detail or "") > MAX_TEXT_CHARS or \
+            len(a.id or "") > MAX_TITLE_CHARS or \
+            len(a.parent or "") > MAX_TITLE_CHARS:
+        raise SystemExit(
+            f"titulo/detalle de tarea demasiado largo"
+            f" (max {MAX_TITLE_CHARS}/{MAX_TEXT_CHARS} caracteres)")
     a.id = _visible_text(a.id)
     if a.parent:
         a.parent = _visible_text(a.parent)
@@ -6600,11 +7102,6 @@ def cmd_task(db, a):
     if not _clean_text(a.title, 2):
         raise SystemExit(
             "titulo de tarea texto real obligatorio (no TODO/x/ok)")
-    if len(a.title) > MAX_TITLE_CHARS or \
-            len(a.detail or "") > MAX_TEXT_CHARS:
-        raise SystemExit(
-            f"titulo/detalle de tarea demasiado largo"
-            f" (max {MAX_TITLE_CHARS}/{MAX_TEXT_CHARS} caracteres)")
     meta = strip_reserved(parse_meta(a.meta))
     _check_clean(meta, "meta")
     depends = sorted(set(csv(a.depends)))
@@ -6899,7 +7396,7 @@ def done_gates(db, task):
     # aprobada de la tarea para su zona vigente.
     for zone in declared:
         latest = None
-        for e in _vigente_events(db, "parity-result"):
+        for e in _vigente_events(db, "parity-result", light=True):
             if meta_of(e).get("zone") == zone:
                 latest = meta_of(e)
         if latest is not None and latest.get("green") and \
@@ -7512,28 +8009,46 @@ def cmd_reclaim(db, a):
 
 
 def cmd_inbox(db, a):
+    """677: salida acotada. Sin --limit, MAX_INBOX_DEFAULT filas y
+    una fila centinela {truncated,total,limit} si hay mas (antes
+    5000 pendientes = 242 ms CPU y 5,2 MB sin aviso). --limit sube
+    hasta MAX_INBOX_LIMIT. Digest: conteos por GROUP BY e
+    important acotado con total, sin cargar todo el buzon."""
     agent = canon_agent(db, a.agent)
     _check_agent_token(db, agent, getattr(a, "agent_token", None))
+    limit = getattr(a, "limit", None)
+    if limit is None:
+        limit = MAX_INBOX_DEFAULT
+    if isinstance(limit, bool) or not isinstance(limit, int) \
+            or not 1 <= limit <= MAX_INBOX_LIMIT:
+        raise SystemExit(
+            f"--limit entre 1 y {MAX_INBOX_LIMIT}")
     run = current_run(db)
     rid = run["run_id"] if run else None
     if a.digest:
-        rows = db.execute(
+        counts = {r["severity"]: r["c"] for r in db.execute(
+            "SELECT e.severity, COUNT(*) c FROM deliveries d"
+            " JOIN events e ON e.seq=d.event_seq"
+            " WHERE d.recipient=? AND " + PENDING_ACK_SQL +
+            " AND e.status<>'rejected' AND e.run_id=?"
+            " GROUP BY e.severity", (agent, rid))}
+        important = [{"seq": r["seq"], "severity": r["severity"],
+                      "author": r["author"],
+                      "ack_impact": r["ack_impact"] or "",
+                      "summary": r["summary"]}
+                     for r in db.execute(
             "SELECT e.severity, e.seq, e.author, e.summary,"
             " d.ack_impact FROM deliveries d"
             " JOIN events e ON e.seq=d.event_seq"
             " WHERE d.recipient=? AND " + PENDING_ACK_SQL +
             " AND e.status<>'rejected' AND e.run_id=?"
-            " ORDER BY d.id", (agent, rid))
-        counts, important = {}, []
-        for r in rows:
-            counts[r["severity"]] = counts.get(r["severity"], 0) + 1
-            if r["severity"] in ("important", "critical"):
-                important.append({"seq": r["seq"],
-                                  "severity": r["severity"],
-                                  "author": r["author"],
-                                  "ack_impact": r["ack_impact"] or "",
-                                  "summary": r["summary"]})
-        out({"agent": agent, "counts": counts, "important": important})
+            " AND e.severity IN ('important','critical')"
+            " ORDER BY d.id LIMIT ?",
+            (agent, rid, min(limit, MAX_INBOX_DIGEST)))]
+        total_imp = counts.get("important", 0) + counts.get("critical", 0)
+        out({"agent": agent, "counts": counts, "important": important,
+             "important_total": total_imp,
+             "important_truncated": total_imp > len(important)})
         return
     rows = db.execute(
         "SELECT d.id AS delivery_id, d.event_seq, d.created_at,"
@@ -7544,16 +8059,30 @@ def cmd_inbox(db, a):
         " FROM deliveries d JOIN events e ON e.seq=d.event_seq"
         " WHERE d.recipient=? AND " + PENDING_ACK_SQL +
         " AND e.status<>'rejected' AND e.run_id=?"
-        " ORDER BY d.id", (agent, rid))
+        " ORDER BY d.id LIMIT ?", (agent, rid, limit + 1)).fetchall()
+    truncated = len(rows) > limit
     result = []
-    for r in rows:
+    for r in rows[:limit]:
         d = dict(r)
         if d["severity"] in ("important", "critical"):
             d["ack_required"] = True
             d["ack_command"] = (f"ack {agent} {d['event_seq']}"
                                 " <no-afecta|ajusto|bloqueado>")
         result.append(d)
+    if truncated:
+        total = db.execute(
+            "SELECT COUNT(*) FROM deliveries d"
+            " JOIN events e ON e.seq=d.event_seq"
+            " WHERE d.recipient=? AND " + PENDING_ACK_SQL +
+            " AND e.status<>'rejected' AND e.run_id=?",
+            (agent, rid)).fetchone()[0]
+        result.append({"truncated": True, "total": total,
+                       "limit": limit,
+                       "detail": "inbox recortado; ack/ack-all o "
+                                 "repite con --limit mayor"})
     out(result)
+
+
 
 
 def cmd_ack(db, a):
@@ -7701,9 +8230,11 @@ def cmd_reserve(db, a):
         # el resto ni se compara (antes 128 x todas las ajenas
         # con _overlap por par dentro de write_txn).
         by_first, wild, all_rows = {}, [], []
-        for row in db.execute("SELECT * FROM reservations WHERE owner<>?",
-                              (agent,)):
-            if norm_agent(row["owner"]) == norm_agent(agent):
+        agent_norm = norm_agent(agent)
+        for row in db.execute(
+                "SELECT pattern,owner,expires_at FROM reservations"
+                " WHERE owner<>?", (agent,)):
+            if norm_agent(row["owner"]) == agent_norm:
                 continue
             all_rows.append(row)
             segs = _literal_segments(row["pattern"])
@@ -7711,12 +8242,20 @@ def cmd_reserve(db, a):
                 by_first.setdefault(segs[0], []).append(row)
             else:
                 wild.append(row)
+        # 678: corte a 20 conflictos: enumerarlos todos contra
+        # miles de reservas bajo el write-lock no aporta (el error
+        # ya muestra 20) y un glob que solapa todo pagaba el NFA
+        # por cada reserva ajena.
         conflicts, seen_conf = [], set()
         for p in patterns:
+            if len(conflicts) >= 20:
+                break
             segs = _literal_segments(p)
             candidates = (wild + by_first.get(segs[0], [])) \
                 if segs else all_rows
             for row in candidates:
+                if len(conflicts) >= 20:
+                    break
                 key = (row["pattern"], row["owner"])
                 if key in seen_conf:
                     continue
@@ -7728,8 +8267,8 @@ def cmd_reserve(db, a):
         if conflicts:
             raise SystemExit(
                 f"conflicto de reserva: {conflicts[:20]}"
-                + (f" (+{len(conflicts) - 20} mas)"
-                   if len(conflicts) > 20 else ""))
+                + (" (+mas, recortado a 20)"
+                   if len(conflicts) >= 20 else ""))
         for p in patterns:
             db.execute(
                 "INSERT INTO reservations(pattern,owner,created_at,"
@@ -7877,7 +8416,7 @@ def _vigente_count(db, rid, type_):
         " AND e.type=?", (*params, type_)).fetchone()[0]
 
 
-def board_state(db):
+def _board_state_uncached(db):
     """Estado acotado en SQL (514), no solo en la salida: tasks/
     agents/reservations con LIMIT + conteo total, decisions/
     blockers cola vigente por anti-join con LIMIT, preguntas
@@ -7999,6 +8538,10 @@ def board_state(db):
                    "reservations": reservations_total},
     }
 
+def board_state(db):
+    return _view_cached(db, "board_state", lambda: _board_state_uncached(db))
+
+
 BUCKET_ORDER = {"hacer-ya": 0, "hacer ya": 0, "planificar": 1,
                 "vigilar": 2, "no-hacer": 3, "no hacer": 3}
 
@@ -8007,7 +8550,7 @@ def _event_view(e):
     return _public_event(e)
 
 
-def findings_view(db):
+def _findings_view_uncached(db, light=False):
     confirmed, uncertain, rejected, pending = [], [], [], []
     run = current_run(db)
     rid = run["run_id"] if run else None
@@ -8019,8 +8562,10 @@ def findings_view(db):
               " AND (s.run_id=? OR s.run_id IS NULL)") + ")")
     run_cond = "e.run_id=?" if rid else "e.run_id IS NULL"
     params = ((rid, rid) if rid else ())
+    _cols = (",".join("e." + c for c in _EVENT_LIGHT_COLS.split(","))
+             if light else "e.*")
     for e in db.execute(
-            f"SELECT e.* FROM events e WHERE {run_cond}"
+            f"SELECT {_cols} FROM events e WHERE {run_cond}"
             f" AND e.type='finding'"
             f" AND (e.status='rejected' OR NOT {sup})"
             " ORDER BY e.seq", params):
@@ -8047,9 +8592,14 @@ def findings_view(db):
     return {"confirmed": confirmed, "uncertain": uncertain,
             "rejected": rejected, "pending": pending}
 
+def findings_view(db, light=False):
+    return _view_cached(db, ("findings_view", light),
+                        lambda: _findings_view_uncached(db, light))
 
-def audit_view(db):
-    fv = findings_view(db)
+
+
+def _audit_view_uncached(db, light=False):
+    fv = findings_view(db, light=light)
     total = sum(len(fv[k]) for k in fv)
     decided = len(fv["confirmed"]) + len(fv["rejected"])
     by_severity, by_bucket = {}, {}
@@ -8058,7 +8608,7 @@ def audit_view(db):
         by_severity[sev] = by_severity.get(sev, 0) + 1
         bucket = d["meta"].get("bucket") or "sin-cubo"
         by_bucket[bucket] = by_bucket.get(bucket, 0) + 1
-    retests = [dict(e) for e in _vigente_events(db, "test-result")]
+    retests = [dict(e) for e in _vigente_events(db, "test-result", light=light)]
     return {
         "pipeline": {"brutos": total, "pending": len(fv["pending"]),
                      "uncertain": len(fv["uncertain"]),
@@ -8075,6 +8625,11 @@ def audit_view(db):
         "retests": len(retests),
         "findings": fv,
     }
+
+def audit_view(db, light=False):
+    return _view_cached(db, ("audit_view", light),
+                        lambda: _audit_view_uncached(db, light))
+
 
 
 # Lo sustantivo de protocol/security-scope es TODA su meta salvo
@@ -8105,8 +8660,13 @@ def _pre_registered(db, vigente, type_):
     trabajo, lo conserva."""
     run = current_run(db)
     target_mode = _PREREG_TARGET_MODE.get(type_)
+    # 675: columnas ligeras (seq/type/meta), no SELECT * del run.
+    _rid = run["run_id"] if run else None
     work_seqs = []
-    for e in _current_events(db):
+    for e in db.execute(
+            "SELECT seq,type,meta FROM events WHERE run_id IS ?"
+            .replace("run_id IS ?", "run_id=?" if _rid else "run_id IS NULL"),
+            (_rid,) if _rid else ()):
         if e["type"] == type_:
             continue
         if e["type"] == "mode-change" and target_mode:
@@ -8143,11 +8703,23 @@ def _pre_registered(db, vigente, type_):
     return False
 
 
-def research_view(db):
+def _research_view_uncached(db, light=False):
     superseded = _superseded_seqs(db)
-    vigente_questions = {q["seq"] for q in _vigente_events(db, "question")}
+    question_rows = _vigente_events(db, "question", light=light)
+    vigente_questions = {q["seq"] for q in question_rows}
+    # 675: respuestas en lote (antes una consulta por pregunta:
+    # 10k preguntas = 10k SELECT) con columnas ligeras.
+    answers_by_q = {}
+    if question_rows:
+        for r in db.execute(
+                "SELECT seq,reply_to,author,summary,supersedes"
+                " FROM events WHERE type='note'"
+                " AND status<>'rejected' AND reply_to IN"
+                " (SELECT seq FROM events WHERE type='question')"):
+            if r["reply_to"] in vigente_questions:
+                answers_by_q.setdefault(r["reply_to"], []).append(r)
     questions = []
-    for q in _vigente_events(db, "question"):
+    for q in question_rows:
         d = _event_view(q)
         chain_authors = _chain_authors(db, q)
         # Responde una nota vigente con texto real de alguien que no
@@ -8157,23 +8729,23 @@ def research_view(db):
             and not _authors_overlap(_chain_authors(db, r),
                                      chain_authors)
             and _clean_text(r["summary"], 2)
-            for r in db.execute(
-                "SELECT * FROM events WHERE reply_to=? AND type='note'"
-                " AND status<>'rejected'", (q["seq"],)))
+            for r in answers_by_q.get(q["seq"], ()))
         questions.append(d)
+    sources_by_claim = {}
+    for src in db.execute(
+            "SELECT seq,reply_to,meta FROM events WHERE type='source'"
+            " AND status<>'rejected' ORDER BY seq"):
+        if src["seq"] not in superseded:
+            sources_by_claim.setdefault(src["reply_to"], []).append(src)
     claims = []
-    for c in _current_events(db, "type='claim'"):
+    for c in _current_events(db, "type='claim'", light=light):
         if c["seq"] in superseded and c["status"] != "rejected":
             continue
         d = _event_view(c)
         # Raices independientes por union-find: misma URL normalizada
         # (scheme/www/utm) o mismo grupo sin separadores = una raiz.
         src_rows = []
-        for src in db.execute(
-                "SELECT * FROM events WHERE type='source' AND reply_to=?"
-                " AND status<>'rejected' ORDER BY seq", (c["seq"],)):
-            if src["seq"] in superseded:
-                continue
+        for src in sources_by_claim.get(c["seq"], ()):
             m = meta_of(src)
             src_rows.append((norm_url(m.get("url")),
                              _norm_group(m.get("independence_group")),
@@ -8211,7 +8783,7 @@ def research_view(db):
     by_state = {}
     for c in claims:
         by_state[c["state"]] = by_state.get(c["state"], 0) + 1
-    protocols = [_event_view(e) for e in _vigente_events(db, "protocol")]
+    protocols = [_event_view(e) for e in _vigente_events(db, "protocol", light=light)]
     # Pre-registrado: la version sustantiva vigente ya existia antes
     # del primer trabajo HISTORICO (incluida exploracion previa con
     # hypothesis/experiment/note). Enmienda tras el trabajo que
@@ -8230,19 +8802,28 @@ def research_view(db):
             "protocols": protocols, "protocol": bool(protocols),
             "protocol_pre_registered": pre}
 
+def research_view(db, light=False):
+    return _view_cached(db, ("research_view", light),
+                        lambda: _research_view_uncached(db, light))
+
+
 
 def _superseded_seqs(db):
-    run = current_run(db)
-    return _superseded_by_vigente(db, run["run_id"] if run else None)
+    def compute():
+        run = current_run(db)
+        return _superseded_by_vigente(
+            db, run["run_id"] if run else None)
+    hit = _view_cached(db, "superseded_seqs", compute)
+    return set(hit) if isinstance(hit, (set, frozenset)) else hit
 
 
-def campaign_view(db):
+def _campaign_view_uncached(db, light=False):
     """Registro maestro: estado vigente por URL normalizada. Warning
     solo lo resuelve un placement posterior de la misma URL en otro
     estado (reject/supersedes ajeno ya no pueden)."""
     superseded = _superseded_seqs(db)
     latest, published_urls = {}, set()
-    for e in _current_events(db, "type='placement' AND status<>'rejected'"):
+    for e in _current_events(db, "type='placement' AND status<>'rejected'", light=light):
         d = _event_view(e)
         url = norm_url(d["meta"].get("url"), strict=True)
         if not url:
@@ -8279,7 +8860,7 @@ def campaign_view(db):
             without_disclosure.append(d["seq"])
     redemptions, by_wave_red, regressions = [], {}, []
     total = 0
-    for e in _current_events(db, "type='redemption' AND status<>'rejected'"):
+    for e in _current_events(db, "type='redemption' AND status<>'rejected'", light=light):
         if e["seq"] in superseded:
             continue
         d = _event_view(e)
@@ -8324,15 +8905,20 @@ def campaign_view(db):
             "redemptions_by_wave": by_wave_red,
             "count_regressions": regressions}
 
+def campaign_view(db, light=False):
+    return _view_cached(db, ("campaign_view", light),
+                        lambda: _campaign_view_uncached(db, light))
 
-def security_view(db):
+
+
+def _security_view_uncached(db, light=False):
     """Alcance previo, PoC independiente y divulgacion que cubre
     cada confirmado despues de su verdict/PoC (una generica previa
     no cubre confirmados posteriores). No-finding exige cobertura
     declarada en disclosure o informe final."""
-    scopes = [_event_view(e) for e in _vigente_events(db, "security-scope")]
-    fv = findings_view(db)
-    pocs = [_event_view(e) for e in _vigente_events(db, "poc")]
+    scopes = [_event_view(e) for e in _vigente_events(db, "security-scope", light=light)]
+    fv = findings_view(db, light=light)
+    pocs = [_event_view(e) for e in _vigente_events(db, "poc", light=light)]
     confirmed = fv["confirmed"]
     poc_ok, poc_missing, poc_seq = [], [], {}
     for f in confirmed:
@@ -8356,7 +8942,7 @@ def security_view(db):
             poc_seq[f["seq"]] = ok[-1]["seq"]
         else:
             poc_missing.append(f["seq"])
-    disclosures = [_event_view(e) for e in _vigente_events(db, "disclosure")]
+    disclosures = [_event_view(e) for e in _vigente_events(db, "disclosure", light=light)]
     # Cobertura por confirmado: disclosure done posterior al PoC (o
     # al verdict) que lo enlaza (reply_to/findings) o, sin enlace,
     # posterior a TODOS los confirmados que pretende cubrir.
@@ -8419,11 +9005,16 @@ def security_view(db):
                             for d in disclosures
                             if d["meta"].get("cve")})}
 
+def security_view(db, light=False):
+    return _view_cached(db, ("security_view", light),
+                        lambda: _security_view_uncached(db, light))
 
-def attempts_view(db):
+
+
+def _attempts_view_uncached(db, light=False):
     measurements = [_event_view(e)
-                    for e in _vigente_events(db, "measurement")]
-    attempts = [_event_view(e) for e in _vigente_events(db, "attempt")]
+                    for e in _vigente_events(db, "measurement", light=light)]
+    attempts = [_event_view(e) for e in _vigente_events(db, "attempt", light=light)]
     deltas = []
     metrics = sorted({m["meta"].get("metric") for m in measurements},
                      key=str)
@@ -8458,10 +9049,15 @@ def attempts_view(db):
     return {"measurements": measurements, "attempts": attempts,
             "deltas": deltas}
 
+def attempts_view(db, light=False):
+    return _view_cached(db, ("attempts_view", light),
+                        lambda: _attempts_view_uncached(db, light))
 
-def zones_view(db):
+
+
+def _zones_view_uncached(db, light=False):
     latest = {}
-    for e in _vigente_events(db, "parity-result"):
+    for e in _vigente_events(db, "parity-result", light=light):
         d = _event_view(e)
         latest[d["meta"].get("zone")] = d
     zones = []
@@ -8476,8 +9072,13 @@ def zones_view(db):
             "migrated": sum(1 for z in zones if z["migrated"]),
             "total": len(zones)}
 
+def zones_view(db, light=False):
+    return _view_cached(db, ("zones_view", light),
+                        lambda: _zones_view_uncached(db, light))
 
-def cmd_snapshot(db, a):
+
+
+def _cmd_snapshot_uncached(db, a):
     views = {}
     if a.findings:
         views["findings"] = findings_view(db)
@@ -8685,6 +9286,11 @@ def cmd_snapshot(db, a):
                 lines.append(f"- {name}: {n} avisos {seqs}")
     _emit("\n".join(_render_text(l) for l in lines))
 
+def cmd_snapshot(db, a):
+    with _cached_views(db):
+        return _cmd_snapshot_uncached(db, a)
+
+
 
 def _memory_tail(path, cap_chars=4000):
     """Cola acotada de memoria sin cuelgues: O_NONBLOCK + fstat de
@@ -8726,7 +9332,6 @@ def cmd_context(db, a):
     topics = jlist(agent_row["topics"])
     files = jlist(agent_row["files"]) + (jlist(task["files"])
                                           if task else [])
-    superseded = _superseded_seqs(db)
     ns_key = norm_topic(a.namespace) if a.namespace else ""
     since = 0
     if a.delta:
@@ -8734,18 +9339,104 @@ def cmd_context(db, a):
             "SELECT last_seen_seq FROM agent_seen WHERE agent=?"
             " AND namespace=?", (agent, ns_key)).fetchone()
         since = row[0] if row else 0
-    delivered_seqs = {r[0] for r in db.execute(
-        "SELECT event_seq FROM deliveries WHERE recipient=?", (agent,))}
     order = "ASC" if a.delta else "DESC"
-    q = ("SELECT * FROM events WHERE run_id=? AND seq>?"
-         " AND status<>'rejected'"
-         " AND (namespace IS NULL OR namespace='' OR namespace=?)"
-         f" ORDER BY seq {order}")
-    relevant, truncated, last_scanned = [], False, since
-    for e in db.execute(q, (rid, since, ns_key)):
-        last_scanned = max(last_scanned, e["seq"])
-        if e["seq"] in superseded:
-            continue
+    # 677: candidatos en SQL con columnas ligeras. Antes: SELECT *
+    # de 60k eventos (detail entero) + delivered_seqs + superados
+    # completos para devolver 20 o ninguno (1,01 s CPU sin match).
+    # Prefiltro sano (superconjunto): entregado, destinatario
+    # explicito, tarea, decision/interface-change, prefijo literal
+    # de topic/file (el match glob es anclado) o file de evento con
+    # glob (overlap puede casar sin compartir prefijo textual).
+    # Patron sin prefijo literal util: sin prefiltro de ese campo.
+    def _like_prefix(pat):
+        static = re.split(r"[*?\[]", pat, maxsplit=1)[0]
+        cut = len(static)
+        for i, ch in enumerate(static):
+            if not ch.isascii() or ch in '"\\':
+                cut = i
+                break
+        static = static[:cut]
+        if not static:
+            return None
+        esc = (static.replace("\\", "\\\\")
+               .replace("%", "\\%").replace("_", "\\_"))
+        return f'%"{esc}%'
+    clauses = [
+        "EXISTS(SELECT 1 FROM deliveries d WHERE d.event_seq=e.seq"
+        " AND d.recipient=?)",
+        "(e.meta LIKE '%\"recipients\"%' AND json_valid(e.meta)"
+        " AND json_type(e.meta,'$._board.recipients')='array'"
+        " AND EXISTS(SELECT 1 FROM"
+        "  json_each(json_extract(e.meta,'$._board.recipients')) je"
+        "  WHERE je.value=?))",
+        # Broadcast solo si topics/files sin strings utiles
+        # (misma condicion que el chequeo Python con jlist).
+        "(e.type IN ('decision','interface-change')"
+        " AND NOT EXISTS(SELECT 1 FROM json_each("
+        "  CASE WHEN json_valid(e.topics)"
+        "   AND json_type(e.topics)='array' THEN e.topics"
+        "   ELSE '[]' END) je WHERE je.type='text'"
+        "   AND trim(je.value)<>'')"
+        " AND NOT EXISTS(SELECT 1 FROM json_each("
+        "  CASE WHEN json_valid(e.files)"
+        "   AND json_type(e.files)='array' THEN e.files"
+        "   ELSE '[]' END) je WHERE je.type='text'"
+        "   AND trim(je.value)<>''))",
+    ]
+    params = [agent, agent]
+    if task:
+        clauses.append("e.task_id=?")
+        params.append(task["id"])
+    prefilter = True
+    for col, pats in (("topics", topics), ("files", files)):
+        for pat in pats:
+            like = _like_prefix(pat)
+            if like is None:
+                prefilter = False
+                break
+            clauses.append(f"e.{col} LIKE ? ESCAPE '\\'")
+            params.append(like)
+        if not prefilter:
+            break
+    if prefilter and files:
+        clauses.append(
+            "(e.files LIKE '%*%' OR e.files LIKE '%?%'"
+            " OR e.files LIKE '%[%' ESCAPE '\\')")
+    candidate = (" AND (" + " OR ".join(clauses) + ")") \
+        if prefilter else ""
+    if not prefilter:
+        params = []
+    # Explicito ajeno o no-lista: fuera en SQL (fail-closed igual
+    # que el chequeo Python de abajo, que se conserva).
+    explicit_guard = (
+        " AND NOT (e.meta LIKE '%\"recipients\"%'"
+        "  AND json_valid(e.meta) AND"
+        "  COALESCE(json_type(e.meta,'$._board.recipients'),'') IN"
+        "  ('text','integer','real','true','false','object'))"
+        " AND NOT (e.meta LIKE '%\"recipients\"%'"
+        "  AND json_valid(e.meta)"
+        "  AND json_type(e.meta,'$._board.recipients')='array'"
+        "  AND NOT EXISTS(SELECT 1 FROM deliveries d"
+        "   WHERE d.event_seq=e.seq AND d.recipient=?)"
+        "  AND NOT EXISTS(SELECT 1 FROM"
+        "   json_each(json_extract(e.meta,'$._board.recipients')) je"
+        "   WHERE je.value=?))")
+    q = ("SELECT e.seq,e.namespace,e.meta,e.topics,e.files,"
+         "e.task_id,e.type,"
+         " EXISTS(SELECT 1 FROM deliveries d"
+         "  WHERE d.event_seq=e.seq AND d.recipient=?) AS delivered"
+         " FROM events e WHERE e.run_id=? AND e.seq>?"
+         " AND e.status<>'rejected'"
+         " AND (e.namespace IS NULL OR e.namespace=''"
+         "      OR e.namespace=?)"
+         " AND NOT EXISTS(SELECT 1 FROM events s"
+         "  WHERE s.supersedes=e.seq AND s.status<>'rejected'"
+         "  AND (s.run_id=? OR s.run_id IS NULL))"
+         + explicit_guard + candidate +
+         f" ORDER BY e.seq {order}")
+    qparams = [agent, rid, since, ns_key, rid, agent, agent, *params]
+    relevant, truncated = [], False
+    for e in db.execute(q, qparams):
         e_ns = norm_topic(e["namespace"] or "")
         if ns_key:
             if e_ns not in ("", ns_key):
@@ -8758,9 +9449,9 @@ def cmd_context(db, a):
         if explicit is not None:
             if not isinstance(explicit, list):
                 continue  # fail-closed: no substring sobre string
-            if agent not in explicit and e["seq"] not in delivered_seqs:
+            if agent not in explicit and not e["delivered"]:
                 continue
-        elif e["seq"] not in delivered_seqs and not (
+        elif not e["delivered"] and not (
                 match_any(topics, jlist(e["topics"]), "topic")
                 or any(_overlap(p, f) if _has_glob(f)
                        else pattern_match(p, f)
@@ -8773,9 +9464,23 @@ def cmd_context(db, a):
         if len(relevant) >= 20:
             truncated = True
             break
-        relevant.append(dict(e))
+        relevant.append(e["seq"])
     if not a.delta:
         relevant.reverse()
+    last_scanned = since
+    if a.delta and not truncated:
+        row = db.execute(
+            "SELECT COALESCE(MAX(seq),?) FROM events"
+            " WHERE run_id=? AND seq>? AND status<>'rejected'"
+            " AND (namespace IS NULL OR namespace=''"
+            "      OR namespace=?)",
+            (since, rid, since, ns_key)).fetchone()
+        last_scanned = row[0] if row else since
+    if relevant:
+        marks = ",".join("?" * len(relevant))
+        full = {r["seq"]: dict(r) for r in db.execute(
+            f"SELECT * FROM events WHERE seq IN ({marks})", relevant)}
+        relevant = [full[seq] for seq in relevant if seq in full]
     inbox_total = db.execute(
         "SELECT COUNT(*) FROM deliveries d JOIN events e"
         " ON e.seq=d.event_seq WHERE d.recipient=?"
@@ -8995,20 +9700,30 @@ def stuck_actions(db):
             actions.append({"action": "stuck-no-heartbeat",
                             "task": t["id"], "agent": t["owner"],
                             "heartbeat_at": t["heartbeat_at"]})
-    for r in db.execute(
-            "SELECT e.author, COUNT(*) c FROM events e"
-            " WHERE e.run_id=? AND EXISTS (SELECT 1 FROM tasks t"
-            "  WHERE t.owner=e.author AND t.run_id=e.run_id"
-            "  AND t.status='running')"
-            " AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.owner=e.author"
-            "  AND t.run_id=e.run_id AND t.status IN ('done','review'))"
-            " GROUP BY e.author HAVING c>=20 ORDER BY e.author", (rid,)):
-        actions.append({"action": "stuck-many-events", "agent": r["author"],
-                        "events": r["c"]})
+    # 674: duenos en conjuntos + conteo por autor con indice
+    # (run_id,author). La subconsulta correlada escaneaba las 1250
+    # tareas running por cada uno de 60k eventos: 32,5 s CPU.
+    running_owners = {r[0] for r in db.execute(
+        "SELECT DISTINCT owner FROM tasks WHERE run_id=?"
+        " AND status='running' AND owner IS NOT NULL", (rid,))}
+    closed_owners = {r[0] for r in db.execute(
+        "SELECT DISTINCT owner FROM tasks WHERE run_id=?"
+        " AND status IN ('done','review') AND owner IS NOT NULL",
+        (rid,))}
+    stuck_owners = running_owners - closed_owners
+    if stuck_owners:
+        for r in db.execute(
+                "SELECT author, COUNT(*) c FROM events"
+                " WHERE run_id=? GROUP BY author"
+                " HAVING c>=20 ORDER BY author", (rid,)):
+            if r["author"] in stuck_owners:
+                actions.append({"action": "stuck-many-events",
+                                "agent": r["author"],
+                                "events": r["c"]})
     return actions
 
 
-def cmd_next_actions(db, a):
+def _cmd_next_actions_uncached(db, a):
     # 513: salida acotada por tipo de accion con conteos totales;
     # las consultas caras (finding/ack/reservas) tambien con
     # LIMIT+COUNT en SQL, no generar 10k acciones para recortar.
@@ -9027,7 +9742,7 @@ def cmd_next_actions(db, a):
     has_campaign = db.execute(
         "SELECT 1 FROM events WHERE run_id=? AND type IN"
         " ('placement','redemption') LIMIT 1", (rid,)).fetchone()
-    cv = campaign_view(db) if has_campaign else {
+    cv = campaign_view(db, light=True) if has_campaign else {
         "placements": [], "count_regressions": []}
     for p in cv["placements"]:
         if p["warning"]:
@@ -9058,14 +9773,14 @@ def cmd_next_actions(db, a):
                                   " con disclosure al publicar"})
     rv = None
     if run and run["mode"] == "investigar" and run["level"] == "profundo":
-        rv = research_view(db)
+        rv = research_view(db, light=True)
     if rv is not None and not rv["protocol_pre_registered"]:
         actions.append({"action": "protocol-pendiente",
                         "detail": "investigar profundo sin protocolo"
                                   " completo pre-registrado antes de"
                                   " claim/source"})
     if run and run["mode"] == "seguridad":
-        sv = security_view(db)
+        sv = security_view(db, light=True)
         if not sv["scope"]:
             actions.append({"action": "seguridad-sin-alcance",
                             "detail": "sin security-scope (target/version/"
@@ -9175,7 +9890,7 @@ def cmd_next_actions(db, a):
     if rv is None and db.execute(
             "SELECT 1 FROM events WHERE run_id=? AND type='claim'"
             " LIMIT 1", (rid,)).fetchone():
-        rv = research_view(db)
+        rv = research_view(db, light=True)
     for c in (rv or {"claims": []})["claims"]:
         if c["state"] not in ("rejected",) and \
                 c["independent_sources"] < 2:
@@ -9196,7 +9911,7 @@ def cmd_next_actions(db, a):
         if "baseline" in ph and "after" not in ph:
             actions.append({"action": "measurement-sin-after",
                             "metric": metric})
-    for z in zones_view(db)["zones"]:
+    for z in zones_view(db, light=True)["zones"]:
         if not z["migrated"]:
             actions.append({"action": "parity-viejo-restante",
                             "zone": z["zone"], "green": z["green"],
@@ -9338,6 +10053,11 @@ def cmd_next_actions(db, a):
     truncated = {k: v - cap for k, v in counts.items() if v > cap}
     out({"actions": capped, "action_counts": counts,
          "truncated": truncated})
+
+def cmd_next_actions(db, a):
+    with _cached_views(db):
+        return _cmd_next_actions_uncached(db, a)
+
 
 
 def cmd_cost(db, a):
@@ -9547,7 +10267,7 @@ def cmd_cost(db, a):
 
 
 
-def cmd_report(db, a):
+def _cmd_report_uncached(db, a):
     st = board_state(db)
     run = st["run"] or {}
     rid = run.get("run_id")
@@ -9571,7 +10291,7 @@ def cmd_report(db, a):
         "SELECT seq FROM events WHERE run_id=? AND type IN"
         " ('discovery','finding')"
         " AND severity IN ('important','critical')", (rid,))}
-    fv = findings_view(db)
+    fv = findings_view(db, light=True)
     for d in fv["confirmed"]:
         if d["meta"].get("final_severity") in ("alta", "critica"):
             important_seqs.add(d["seq"])
@@ -9626,7 +10346,7 @@ def cmd_report(db, a):
     done_n = sum(1 for t in st["tasks"] if t["status"] == "done")
     decided = len(fv["confirmed"]) + len(fv["rejected"])
     total_findings = sum(len(fv[k]) for k in fv)
-    rv = research_view(db)
+    rv = research_view(db, light=True)
     claims_ok = sum(1 for c in rv["claims"]
                     if c["independent_sources"] >= 2)
     n_events = db.execute(
@@ -9670,7 +10390,25 @@ def cmd_report(db, a):
                         "coverage": fm.get("coverage")
                         or _final_report_coverage(db),
                         "ts": fr["ts"]}
-    cv = campaign_view(db)
+    cv = campaign_view(db, light=True)
+    # 675: conteos por agente en 2 GROUP BY (antes 3 consultas por
+    # agente sin indice de autor: 64 ms x 201 = 12,9 s CPU).
+    _ev_by_author = {r["author"]: r["c"] for r in db.execute(
+        "SELECT author, COUNT(*) c FROM events WHERE run_id=?"
+        " GROUP BY author", (rid,))}
+    _del_by_recipient = {
+        r["recipient"]: (r["total"], r["acked"] or 0)
+        for r in db.execute(
+            "SELECT d.recipient, COUNT(*) total,"
+            " SUM(d.ack_at IS NOT NULL) acked FROM deliveries d"
+            " JOIN events e ON e.seq=d.event_seq WHERE e.run_id=?"
+            " GROUP BY d.recipient", (rid,))}
+    agents_report = {
+        r["name"]: {
+            "events": _ev_by_author.get(r["name"], 0),
+            "acks": _del_by_recipient.get(r["name"], (0, 0))[1],
+            "deliveries": _del_by_recipient.get(r["name"], (0, 0))[0],
+        } for r in st["agents"]}
     out({
         "mode": run.get("mode"), "level": run.get("level"),
         "run_id": run.get("run_id"),
@@ -9726,7 +10464,7 @@ def cmd_report(db, a):
                                   if decided else None),
             "verdict_coverage": (round(decided / total_findings, 3)
                                  if total_findings else None)},
-        "audit_pipeline": {k: v for k, v in audit_view(db).items()
+        "audit_pipeline": {k: v for k, v in audit_view(db, light=True).items()
                            if k != "findings"},
         "research_coverage": {
             "questions_answered": rv["questions_answered"],
@@ -9740,7 +10478,7 @@ def cmd_report(db, a):
                          if rv["claims"] else None),
             "protocol": rv["protocol"],
             "protocols": len(rv["protocols"])},
-        "security": {k: security_view(db)[k] for k in
+        "security": {k: security_view(db, light=True)[k] for k in
                      ("scope", "confirmed", "poc_ok", "poc_missing",
                       "disclosure_status", "disclosure_done", "cves")},
         "campaign": {
@@ -9785,22 +10523,13 @@ def cmd_report(db, a):
         } if cost_known else None),
         "close_history": json.loads(run.get("close_history") or "[]")
         if run else [],
-        "agents": {
-            r["name"]: {
-                "events": db.execute(
-                    "SELECT COUNT(*) c FROM events WHERE author=?"
-                    " AND run_id=?", (r["name"], rid)).fetchone()["c"],
-                "acks": db.execute(
-                    "SELECT COUNT(*) c FROM deliveries d JOIN events e"
-                    " ON e.seq=d.event_seq WHERE d.recipient=?"
-                    " AND d.ack_at IS NOT NULL AND e.run_id=?",
-                    (r["name"], rid)).fetchone()["c"],
-                "deliveries": db.execute(
-                    "SELECT COUNT(*) c FROM deliveries d JOIN events e"
-                    " ON e.seq=d.event_seq WHERE d.recipient=?"
-                    " AND e.run_id=?", (r["name"], rid)).fetchone()["c"],
-            } for r in st["agents"]},
+        "agents": agents_report,
     })
+
+def cmd_report(db, a):
+    with _cached_views(db):
+        return _cmd_report_uncached(db, a)
+
 
 
 def _integrity(db):
@@ -10342,7 +11071,7 @@ class _Parser(argparse.ArgumentParser):
             super()._print_message(message, file)
 
 
-def build_parser():
+def _build_parser_uncached():
     p = _Parser(description=__doc__)
     p.add_argument("--db", required=True)
     sub = p.add_subparsers(dest="cmd", required=True,
@@ -10469,6 +11198,7 @@ def build_parser():
 
     s = sub.add_parser("inbox"); s.add_argument("agent")
     s.add_argument("--digest", action="store_true")
+    s.add_argument("--limit", type=int, default=None)
     s.add_argument("--agent-token", default=None)
     s.set_defaults(fn=cmd_inbox)
 
@@ -10567,6 +11297,28 @@ def build_parser():
     s.set_defaults(fn=cmd_serve)
     return p
 
+_PARSER = None
+_PARSER_LOCK = threading.RLock()
+
+
+def build_parser():
+    """676: parser cacheado (construirlo costaba ~7,6 ms CPU por
+    comando en proceso; enjambre ya lo cacheaba en su copia).
+    parse_args va bajo lock en _parse_args: argparse no promete
+    seguridad entre hilos y serve ya serializa comandos."""
+    global _PARSER
+    if _PARSER is None:
+        with _PARSER_LOCK:
+            if _PARSER is None:
+                _PARSER = _build_parser_uncached()
+    return _PARSER
+
+
+def _parse_args(argv):
+    with _PARSER_LOCK:
+        return build_parser().parse_args(argv)
+
+
 
 BLOCKED_NESTED = {"serve", "batch", "watch", "wait", "remember",
                   "backup", "restore"}
@@ -10620,7 +11372,7 @@ def run_argv(argv, default_db=None):
     buf = io.StringIO()
     _OUT_TLS.stream = buf
     try:
-        a = build_parser().parse_args(argv)
+        a = _parse_args(argv)
         if a.cmd == "restore":
             # Restore no abre el destino con connect estricto: su
             # trabajo es justamente reemplazar un destino ausente/
@@ -11014,7 +11766,7 @@ def main():
         break
     if cmd in STREAMING_CMDS:
         try:
-            a = build_parser().parse_args(argv)
+            a = _parse_args(argv)
             db = connect(a.db, allow_create=False)
             try:
                 a.fn(db, a)

@@ -255,7 +255,12 @@ class LegadoIntegrityTest(H):
         leg = os.path.join(self.dir, "leg.db")
         shutil.copyfile(bak, leg)
         con = sqlite3.connect(leg)
-        con.execute("DROP INDEX idx_tasks_owner")
+        # Legado uv1: sin columna owner ni indices sobre ella
+        # (incluidos los de rendimiento e08).
+        for (idx,) in con.execute(
+                "SELECT name FROM sqlite_master WHERE type='index'"
+                " AND tbl_name='tasks' AND sql LIKE '%owner%'").fetchall():
+            con.execute(f"DROP INDEX {idx}")
         con.execute("ALTER TABLE tasks DROP COLUMN owner")
         con.execute("PRAGMA user_version=1")
         con.commit(); con.close()

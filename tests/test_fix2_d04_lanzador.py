@@ -2,7 +2,6 @@
 y cierre solo coordinador. Antes: 0 tests de comando_solo_lectura y
 de las puertas nuevas del lanzador (seq 527)."""
 import copy
-import json
 import os
 import pathlib
 import shutil

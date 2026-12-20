@@ -325,8 +325,12 @@ TOOLS = [
          ["author", "type", "summary"])},
     {"name": "board_inbox",
      "description": "Avisos sin confirmar de un agente (digest=true "
-                    "resume por severidad).",
-     "inputSchema": _schema({"agent": _REQ_STR, "digest": _BOOL}, ["agent"])},
+                    "resume por severidad; limit acota filas, "
+                    "defecto 500, maximo 5000).",
+     "inputSchema": _schema(
+         {"agent": _REQ_STR, "digest": _BOOL,
+          "limit": {"type": "integer", "minimum": 1,
+                    "maximum": 5000}}, ["agent"])},
     {"name": "board_ack",
      "description": "Confirma un aviso con su impacto.",
      "inputSchema": _schema({
@@ -1203,10 +1207,11 @@ def call_tool(db, name, args, inflight=None):
              _req_enum(t, args, "type", EVENT_TYPES),
              _req_str(t, args, "summary", MAX_SUMMARY_CHARS))
     elif t == "board_inbox":
-        _check_args(t, args, ("agent", "digest"))
+        _check_args(t, args, ("agent", "digest", "limit"))
         argv = ["inbox"]
         if _opt_bool(t, args, "digest"):
             argv.append("--digest")
+        _add(argv, "--limit", _opt_int(t, args, "limit", 1, 5000))
         _pos(argv, _req_str(t, args, "agent"))
     elif t == "board_ack":
         _check_args(t, args, ("agent", "seq", "impact"))

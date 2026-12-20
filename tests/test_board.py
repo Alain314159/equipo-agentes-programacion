@@ -39,6 +39,12 @@ class BoardHarness:
                     args += ["--by", owner]
                 if "--lease-token" not in args and token:
                     args += ["--lease-token", token]
+        if args[:1] in (["close"], ("close",)) and "success" in args \
+                and "--report-resultado" not in args:
+            args += ["--report-resultado", "hecho en test",
+                     "--report-evidencia", "tests en verde",
+                     "--report-pendiente", "ninguno",
+                     "--agent", "lider"]
         if args[:1] in (["heartbeat"], ("heartbeat",)) and "--token" not in args:
             for owner, token in self._leases.values():
                 if owner == args[1] and token:
@@ -1359,6 +1365,26 @@ class AckCosteAutomaticoTest(BoardTest):
         self.assertEqual(rep["cost_totals"]["gen_ai.usage.total_tokens"],
                          1250)
         self.assertIsNone(rep["cost_unknown_reason"])
+
+
+class InformeFinalTest(BoardTest):
+    def test_close_success_sin_informe_bloqueado_y_con_informe_ok(self):
+        r = self.board("close", "--outcome", "success",
+                       "--cost-unknown-reason", "sin medidor",
+                       expect_ok=False, inject=False)
+        self.assertIn("sin informe final", r.stderr + r.stdout)
+        out = self.board("close", "--outcome", "success",
+                         "--cost-unknown-reason", "sin medidor",
+                         "--report-resultado", "app construida",
+                         "--report-evidencia", "15 tests y CI en verde",
+                         "--report-pendiente", "ninguno",
+                         "--errors-before", "1", "--errors-after", "0",
+                         "--agent", "lider", inject=False)
+        self.assertEqual(out["outcome"], "success")
+        rep = self.board("report")
+        self.assertEqual(rep["final_report"]["resultado"],
+                         "app construida")
+        self.assertEqual(rep["final_report"]["pendiente"], "ninguno")
 
 
 if __name__ == "__main__":

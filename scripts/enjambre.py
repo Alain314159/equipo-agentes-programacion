@@ -61,7 +61,7 @@ def launch(p,db,out):
  briefs={}
  for a in p["agents"]:
   mine=[t for t in p["tasks"] if t["agent"]==a["name"]]
-  txt=f"# Brief {a['name']}\nObjetivo: {p['objective']}\nPizarra: {db}\n\nAl empezar y antes de entregar: inbox {a['name']}; ack cada important/critical.\nPublica al descubrir, no al terminar.\n"
+  txt=f"# Brief {a['name']}\nObjetivo: {p['objective']}\nPizarra: {db}\n\nAl empezar y antes de entregar: inbox {a['name']}; ack cada important/critical.\nPublica al descubrir, no al terminar.\nAl cerrar, el coordinador deja el informe final EN LA PIZARRA: board close --outcome success --report-resultado '<hecho>' --report-evidencia '<tests/CI>' --report-pendiente '<falta o ninguno>' --agent <coordinador>. Sin informe la pizarra bloquea el success; el mensaje final del agente no sustituye al informe.\n"
   for t in mine: txt+=f"\n## {t['id']}\nDentro: {t['dentro']}\nFuera: {t['fuera']}\nContrato: {t['contrato']}\nEvidencia: {t['evidencia']}\nParada: {t['parada']}\n"
   path=os.path.join(out,a["name"]+".md"); open(path,"w").write(txt); briefs[a["name"]]=path
  return {"db":db,"briefs":briefs,"agents":len(p["agents"]),"tasks":len(p["tasks"])}
@@ -69,6 +69,10 @@ def verify(db):
  na=board(db,"next-actions"); rep=board(db,"report")
  blockers=[]
  if isinstance(na,dict) and na.get("actions"): blockers+=na["actions"]
+ if isinstance(rep,dict):
+  if not rep.get("outcome"): blockers.append({"action":"sin-cierre","detail":"run sin cerrar: falta close con informe final"})
+  elif rep.get("outcome")=="success" and not rep.get("final_report"):
+   blockers.append({"action":"sin-informe-final","detail":"success sin final-report en la pizarra"})
  return {"ok":not blockers,"blockers":blockers,"report":rep}
 if __name__=="__main__":
  ap=argparse.ArgumentParser(); ap.add_argument("cmd",choices=["validate","launch","verify"]); ap.add_argument("plan",nargs="?"); ap.add_argument("--db"); ap.add_argument("--out",default="briefs"); a=ap.parse_args()

@@ -143,7 +143,7 @@ EVENT_TYPES = {"discovery", "blocker", "question", "decision",
                "reproduction", "measurement", "attempt", "parity-result",
                "approval", "approval-request", "incident", "mode-change",
                "integration", "contract", "phase0", "placement",
-               "redemption", "protocol"}
+               "redemption", "protocol", "final-report"}
 SEVERITIES = {"info", "important", "critical"}
 CONFIDENCES = {"suspected", "verified"}
 TASK_STATUSES = {"pending", "running", "blocked", "review", "done", "failed"}
@@ -909,6 +909,8 @@ def validate_event(type_, meta, reply_to):
         if isinstance(code, bool) or not isinstance(code, int):
             raise SystemExit("evento test-result: meta.exit_code entero obligatorio")
         _valid_sha(meta, type_)
+    elif type_ == "final-report":
+        _req_str(meta, type_, "resultado", "evidencia", "pendiente")
     elif type_ == "phase0":
         _req_str(meta, type_, "scope", "decision")
         _req_list(meta, type_, "options", minimum=2)
@@ -1273,6 +1275,9 @@ def cmd_close(db, a):
         if val is not None and val < 0:
             raise SystemExit(f"--{name} no puede ser negativo")
     criteria = success_criteria(db, run, a.errors_after)
+    rep = [getattr(a, "report_resultado", "") or "",
+           getattr(a, "report_evidencia", "") or "",
+           getattr(a, "report_pendiente", "") or ""]
     # Coste capturado en el propio cierre: sin paso manual aparte.
     in_tok = getattr(a, "input_tokens", None)
     out_tok = getattr(a, "output_tokens", None)
@@ -1294,6 +1299,14 @@ def cmd_close(db, a):
             " ORDER BY d.id")]
         criteria["acks_important"] = not pending
         criteria["coste_registrado_o_motivo"] = has_cost or bool(cost_reason)
+        # Puerta informe: sin reporte final en la pizarra no hay success.
+        # El reporte vive en la pizarra, no en el mensaje final del agente:
+        # aunque el coordinador termine sin responder, el padre lo lee aqui.
+        has_report = db.execute(
+            "SELECT COUNT(*) c FROM events WHERE type='final-report'"
+        ).fetchone()["c"] > 0
+        criteria["informe_final"] = has_report or all(
+            x.strip() for x in rep)
         failed = [k for k, v in criteria.items() if not v]
         if failed:
             extra = ""
@@ -1306,10 +1319,25 @@ def cmd_close(db, a):
                 extra += ("; coste desconocido sin motivo -> close"
                           " --input-tokens/--output-tokens o"
                           " --cost-unknown-reason '<motivo>'")
+            if not criteria["informe_final"]:
+                extra += ("; sin informe final -> close"
+                          " --report-resultado '<que quedo hecho>'"
+                          " --report-evidencia '<tests/CI/enlaces>'"
+                          " --report-pendiente '<lo que falta o ninguno>'"
+                          " --agent <coordinador>")
             raise SystemExit(
                 f"close success bloqueado en modo {run['mode']}: criterios"
                 f" sin cumplir {failed}{extra} (cierra failed/abandoned con"
                 " --reason si no se cumplieron)")
+    if a.outcome == "success" and all(x.strip() for x in rep):
+        author = getattr(a, "agent", None) or "lider"
+        publish(db, author, "final-report",
+                "Informe final: " + rep[0].strip()[:200],
+                severity="info", confidence="verified",
+                detail=rep[0].strip(), evidence=rep[1].strip(),
+                meta={"resultado": rep[0].strip(),
+                      "evidencia": rep[1].strip(),
+                      "pendiente": rep[2].strip()})
     with write_txn(db):
         if in_tok is not None or out_tok is not None or usd is not None:
             agent = getattr(a, "agent", None)
@@ -2934,6 +2962,16 @@ def cmd_report(db, a):
         "SELECT COALESCE(MAX(c),0) mx, COALESCE(AVG(c),0) av FROM"
         " (SELECT COUNT(*) c FROM deliveries GROUP BY event_seq)").fetchone()
     criteria = success_criteria(db, current_run(db)) if run else {}
+    fr = db.execute(
+        "SELECT seq,author,summary,detail,evidence,meta,ts FROM events"
+        " WHERE type='final-report' ORDER BY seq DESC LIMIT 1").fetchone()
+    final_report = None
+    if fr:
+        fm = meta_of(fr)
+        final_report = {"seq": fr["seq"], "author": fr["author"],
+                        "resultado": fm.get("resultado") or fr["detail"],
+                        "evidencia": fm.get("evidencia") or fr["evidence"],
+                        "pendiente": fm.get("pendiente"), "ts": fr["ts"]}
     cv = campaign_view(db)
     out({
         "mode": run.get("mode"), "level": run.get("level"),
@@ -2941,6 +2979,7 @@ def cmd_report(db, a):
         "outcome": run.get("outcome"),
         "outcome_reason": run.get("outcome_reason"),
         "success_criteria": criteria,
+        "final_report": final_report,
         "errors_before": run.get("errors_before"),
         "errors_after": run.get("errors_after"),
         "wall_seconds": wall,
@@ -3173,6 +3212,9 @@ def build_parser():
     s.add_argument("--cost-usd", type=float, default=None)
     s.add_argument("--provider", default="claude")
     s.add_argument("--agent", default=None)
+    s.add_argument("--report-resultado", default="")
+    s.add_argument("--report-evidencia", default="")
+    s.add_argument("--report-pendiente", default="")
     s.set_defaults(fn=cmd_close)
 
     s = sub.add_parser("agent"); s.add_argument("name")

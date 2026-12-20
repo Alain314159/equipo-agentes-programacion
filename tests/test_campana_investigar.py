@@ -23,6 +23,12 @@ class Harness(unittest.TestCase):
         self.db = os.path.join(self.dir, "board.db")
 
     def board(self, *args, expect_ok=True):
+        if args[:1] == ("close",) and "success" in args \
+                and "--report-resultado" not in args:
+            args = args + ("--report-resultado", "hecho en test",
+                           "--report-evidencia", "tests en verde",
+                           "--report-pendiente", "ninguno",
+                           "--agent", "lider")
         r = subprocess.run([sys.executable, BOARD, "--db", self.db, *args],
                            capture_output=True, text=True)
         if expect_ok and r.returncode != 0:

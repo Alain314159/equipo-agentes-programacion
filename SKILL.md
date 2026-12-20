@@ -26,6 +26,16 @@ codigo: ningun important/critical sin ack y coste registrado
 (`close --input-tokens N --output-tokens N` lo captura en el propio
 cierre, o `cost` durante el trabajo) o desconocido explicito con
 `--cost-unknown-reason '<motivo>'`. Sin registro no hay metrica.
+**Informe final en la pizarra, no en el mensaje del agente** (fallo real
+2026-12-19: coordinadores terminaron sin dar reporte dos veces): el
+cierre success exige ademas `--report-resultado '<hecho>'
+--report-evidencia '<tests/CI/enlaces>' --report-pendiente '<falta o
+ninguno>' --agent <coordinador>`; la pizarra lo guarda como evento
+`final-report` y lo expone en `B report` (`final_report`). Si un agente
+termina sin responder, el padre lee el informe de la pizarra; si no hay
+informe ni cierre, el trabajo NO esta terminado: se reanuda o se relanza
+solo el cierre, nunca se da por bueno ni se repite el trabajo. El brief
+de cada agente y `enjambre.py verify` ya lo fuerzan en codigo.
 
 ## Enrutado: funcion de decision modo + nivel
 

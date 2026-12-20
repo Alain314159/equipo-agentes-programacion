@@ -47,7 +47,7 @@ SERVER_INFO = {"name": "equipo-programacion-board", "version": "2.0.0"}
 
 EVENT_TYPES = ["approval", "approval-request", "attempt", "blocker",
                "claim", "decision", "delivery", "discovery", "experiment",
-               "finding", "hypothesis", "incident", "interface-change",
+               "final-report", "finding", "hypothesis", "incident", "interface-change",
                "measurement", "mode-change", "note", "parity-result",
                "placement", "protocol", "question", "redemption",
                "reproduction", "source", "test-result"]
@@ -231,6 +231,8 @@ TOOLS = [
                      "enum": ["success", "failed", "dissolved",
                               "abandoned"]},
          "reason": _STR, "cost_unknown_reason": _STR,
+         "report_resultado": _STR, "report_evidencia": _STR,
+         "report_pendiente": _STR, "agent": _STR,
          "input_tokens": {"type": "integer"},
          "output_tokens": {"type": "integer"}}, ["outcome"])},
 ]
@@ -612,7 +614,9 @@ def call_tool(db, name, args):
     elif t == "board_close":
         _check_args(t, args, ("outcome", "reason",
                               "cost_unknown_reason", "input_tokens",
-                              "output_tokens"))
+                              "output_tokens", "report_resultado",
+                              "report_evidencia", "report_pendiente",
+                              "agent"))
         argv = ["close", "--outcome",
                 _opt_enum(t, args, "outcome",
                           ("success", "failed", "dissolved",
@@ -621,6 +625,11 @@ def call_tool(db, name, args):
         _add(argv, "--reason", _opt_str(t, args, "reason"))
         _add(argv, "--cost-unknown-reason",
              _opt_str(t, args, "cost_unknown_reason"))
+        for key, flag in (("report_resultado", "--report-resultado"),
+                          ("report_evidencia", "--report-evidencia"),
+                          ("report_pendiente", "--report-pendiente"),
+                          ("agent", "--agent")):
+            _add(argv, flag, _opt_str(t, args, key))
         for key, flag in (("input_tokens", "--input-tokens"),
                           ("output_tokens", "--output-tokens")):
             if args.get(key) is not None:

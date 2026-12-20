@@ -895,7 +895,7 @@ class CorpusCruzadoRonda3Test(unittest.TestCase):
          "z" * 12),
         ("password = ''.join(['zzzzzz','zzzzzz'])", "z" * 12),
         ("password = f'" + "z" * 12 + "{x}'", "z" * 12),
-        ("a" * 64, "a" * 64),
+        ('signing = "' + "a" * 64 + '"', "a" * 64),
         # Ronda 5 (seq 507-522): casos y03 + variantes
         # propias por clase (fallback/kwarg/colecciones/
         # XML/code/minusculas/CLI/concat/PII/Digest/SSH).
@@ -1103,7 +1103,7 @@ class CorpusCruzadoRonda3Test(unittest.TestCase):
         ('123456789:AAEabc123XYZ9secretoABC123xyz7890', 'AAEabc123'),
         ('sk_' 'live_A1b2C3d4A1b2C3d4A1b2C3d4', 'sk_live_'),
         ('whsec_A1b2C3d4A1b2C3d4A1b2C3d4', 'whsec_'),
-        ('a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1', 'a1a1a1'),
+        ('clave = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"', 'a1a1a1'),
         ('-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----', 'b3BlbnNzaC1rZXktdjE'),
         ('-----BEGIN EC PRIVATE KEY-----\nMHQCAQEEIabc123XYZ9\n-----END EC PRIVATE KEY-----', 'MHQCAQEEIabc123'),
         ('-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOYBFabc123XYZ9\n-----END PGP PRIVATE KEY BLOCK-----', 'lQOYBFabc123'),

@@ -184,6 +184,66 @@ BLOQUEADOS = [
     f'variable "password" {{ description = "{"x" * 600}" '
     f'default = "{S}" }}',
     f'password = "ab" /*{"x" * 2100}*/ + "{S}"',
+    # R2 v01/v19: tablas con cabecera sensible
+    f"user,password\nana,{S}",
+    f"user;password\nana;{S}",
+    f"user\tpassword\nana\t{S}",
+    f'"user","password"\n"ana","{S}"',
+    f"password,user\n{S},ana",
+    f"| user | password |\n|---|---|\n| ana | {S} |",
+    f"id,user,password,role\n1,ana,{S},admin",
+    # R2 v01: CLI/contextos nuevos
+    f"::add-mask::{S}",
+    f"ldapsearch -x -w {S} -b dc=example",
+    f"consul kv put app/password {S}",
+    f"az keyvault secret set --vault-name v --name s "
+    f"--value {S}",
+    f"snmpwalk -v2c -c {S} host",
+    f'conn x\n  : PSK "{S}"',
+    f"echo {S} | pass insert app/login",
+    # R2 v01: JWK privado, bytes, keytab, ha1, htdigest
+    '{"kty":"RSA","n":"abc","e":"AQAB","d":"' + S + S + '"}',
+    '{"kty":"oct","k":"' + S + S + '"}',
+    "private_key=[" + ",".join(
+        str(i % 256) for i in range(64)) + "]",
+    f"keytab_b64={S}{S}",
+    f"ha1={S}{S}",
+    f"ana:realm:{S}{S}",
+    # R2 v01/v19: separador tras salto, fullwidth, nombre
+    # codificado/comentado
+    f"password\n= '{S}'",
+    '{"password"\n: "' + S + '"}',
+    f"password\r\n= '{S}'",
+    f"password＝'{S}'",
+    f"pass/**/word='{S}'",
+    f"pass%77ord={S}",
+    f'pass&#119;ord = "{S}"',
+    f"<pass&#119;ord>{S}</pass&#119;ord>",
+    # R2 v01: redaccion parcial (seed 24, cola tras coma)
+    "seed phrase: " + " ".join(
+        ["legal winner thank year wave sausage worth useful "
+         "legal winner thank yellow"] * 2),
+    f"password={S}, {S}",
+    f'password="{S}", "{S}"',
+    # R2 v01 residual 289 sin comillas
+    f"password = MY_SECRET_{S}",
+    "password = MY_PASSWORD_IS_HUNTER2",
+    # R2 v01: pelados
+    "backup codes:\n1234-5678\n2345-6789\n3456-7890",
+    "123-45-6789",
+    "legal winner thank year wave sausage worth useful "
+    "legal winner thank yellow",
+    "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC" + S + S,
+    "juan [at] correo [dot] es",
+    # R2 v19 F4: YAML complejo, C#, Erlang, prosa sin separador
+    f"? password\n: {S}",
+    f'? "password"\n: {S}',
+    f'public string Password {{ get; set; }} = "{S}";',
+    f'public string Password {{ get; }} = "{S}";',
+    f'-define(PASSWORD, "{S}").',
+    f'#define PASSWORD "{S}"',
+    f"usuario ana, clave {S} para entrar",
+    f"password {S} for login",
 ]
 
 LEGITIMOS = [
@@ -207,6 +267,31 @@ LEGITIMOS = [
     'tokenizer = "bert-base-uncased"',
     'secretary = "Maria Garcia"',
     'compass = "north"',
+    # R2: legitimos que no deben bloquear
+    "user,password_hint\nana,mi perro",
+    "user,password\nana,changeme",
+    "| user | role |\n|---|---|\n| ana | admin |",
+    "wget -w 5 https://example.com/file",
+    "curl -c cookies.txt https://example.com",
+    "consul kv put app/config produccion",
+    "PSK required for this network",
+    '{"kty":"RSA","n":"abc123def456","e":"AQAB"}',
+    "private_key=[1,2,3,4]",
+    "password = DB_PASSWORD",
+    "password = MY_SECRET_VALUE",
+    "password = miPassword",
+    "la clave es importante para entrar",
+    "SHA256:" + "aB3d" * 10,
+    "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15"
+    "d6c15b0f00a08",
+    "https://ana@github.com/ana/repo.git",
+    "git@github.com:ana/repo.git",
+    "666-45-6789",
+    "uno dos tres cuatro cinco seis siete ocho nueve diez "
+    "once doce",
+    'public string Name { get; set; } = "Ana";',
+    "-define(TIMEOUT, 5000).",
+    "? name\n: ana",
 ]
 
 
@@ -250,6 +335,22 @@ class CorpusCruzadoTest(unittest.TestCase):
                         modulo.scan_secrets(texto), [])
 
 
+class SobreRedaccionTest(unittest.TestCase):
+    def test_uri_credencial_no_se_come_host_ni_ruta(self):
+        # R2 v01: mongodb+srv redactaba como email-sensible
+        # comiendose host y ruta; manda credencial-url.
+        for modulo in MODULOS:
+            redactado, hallazgos = modulo.redact_secrets(
+                "mongodb+srv://ana:" + S
+                + "@cluster0.example.mongodb.net/app")
+            self.assertEqual(
+                [h["tipo"] for h in hallazgos],
+                ["credencial-url"])
+            self.assertIn(
+                "@cluster0.example.mongodb.net/app", redactado)
+            self.assertNotIn(S, redactado)
+
+
 class RendimientoTest(unittest.TestCase):
     def test_sin_cuadratico(self):
         casos = [
@@ -259,6 +360,9 @@ class RendimientoTest(unittest.TestCase):
             "var x=1;" * 4000,
             "a." * 20000,
             "palabra " * 5000,
+            "%77" * 10000,
+            "&#119;" * 5000,
+            "user,password\n" + "ana,valor123\n" * 2000,
         ]
         for texto in casos:
             for modulo in MODULOS:

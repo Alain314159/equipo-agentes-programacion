@@ -268,7 +268,7 @@ $B publish lider protocol "protocolo" --meta \
   '{"question":"¿X mejora Y?","threshold":"mejora >=10% en 2 raíces",
     "decision":"si se cumple, adoptar; si no, quedarse",
     "queries":["X beneficios","X límites"],"inclusion":["fuentes primarias"],
-    "exclusion":["blogs sin datos"],"cutoff":"2027-01-31",
+    "exclusion":["blogs comerciales no verificados"],"cutoff":"2027-01-31",
     "stop_rule":"saturación de raíces independientes"}'
 $B snapshot --research
 

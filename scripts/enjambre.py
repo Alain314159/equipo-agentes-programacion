@@ -28,16 +28,30 @@ patrones glob real, por NFA: estrechar nunca amplia). fs y write son
 coherentes: solo-lectura/lab solo escriben en lab/** e informe/**.
 Claves desconocidas de plan/agente/tarea/manifiesto se rechazan (un typo
 no desactiva una puerta). Presupuesto de arranque: `presupuesto_bytes`
-del plan (por agente, brief+skills; tokens ~bytes/4) es puerta en
-validate sobre la estimacion perfil+skills y aviso en brief/registro de
-launch si el arranque real lo supera (defecto de aviso 32768 bytes).
+del plan (por agente, brief+skills+SKILL.md+detail del modo que el
+brief manda leer; tokens ~bytes/4) es puerta en validate sobre esa
+estimacion completa y, si vino del plan, puerta tambien en launch
+sobre el arranque real (sin presupuesto en el plan, defecto 32768
+solo avisa en brief/registro). El brief manda leer SKILL.md y
+detail/modo-<modo>.md, ensena inbox --digest/ack-all y el ejemplo
+JSON de meta test-result, cita las zonas con shlex.quote y solo da
+el bloque de cierre (close) al coordinador. La tarea integration del
+coordinador no exige exec (coordina, no ejecuta en lab; la contencion
+de escritura si aplica). validate espeja las puertas de la pizarra
+que launch chocaria (title placeholder, patron con llaves/clase
+invalida) usando las funciones de board.py, no una copia.
 Limite honesto: la pizarra no puede impedir una escritura en el sistema
 de archivos de un proceso con shell y el mismo uid; la puerta es
 validate+registro. Frontera OS opcional y gratuita donde exista
 bubblewrap: `comando_solo_lectura()` envuelve un comando con la raiz en
-solo-lectura y solo los directorios escribibles declarados en escritura
-(procesos que el operador lance asi; el brief lo anuncia a agentes
-solo-lectura/lab). Sin bubblewrap se declara, no se simula.
+solo-lectura, pid/ipc/uts propios (sin escape por /proc/<pid>/root),
+capabilities fuera, /tmp privado y solo los directorios escribibles
+declarados en escritura (nunca /, home, el repo ni sus ancestros; con
+`raiz_permitida`, contenidos en ella). Sin red salvo red=True: si
+--unshare-net no funciona aqui es fail-closed (SystemExit) salvo que
+el operador declare permitir_red_sin_aislar=True. El entorno se hereda
+y todo / sigue legible: solo-lectura no es confidencialidad. Sin
+bubblewrap se declara, no se simula.
 """
 import argparse, contextlib, copy, difflib, errno, hashlib, importlib.util, io, json, os, re, secrets, shlex, shutil, subprocess, sys, tempfile, unicodedata
 from functools import lru_cache
@@ -349,8 +363,35 @@ def _alcanza_aceptacion(toks, estados, reps):
     return False
 
 
+def _prefijo_literal(patron):
+    """Caracteres literales iniciales: todo lo casado empieza asi."""
+    salida = []
+    for tok in _tokens_glob(patron):
+        if tok[0] != "lit":
+            break
+        salida.append(tok[1])
+    return "".join(salida)
+
+
+def _segmentos_literales(patron):
+    """Segmentos iniciales sin glob: indice del solape (seq 517)."""
+    salida = []
+    for seg in patron.split("/"):
+        if any(c in seg for c in "*?["):
+            break
+        salida.append(seg)
+    return tuple(salida)
+
+
+@lru_cache(maxsize=8192)
 def zonas_solapan(a, b):
-    """Interseccion glob-glob real de dos zonas de tarea."""
+    """Interseccion glob-glob real de dos zonas de tarea. Prefiltro
+    por prefijo literal: si los prefijos divergen, no hay interseccion
+    y no se paga el producto NFA."""
+    pa, pb = _prefijo_literal(a), _prefijo_literal(b)
+    n = min(len(pa), len(pb))
+    if pa[:n] != pb[:n]:
+        return False
     return _producto(a, "zona", b, "zona", "solapan")
 
 
@@ -977,7 +1018,7 @@ def _claves_desconocidas(obj, validas, quien, errs):
                     + "; un typo no debe desactivar una puerta en silencio")
 
 
-def _errores_permisos_tarea(t, kind, zonas, info):
+def _errores_permisos_tarea(t, kind, zonas, info, es_coordinador=False):
     """Matriz kind->capacidades contra permisos efectivos. Sin permisos
     (legado fuera de seguridad) no hay puerta, como antes."""
     if not info or not info.get("permisos") or kind is None:
@@ -993,8 +1034,13 @@ def _errores_permisos_tarea(t, kind, zonas, info):
                     f"{limites} (solo-lectura por codigo; la pizarra no "
                     "impide escribir en FS, esta puerta es "
                     "validate+registro)")
-    if kind in KINDS_EXEC and EXEC_ORDEN[perm["exec"]] < \
-            EXEC_ORDEN[KINDS_EXEC[kind]]:
+    # seq 486: la integration del coordinador es coordinar (deduplicar,
+    # cerrar), no ejecutar en lab; ningun perfil coordinador tiene
+    # exec y el plan real no validaba. Solo esa tarea queda exenta de
+    # exec; la contencion de escritura de arriba sigue aplicando.
+    if kind in KINDS_EXEC and not (es_coordinador
+                                   and kind == "integration") \
+            and EXEC_ORDEN[perm["exec"]] < EXEC_ORDEN[KINDS_EXEC[kind]]:
         errs.append(f"{tid}: kind {kind} exige permisos.exec>="
                     f"{KINDS_EXEC[kind]} y {t.get('agent')} tiene "
                     f"exec={perm['exec']}")
@@ -1002,6 +1048,18 @@ def _errores_permisos_tarea(t, kind, zonas, info):
         errs.append(f"{tid}: kind {kind} exige permisos.red=true y "
                     f"{t.get('agent')} tiene red=false")
     return errs
+
+
+def _rutas_lectura(mode):
+    """SKILL.md + detail del modo: lo que el brief manda leer (401)."""
+    return [os.path.join(PERFILES_DEFECTO, "SKILL.md"),
+            os.path.join(PERFILES_DEFECTO, "detail",
+                         f"modo-{mode}.md")]
+
+
+def _bytes_lectura(mode):
+    return sum(os.path.getsize(r) for r in _rutas_lectura(mode)
+               if os.path.isfile(r))
 
 
 def validate(p, plan_dir=None):
@@ -1072,11 +1130,15 @@ def _validate(p, plan_dir=None):
             continue
         nombres.append(nombre)
         if "role" in a_ and not (_es_str(a_["role"]) and a_["role"].strip()
-                                 and len(a_["role"]) <= 200
+                                 and len(a_["role"]) <= 64
                                  and not _rompe_linea(a_["role"])):
             errs.append(f"agente {nombre}: role texto no vacio de una "
                         "linea, sin controles ni separadores unicode "
                         "(entra en el registro de la pizarra)")
+        if _es_str(a_.get("perfil")) and len(a_["perfil"]) > 64:
+            # El perfil va como role a la pizarra (max 64, seq 520).
+            errs.append(f"agente {nombre}: perfil maximo 64 caracteres "
+                        "(va como role a la pizarra)")
         if a_.get("perfil") and a_.get("role") and a_["role"] != a_["perfil"]:
             errs.append(f"agente {nombre}: role {a_['role']!r} sobrescribe "
                         f"perfil {a_['perfil']!r}; el perfil manda")
@@ -1114,14 +1176,28 @@ def _validate(p, plan_dir=None):
     presupuesto = p.get("presupuesto_bytes")
     if isinstance(presupuesto, int) and not isinstance(presupuesto, bool) \
             and presupuesto > 0:
-        for nombre, info in infos.items():
-            estimado = info["bytes_perfil"] + info["bytes_skills"]
+        # Estimado completo (seq 522): brief real (con perfil dentro)
+        # + skills + SKILL/detail que el brief manda leer. Antes era
+        # perfil+skills y el arranque real era 2,24x el estimado.
+        coord_est = p.get("coordinator") or (nombres[0] if nombres
+                                             else "coordinador")
+        for a_ in agents:
+            if not isinstance(a_, dict) or a_.get("name") not in infos:
+                continue
+            nombre, info = a_["name"], infos[a_["name"]]
+            try:
+                brief_est = len(_brief(p, a_, info, "board.db",
+                                       coord_est).encode("utf-8"))
+            except Exception:
+                brief_est = info["bytes_perfil"]
+            estimado = brief_est + info["bytes_skills"] \
+                + _bytes_lectura(mode if mode in MODOS else "crear")
             if estimado > presupuesto:
                 errs.append(
                     f"agente {nombre}: arranque estimado {estimado} bytes "
-                    f"(perfil+skills, ~{estimado // 4} tokens) supera "
-                    f"presupuesto_bytes={presupuesto}; recorta skills "
-                    "extra o sube el presupuesto del plan")
+                    f"(brief+skills+SKILL/detail, ~{estimado // 4} "
+                    f"tokens) supera presupuesto_bytes={presupuesto}; "
+                    "recorta skills extra o sube el presupuesto del plan")
     con_tareas = {t.get("agent") for t in tasks if isinstance(t, dict)}
     for nombre, info in infos.items():
         if info.get("permisos") and \
@@ -1190,6 +1266,13 @@ def _validate(p, plan_dir=None):
             errs.append(f"{tid}: title texto no vacio de una linea, sin "
                         "controles ni separadores unicode "
                         "U+2028/U+2029/U+0085")
+        elif _es_str(t.get("title", tid)) and not _board_modulo(
+        )._clean_text(t.get("title", tid), 2):
+            # Espejo de board cmd_task (seq 520): title TODO/x/ok
+            # validaba y launch moria en la pizarra.
+            errs.append(f"{tid}: title placeholder rechazado por la "
+                        f"pizarra (texto real, no TODO/x/ok): "
+                        f"{t.get('title', tid)!r}")
         for f in ("dentro", "fuera", "contrato", "evidencia", "parada"):
             if not _es_str(t.get(f)) or not t[f].strip():
                 errs.append(f"{tid}: falta {f} (texto no vacio)")
@@ -1230,6 +1313,12 @@ def _validate(p, plan_dir=None):
             if not z or z == ".." or z.startswith("../") \
                     or z.startswith("/"):
                 errs.append(f"{tid}: file fuera de zona {f!r}"); continue
+            try:
+                _board_modulo().validate_pattern(z, "file")
+            except SystemExit as e:
+                # Espejo de board (seq 520): llaves {a,b}, clase
+                # invertida o que cruza / mueren en launch si no aqui.
+                errs.append(f"{tid}: file {f!r}: {e}"); continue
             zonas.append(z)
         if kind == "write" and not zonas:
             errs.append(f"{tid}: tarea write exige files (zona de escritura)")
@@ -1251,8 +1340,11 @@ def _validate(p, plan_dir=None):
         # solo-lectura por codigo: matriz kind->capacidades (todo kind
         # con files; zona glob contenida en el limite, no coincidencia
         # literal del patron como ruta)
+        coord_plan = p.get("coordinator") or (nombres[0] if nombres
+                                               else None)
         errs += _errores_permisos_tarea(
-            t, kind, zonas, infos.get(t.get("agent")))
+            t, kind, zonas, infos.get(t.get("agent")),
+            es_coordinador=(t.get("agent") == coord_plan))
         if "reviews" in t and kind != "review":
             reviews = t.get("reviews")
             if not _es_str(reviews) or _rompe_linea(reviews) \
@@ -1280,34 +1372,66 @@ def _validate(p, plan_dir=None):
                 if reviews not in vistos:
                     errs.append(f"{tid}: review exige depends (transitivo) "
                                 f"de {reviews}")
-    # zonas de escritura solapadas sin dependencia (normalizadas, con
-    # variantes de kind write y prefijos de directorio/glob)
+    # Zonas de escritura solapadas sin dependencia. Indexado por
+    # segmentos literales iniciales (seq 517): dos zonas solo pueden
+    # solapar si un prefijo literal es prefijo del otro; el resto ni
+    # se compara. Antes producto NFA de cada par de files de cada par
+    # de tareas (10 tareas x 64 files disjuntas: >50 s). Ancestros de
+    # dependencia se calculan una vez, no por par.
     escritoras = [t for t in tasks if isinstance(t, dict)
                   and t.get("id") in por_id
                   and kind_canonico(t.get("kind", "write"))
                   in KINDS_ESCRIBEN]
-    def _depende_transitivo(t, objetivo):
+    ancestros = {}
+    for t in escritoras:
         vistos, pila = set(), list(depends_de(t))
         while pila:
             cur = pila.pop()
-            if cur == objetivo:
-                return True
             if cur in vistos:
                 continue
             vistos.add(cur)
             if cur in por_id:
                 pila += depends_de(por_id[cur])
-        return False
-
-    for i, a in enumerate(escritoras):
-        for b in escritoras[i + 1:]:
-            if _depende_transitivo(b, a["id"]) or \
-                    _depende_transitivo(a, b["id"]):
-                continue
-            za = [norm_zona(f) for f in a.get("files", []) if _es_str(f)]
-            zb = [norm_zona(f) for f in b.get("files", []) if _es_str(f)]
-            if any(zonas_solapan(x, y) for x in za for y in zb):
-                errs.append(f"zonas solapadas {a['id']}/{b['id']}")
+        ancestros[t["id"]] = vistos
+    zonas_por_tarea = {
+        t["id"]: [norm_zona(f) for f in t.get("files", [])
+                  if _es_str(f) and norm_zona(f)]
+        for t in escritoras}
+    # Trie de prefijos literales: nodo = [hijos, [(tarea, zona)]]
+    raiz_trie = [{}, []]
+    for t in escritoras:
+        for z in zonas_por_tarea[t["id"]]:
+            nodo = raiz_trie
+            for seg in _segmentos_literales(z):
+                nodo = nodo[0].setdefault(seg, [{}, []])
+            nodo[1].append((t["id"], z))
+    pares_candidatos = set()
+    for t in escritoras:
+        for z in zonas_por_tarea[t["id"]]:
+            nodo, candidatos = raiz_trie, list(raiz_trie[1])
+            for seg in _segmentos_literales(z):
+                nodo = nodo[0].get(seg)
+                if nodo is None:
+                    break
+                candidatos += nodo[1]
+            else:
+                # Descendientes: prefijos que extienden el de z.
+                pila = list(nodo[0].values())
+                while pila:
+                    hijo = pila.pop()
+                    candidatos += hijo[1]
+                    pila += hijo[0].values()
+            for otra_id, otra_z in candidatos:
+                if otra_id != t["id"]:
+                    pares_candidatos.add(
+                        (min(t["id"], otra_id), max(t["id"], otra_id)))
+    for id_a, id_b in sorted(pares_candidatos):
+        if id_a in ancestros[id_b] or id_b in ancestros[id_a]:
+            continue
+        if any(zonas_solapan(x, y)
+               for x in zonas_por_tarea[id_a]
+               for y in zonas_por_tarea[id_b]):
+            errs.append(f"zonas solapadas {id_a}/{id_b}")
     # ciclos (iterativo: sin crash por profundidad)
     estado = {}
     for raiz in por_id:
@@ -1381,37 +1505,92 @@ def board(db, *args):
         return salida
 
 
-def comando_solo_lectura(argv, escribibles=(), red=False):
+def comando_solo_lectura(argv, escribibles=(), red=False,
+                         raiz_permitida=None,
+                         permitir_red_sin_aislar=False):
     """Frontera OS gratuita (bubblewrap): argv envuelto con la raiz en
     solo-lectura y solo `escribibles` (directorios existentes) en
-    escritura; sin red salvo red=True. Devuelve la lista lista para
-    subprocess sin shell. Sin bwrap en la maquina, SystemExit claro:
-    se declara, no se simula una frontera que no existe."""
+    escritura. pid/ipc/uts propios y capabilities fuera: sin eso,
+    /proc/<pid-ajeno>/root escapaba al mount-ns del host escribible
+    (seq 433, demostrado). /tmp privado (tmpfs antes de los binds:
+    los escribibles bajo /tmp siguen visibles). Sin red salvo
+    red=True; si --unshare-net no funciona aqui, fail-closed
+    (SystemExit) salvo permitir_red_sin_aislar=True declarado por el
+    operador, que avisa por stderr y sigue. Escribibles con
+    contencion: nunca /, home, el repo ni ancestros de home/repo
+    (anulan la frontera, seq 525), ni /tmp a secas (reexpondria el
+    /tmp del host sobre el tmpfs); con raiz_permitida, cada
+    escribible debe estar contenido en ella. El entorno se hereda y
+    todo / sigue legible. Devuelve lista para subprocess sin shell.
+    Sin bwrap, SystemExit claro: se declara, no se simula."""
     bwrap = shutil.which("bwrap")
     if not bwrap:
         raise SystemExit("solo-lectura OS: bubblewrap (bwrap) no esta en "
                          "esta maquina; sin el no hay frontera de "
                          "sistema de archivos, solo validate+registro")
-    if not argv or not all(isinstance(x, str) for x in argv):
-        raise SystemExit("comando_solo_lectura: argv lista de textos")
+    if isinstance(argv, str) or not argv or not all(
+            isinstance(x, str) for x in argv):
+        raise SystemExit("comando_solo_lectura: argv lista de textos "
+                         "(no un texto: se partiria en letras)")
+    if isinstance(escribibles, str):
+        raise SystemExit("comando_solo_lectura: escribibles lista de "
+                         "directorios, no un texto")
+    prohibidos = {os.sep, os.path.realpath(os.path.expanduser("~")),
+                  os.path.realpath(PERFILES_DEFECTO),
+                  os.path.realpath(tempfile.gettempdir())}
+    # Ancestros de home/repo: bind escribible de un ancestro deja
+    # escribir todo lo de debajo, home y repo incluidos.
+    for base in list(prohibidos):
+        padre = os.path.dirname(base)
+        while padre != base:
+            prohibidos.add(padre)
+            base, padre = padre, os.path.dirname(padre)
+    raiz = None
+    if raiz_permitida is not None:
+        raiz = os.path.realpath(os.path.expanduser(raiz_permitida))
+        if not os.path.isdir(raiz):
+            raise SystemExit("solo-lectura OS: raiz_permitida no es "
+                             f"directorio existente: {raiz_permitida}")
     cmd = [bwrap, "--ro-bind", "/", "/", "--dev", "/dev",
-           "--proc", "/proc", "--die-with-parent"]
+           "--proc", "/proc", "--die-with-parent",
+           "--unshare-pid", "--unshare-ipc", "--unshare-uts",
+           "--cap-drop", "ALL", "--tmpfs", "/tmp"]
     for d in escribibles:
+        if not isinstance(d, str):
+            raise SystemExit("solo-lectura OS: escribible debe ser "
+                             f"texto: {d!r}")
         real = os.path.realpath(os.path.expanduser(d))
         if not os.path.isdir(real):
             raise SystemExit(f"solo-lectura OS: escribible no es "
                              f"directorio existente: {d} (crealo antes)")
+        if real in prohibidos:
+            raise SystemExit(
+                f"solo-lectura OS: escribible {real} anula la frontera "
+                "(/, home, repo, sus ancestros o /tmp); declara solo "
+                "lab/informe o el directorio del run")
+        if raiz and not _contenido_en(real, raiz):
+            raise SystemExit(
+                f"solo-lectura OS: escribible {real} fuera de "
+                f"raiz_permitida {raiz} (contencion declarada)")
         cmd += ["--bind", real, real]
     if not red:
         if _bwrap_sin_red(bwrap):
             cmd.append("--unshare-net")
-        else:
-            # Probado en esta maquina: bwrap --unshare-net puede fallar
+        elif permitir_red_sin_aislar:
+            # Probado en esta maquina: --unshare-net puede fallar
             # (loopback RTM_NEWADDR) aunque el solo-lectura funcione.
-            # Se declara, no se simula aislamiento de red.
+            # Declarado por el operador: se avisa, no se simula.
             print("solo-lectura OS: --unshare-net no funciona aqui; "
-                  "la red NO queda aislada (el FS si va solo-lectura)",
+                  "la red NO queda aislada (el FS si va solo-lectura) "
+                  "y permitir_red_sin_aislar=True lo declara",
                   file=sys.stderr)
+        else:
+            raise SystemExit(
+                "solo-lectura OS: --unshare-net no funciona en esta "
+                "maquina y red=False exige aislamiento: fail-closed, "
+                "no se devuelve un comando con red creyendo que no "
+                "la hay. Pasa red=True si la tarea la necesita o "
+                "permitir_red_sin_aislar=True para declararlo")
     return cmd + ["--", *argv]
 
 
@@ -1463,13 +1642,11 @@ def _brief(p, a_, info, db_abs, coord):
                        "ejecutar con solo-lectura real, crea lab/ e "
                        "informe/ y envuelve el comando con "
                        "enjambre.comando_solo_lectura(argv, "
-                       "escribibles=['lab', 'informe']) o equivalente "
-                       "bwrap --ro-bind / / --bind \"$PWD/lab\" "
-                       "\"$PWD/lab\" --bind \"$PWD/informe\" "
-                       "\"$PWD/informe\" --dev /dev --proc /proc "
-                       "-- <comando> (comando_solo_lectura aisla la "
-                       "red si --unshare-net funciona aqui y avisa "
-                       "si no).\n")
+                       "escribibles=['lab', 'informe']) (pid/ipc/uts "
+                       "propios, sin capabilities, /tmp privado; sin "
+                       "red y fail-closed si --unshare-net no "
+                       "funciona aqui). No declares /, home ni el "
+                       "repo como escribibles: se rechazan.\n")
     for aviso in info.get("avisos") or []:
         bloque += f"\nAVISO PERMISOS: {aviso}.\n"
     if a_.get("sin_perfil_motivo"):
@@ -1477,48 +1654,74 @@ def _brief(p, a_, info, db_abs, coord):
                    f"(motivo registrado: {a_['sin_perfil_motivo']}).\n")
     supuestos = ("sin perfil ni skills: comportamiento anterior"
                  if not info["perfil"] and not info["skills"] else "ninguno")
+    lectura = _rutas_lectura(p.get("mode", "crear"))
+    es_coord = a_["name"] == coord
+    cierre = (
+        f"Cierre (solo tu, coordinador): si quedaste done, "
+        f"B agent-status {coord} active y luego B close "
+        "--outcome success "
+        "--report-resultado hecho --report-evidencia tests "
+        f"--report-pendiente ninguno --agent {coord} "
+        "--input-tokens <total-del-run> --output-tokens "
+        "<total-del-run> (o --cost-unknown-reason motivo si no "
+        "hay coste registrado; el total sale de B report). "
+        "Sin informe/ack/coste no hay success.\n"
+        if es_coord else
+        f"Cierre: lo hace solo el coordinador {coord}; tu no "
+        "ejecutas close ni agent-status sobre otros: entregas tu "
+        "tarea done con evidencia y avisas al coordinador.\n")
     txt = (f"# Brief {a_['name']}\n"
            f"OBJETIVO: {p['objective']}\n"
            f"MODO/NIVEL: {p.get('mode', 'crear')}/{p.get('level', 'estandar')} "
            "porque lo fija el plan del lanzador; reclasificar si el frente "
            "real no encaja y registrarlo en la pizarra\n"
-           f"CONTEXTO: pizarra {db_abs}; board {BOARD}; "
+           "LECTURA OBLIGATORIA antes de empezar (protocolo del modo, "
+           "entero): "
+           + " y ".join(shlex.quote(r) for r in lectura) + "\n"
+           f"CONTEXTO: pizarra {shlex.quote(db_abs)}; board "
+           f"{shlex.quote(BOARD)}; "
            f"aceptacion: {p.get('acceptance') or 'ninguna'}\n"
            f"{seg}{bloque}\n"
            "PUBLICAR: al descubrir lo que afecte a otros, no al terminar.\n"
            f"BUZON OBLIGATORIO: al empezar y antes de entregar, "
-           f"`inbox {a_['name']}` y ack de cada important/critical "
-           "(no-afecta|ajusto|bloqueado); sin ack el cierre success queda "
-           "bloqueado en codigo.\n"
+           f"`B inbox --digest {a_['name']}` (resumen; sin --digest "
+           "solo si necesitas el detalle) y ack de cada "
+           "important/critical (no-afecta|ajusto|bloqueado): si todo "
+           f"es no-afecta, un solo `B ack-all {a_['name']} no-afecta "
+           "--include-important`; si hay mezcla, ack por seq "
+           f"`B ack {a_['name']} <seq> <impacto>` de los que ajustan "
+           "o bloquean y ack-all para el resto. Sin ack el cierre "
+           "success queda bloqueado en codigo.\n"
            f"SUPUESTOS: {supuestos}\n"
            f"Comandos: B=python3 {shlex.quote(BOARD)} "
            f"--db {shlex.quote(db_abs)}; reclama "
            f"B claim <tarea> {a_['name']} (guarda lease_token); reserva "
-           f"tu zona B reserve {a_['name']} --files <zona> --task "
-           "<tarea>; evidencia "
-           f"B publish {a_['name']} test-result resumen --meta "
-           "command/exit_code/sha; registra tu coste ANTES de cerrar "
+           f"tu zona B reserve {a_['name']} --files=<zona-citada-de-"
+           "tu-tarea> --task <tarea> (la zona va citada tal cual en "
+           "tu tarea abajo: pegala sin quitar las comillas); evidencia "
+           f"B publish {a_['name']} test-result \"resumen\" --meta "
+           "'{\"command\": \"python3 -m unittest tests.test_x\", "
+           "\"exit_code\": 0, \"sha\": \"<sha hex 7-64 del "
+           "commit>\"}' (sha obligatorio: sin el la pizarra rechaza); "
+           "registra tu coste ANTES de cerrar "
            f"(incremento) B cost <tarea> --agent {a_['name']} "
            "--input-tokens N --output-tokens N "
-           "--idempotency-key <tarea>-final; termina B task-status "
+           "--idempotency-key <tarea>-final (si no conoces tus "
+           "tokens, no los inventes: dilo al coordinador para el "
+           "--cost-unknown-reason del cierre); termina B task-status "
            "<tarea> done "
            f"--evidence texto --by {a_['name']} --lease-token <token> "
            "(sin tareas vivas quedas done solo). "
-           f"Coordinador: {coord}. Cierre: si quedaste done, "
-           f"B agent-status {coord} active y luego B close "
-           "--outcome success "
-           "--report-resultado hecho --report-evidencia tests "
-           f"--report-pendiente ninguno --agent {coord} "
-           "--input-tokens <total-del-run> --output-tokens "
-           "<total-del-run> (o --cost-unknown-reason motivo si no "
-           "hay coste registrado). Sin informe/ack/coste no hay "
-           "success.\n")
+           f"Coordinador: {coord}. " + cierre)
     for t in mine:
         kind = kind_canonico(t.get("kind", "write"))
         # Ruta tal cual la escribio el plan (mayusculas incluidas): en FS
         # sensible a mayusculas la normalizada seria otro fichero.
         files = list(t.get("files", []))
-        zona = ", ".join(files) or "ninguna"
+        # Citadas para shell (seq 518): un file lab/$(id>...).py crudo
+        # en el brief se ejecutaba al sustituir la zona sin citar.
+        zona = ", ".join(shlex.quote(f) for f in files) or "ninguna"
+        zona_csv = shlex.quote(",".join(files)) if files else "ninguna"
         if kind in KINDS_LEEN:
             restriccion = (f"RESTRICCIONES: zona de lectura {zona}; en "
                            "esa zona no se escribe (alcance de lectura); "
@@ -1533,7 +1736,9 @@ def _brief(p, a_, info, db_abs, coord):
                 + f"kind: {kind} | agent: {t['agent']} | "
                 f"reviews: {t.get('reviews') or 'ninguno'} | "
                 f"depends: {', '.join(t.get('depends', [])) or 'ninguno'} | "
-                f"files: {', '.join(files) or 'ninguno'}\n"
+                f"files: {zona}\n"
+                f"reserva: B reserve {t['agent']} "
+                f"--files={zona_csv} --task {t['id']}\n"
                 f"DENTRO: {t['dentro']}\nFUERA: {t['fuera']}\n"
                 f"CONTRATO: {t['contrato']}\n"
                 f"{restriccion}\n"
@@ -1579,11 +1784,13 @@ def launch(p, db, out, plan_dir=None):
     for nombre, info in infos.items():
         if info["errs"]:
             raise SystemExit("\n".join(info["errs"]))
+    coord_snapshot = p.get("coordinator") or p["agents"][0]["name"]
     for t in p["tasks"]:
         zonas = [norm_zona(f) for f in t.get("files", [])]
         errores = _errores_permisos_tarea(
             t, kind_canonico(t.get("kind", "write")), zonas,
-            infos.get(t["agent"]))
+            infos.get(t["agent"]),
+            es_coordinador=(t["agent"] == coord_snapshot))
         if errores:
             raise SystemExit("\n".join(errores))
     if not _es_str(db) or not db.strip() or not _es_str(out) \
@@ -1626,19 +1833,31 @@ def launch(p, db, out, plan_dir=None):
     coord = p.get("coordinator") or p["agents"][0]["name"]
     briefs_txt = {a["name"]: _brief(p, a, infos[a["name"]], db_abs, coord)
                   for a in p["agents"]}
-    # Presupuesto de arranque real (brief + skills leidas): aviso en
-    # brief, registro y retorno si supera el del plan o el defecto.
-    presupuesto = p.get("presupuesto_bytes") or PRESUPUESTO_DEFECTO_BYTES
+    # Presupuesto de arranque real (brief + skills + SKILL/detail
+    # que el brief manda leer): si vino del plan es puerta tambien
+    # aqui, antes de tocar el FS (seq 522); el defecto solo avisa
+    # en brief, registro y retorno.
+    presupuesto_plan = p.get("presupuesto_bytes")
+    presupuesto = presupuesto_plan or PRESUPUESTO_DEFECTO_BYTES
+    bytes_lectura = _bytes_lectura(p.get("mode", "crear"))
     arranque, avisos_presupuesto = {}, []
     for a in p["agents"]:
         nombre = a["name"]
         total = len(briefs_txt[nombre].encode("utf-8")) \
-            + infos[nombre]["bytes_skills"]
+            + infos[nombre]["bytes_skills"] + bytes_lectura
         arranque[nombre] = total
         if total > presupuesto:
+            if presupuesto_plan:
+                raise SystemExit(
+                    f"agente {nombre}: arranque real {total} bytes "
+                    f"(brief+skills+SKILL/detail, ~{total // 4} "
+                    f"tokens) supera presupuesto_bytes="
+                    f"{presupuesto} del plan; launch no crea nada: "
+                    "recorta skills extra o sube el presupuesto")
             aviso = (f"AVISO PRESUPUESTO: arranque de {nombre} "
-                     f"{total} bytes (brief+skills, ~{total // 4} "
-                     f"tokens) supera presupuesto_bytes={presupuesto}")
+                     f"{total} bytes (brief+skills+SKILL/detail, "
+                     f"~{total // 4} tokens) supera "
+                     f"presupuesto_bytes={presupuesto}")
             avisos_presupuesto.append(aviso)
             briefs_txt[nombre] += "\n" + aviso + ".\n"
             arranque[nombre] = total + len(aviso.encode("utf-8")) + 3
@@ -1801,7 +2020,9 @@ def launch(p, db, out, plan_dir=None):
                 raise SystemExit(f"marcador ya existe: {marcador_abs} "
                                  "(no se pisa)")
             colocados.append(marcador_abs)
-        tmp_db = None
+        # tmp_db no se anula (seq 516): el finally borra el nombre
+        # temporal (hardlink de la db colocada o copia EXDEV) y su
+        # marcador tmp; la db destino conserva el inode/datos.
     except BaseException:
         for ruta in colocados:
             try:

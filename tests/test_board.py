@@ -1290,7 +1290,7 @@ class BoardAtaqueTest(BoardHarness, unittest.TestCase):
         con.close()
         self.assertEqual(seen[0], 7)
         self.assertEqual(topics, {"db", "ui"})
-        self.assertEqual(version, 2)
+        self.assertEqual(version, 3)
         # topics string JSON no se trocea; invalido no brickea
         con = sqlite3.connect(self.db)
         con.execute("UPDATE agents SET topics='\"ui\"' WHERE name='ana'")
@@ -1318,7 +1318,7 @@ class BoardAtaqueTest(BoardHarness, unittest.TestCase):
         self.board("backup", backup, expect_ok=False)  # ya existe
         integ = self.board("integrity")
         self.assertTrue(integ["ok"])
-        self.assertEqual(integ["user_version"], 2)
+        self.assertEqual(integ["user_version"], 3)
         self.board("publish", "lider", "decision", "despues",
                    "--confidence", "verified")
         version_despues = self.board("snapshot", "--json")["version"]

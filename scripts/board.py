@@ -27,7 +27,7 @@ import urllib.parse
 import uuid
 from datetime import datetime, timedelta, timezone
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 LEASE_MINUTES = 15
 RESERVATION_TTL_MINUTES = 60
 
@@ -191,7 +191,8 @@ FINAL_SEVERITIES = {"critica", "alta", "media", "baja"}
 RESERVED_META = {"verdict", "verifier", "verdict_at", "verdict_reason",
                  "verdict_evidence", "verdict_history", "final_severity",
                  "status", "verified_by", "confirmed_by", "rejected_by",
-                 "_board", "lease_token", "run_id", "verdict_after_seq"}
+                 "_board", "lease_token", "run_id", "verdict_after_seq",
+                 "_zones_declared", "author_lead"}
 # Cotas CLI (las mismas que board_mcp): enteros SQLite y coste sano.
 MAX_SEQ = 2 ** 63 - 1
 MAX_TOKENS = 10 ** 15
@@ -199,15 +200,26 @@ MAX_USD = 10 ** 9
 MAX_META_BYTES = 65536
 MAX_META_DEPTH = 32
 MAX_META_NODES = 10000
-LEAD_ROLES = {"lider", "leader", "lead", "coordinador", "coordinator",
-              "jefe"}
+MAX_SUMMARY_CHARS = 4096
+MAX_TEXT_CHARS = 65536
+MAX_TITLE_CHARS = 4096
+MAX_LINE_BYTES = 1048576
+MAX_PATTERN_CHARS = 256
+MAX_PATTERN_SEGMENTS = 32
+MAX_PATTERN_STARS = 8
+MIN_COST_USD = 0.01
+LEAD_ROLES = {"lider", "leader", "lead", "coordinador", "coordinadora",
+              "coordinator", "jefe", "jefa", "jefe de equipo",
+              "jefa de equipo", "lider adjunto", "lider adjunta"}
 # Tipos de gobierno: supersederlos exige autor o lider.
 GOVERNANCE_TYPES = {"final-report", "protocol", "security-scope",
                     "mode-change", "phase0", "approval"}
 SHA_RE = re.compile(r"^[0-9a-fA-F]{7,64}$")
-FAILURE_EVIDENCE = ("fallaron", "fallo", "failed", "failure", "en rojo",
-                    "tests rojos", "no pasa", "no pasan", "sin probar",
-                    "no probado", "pendiente de probar")
+FAILURE_EVIDENCE = ("fallaron", "fallo", "fallos", "failed", "failure",
+                    "failures", "failing", "en rojo", "tests rojos",
+                    "no pasa", "no pasan", "sin probar", "no probado",
+                    "pendiente de probar", "errores", "errors",
+                    "hubo errores", "broken", "roto", "rota")
 BUCKETS = {"hacer-ya", "planificar", "vigilar", "no-hacer"}
 VERDICT_TYPES = {"finding", "claim"}
 # Reject retira evidencia/hallazgos; el resto se corrige con supersedes
@@ -228,8 +240,14 @@ TASK_TRANSITIONS = {
     "done": set(),
     "failed": {"pending"},
 }
-PLACEHOLDERS = {"x", ".", "-", "ok", "si", "no", "ninguno", "n/a", "na",
-                "todo", "tbd", "placeholder"}
+PLACEHOLDERS = {"x", ".", "-", "ok", "si", "no", "ninguno", "ninguna",
+                "ningun", "n/a", "na", "todo", "toda", "tbd",
+                "placeholder", "lorem", "ipsum", "asdf", "qwerty"}
+# Palabras reales que solo son relleno si componen todo un texto
+# largo o se repiten ('test' solo sigue valiendo como motivo corto).
+PLACEHOLDERS_SOFT = {"dolor", "sit", "amet", "test", "testing",
+                     "prueba", "ejemplo", "sample", "aviso", "relleno",
+                     "foo", "bar", "aplica"}
 
 
 def now():
@@ -333,6 +351,17 @@ CORE_COLUMNS = {
     "deliveries": {"id", "event_seq", "recipient", "created_at"},
     "reservations": {"pattern", "owner", "created_at"},
 }
+# Columnas anadidas despues de 791e8f0 (uv=2 sin ellas): una pizarra
+# uv<=2 a la que solo le faltan estas es legado real migrable; si le
+# falta una tabla o cualquier otra columna es esquema incompleto
+# manipulado y se rechaza (338).
+LEGACY_MIGRATABLE_COLUMNS = {
+    ("run", "close_history"), ("run", "modes_visited"),
+    ("run", "reconciled_seq"), ("run", "state_version"),
+    ("events", "location_norm"), ("usage", "run_id"),
+    ("agents", "backfill_from_seq"),
+    ("agent_topics", "since_seq"), ("agent_files", "since_seq"),
+}
 SCHEMA_TABLES = {"run", "agents", "tasks", "events", "deliveries",
                  "reservations", "agent_topics", "agent_files", "agent_seen",
                  "usage", "verdicts"}
@@ -360,26 +389,13 @@ def csv(s):
     return [x.strip() for x in (s or "").split(",") if x.strip()]
 
 
-def _strip_format(s):
-    """Quita caracteres de formato invisibles (Cf: ZWSP/ZWNJ/ZWJ,
-    FEFF, soft-hyphen, bidi) y selectores de variacion."""
-    return "".join(c for c in str(s or "")
-                   if unicodedata.category(c) != "Cf"
-                   and not (0xFE00 <= ord(c) <= 0xFE0F))
-
-
-def _norm_word(s):
-    t = unicodedata.normalize(
-        "NFKD", _strip_format(s).strip().casefold())
-    t = "".join(c for c in t if not unicodedata.combining(c))
-    return t.replace("ı", "i")
-
-
-# Confundeables conocidos (cirilico/griego que se lee como latino):
-# el esqueleto de identidad los pliega, asi un homogrifo no crea un
-# agente visualmente identico ni permite autoverdict. Nombres en
-# esos alfabetos siguen funcionando: el pliegue es consistente en
-# registro y busqueda.
+_INVISIBLE = {"\u3164", "\u115f", "\u1160", "\uffa0", "\u2800",
+              "\u034f", "\u061c", "\u180e", "\u2060", "\ufeff"}
+# Confundeables conocidos (cirilico/griego/armenio/cherokee/small-cap
+# que se lee como latino): el esqueleto de identidad los pliega, asi
+# un homogrifo no crea un agente visualmente identico ni permite
+# autoverdict. Nombres en esos alfabetos siguen funcionando: el
+# pliegue es consistente en registro y busqueda.
 _CONFUSABLES = {
     "а": "a", "е": "e", "о": "o", "р": "p", "с": "c", "у": "y",
     "х": "x", "і": "i", "ј": "j", "ѕ": "s", "һ": "h", "ԁ": "d",
@@ -390,20 +406,91 @@ _CONFUSABLES = {
     "ο": "o", "ρ": "p", "τ": "t", "υ": "u", "χ": "x", "Α": "a",
     "Β": "b", "Ε": "e", "Η": "h", "Ι": "i", "Κ": "k", "Μ": "m",
     "Ν": "n", "Ο": "o", "Ρ": "p", "Τ": "t", "Χ": "x", "Ζ": "z",
+    # armenio que se lee como latino
+    "օ": "o", "Օ": "o", "ո": "n", "Ո": "n", "ս": "u", "Ս": "u",
+    "ց": "g", "ա": "a", "Ա": "a", "ե": "e", "Ե": "e", "հ": "h",
+    "Հ": "h", "մ": "m", "Մ": "m", "տ": "t", "Տ": "t", "կ": "k",
+    "Կ": "k", "վ": "v", "Վ": "v", "խ": "x", "Խ": "x", "ռ": "r",
+    "Ռ": "r", "պ": "p", "Պ": "p", "գ": "q", "Գ": "q",
+    # cherokee que se lee como latino (mayusculas y minusculas AB70+)
+    "Ꭺ": "a", "Ꭰ": "d", "Ꭱ": "r", "Ꭲ": "t", "Ꭳ": "o", "Ꭴ": "u",
+    "Ꭵ": "v", "Ꭼ": "e", "Ꭹ": "y", "Ꮋ": "h", "Ꮇ": "m", "Ꮐ": "g",
+    "Ꮒ": "h", "Ꮓ": "z", "Ꮝ": "s", "Ꮢ": "r", "Ꮤ": "w", "Ꮮ": "l",
+    "Ꮯ": "c", "Ꮲ": "p", "Ꮴ": "v", "Ꮼ": "u", "Ᏸ": "b", "Ᏼ": "b",
+    "Ꮃ": "w", "Ꮑ": "n", "Ꮎ": "n", "Ꮜ": "s", "Ꮟ": "s", "Ꮡ": "s",
+    # small caps y letras modificadoras
+    "ᴀ": "a", "ᴃ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e", "ꜰ": "f",
+    "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j", "ᴋ": "k", "ʟ": "l",
+    "ᴍ": "m", "ɴ": "n", "ᴏ": "o", "ᴘ": "p", "ꞯ": "q", "ʀ": "r",
+    "ꜱ": "s", "ᴛ": "t", "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y",
+    "ᴢ": "z", "ᵃ": "a", "ᵇ": "b", "ᶜ": "c", "ᵈ": "d", "ᵉ": "e",
+    "ᶠ": "f", "ᵍ": "g", "ʰ": "h", "ⁱ": "i", "ʲ": "j", "ᵏ": "k",
+    "ˡ": "l", "ᵐ": "m", "ⁿ": "n", "ᵒ": "o", "ᵖ": "p", "ʳ": "r",
+    "ˢ": "s", "ᵗ": "t", "ᵘ": "u", "ᵛ": "v", "ʷ": "w", "ˣ": "x",
+    "ʸ": "y", "ᶻ": "z", "ℓ": "l", "ı": "i",
 }
+# Minusculas cherokee (U+AB70..) pliegan igual que sus mayusculas.
+for _i in range(0x13A0, 0x13F5):
+    _up = chr(_i)
+    if _up in _CONFUSABLES:
+        _CONFUSABLES[chr(0xAB70 + (_i - 0x13A0))] = _CONFUSABLES[_up]
+
+
+def _strip_format(s):
+    """Quita invisibles: Cf (ZWSP/ZWNJ/ZWJ, FEFF, soft-hyphen, bidi,
+    tags), selectores de variacion (incl. suplementarios E0100-E01EF),
+    CGJ, hangul/braille blank y demas blancos sin glifo. Los Zs raros
+    (NBSP, figure/narrow space) pasan a espacio normal."""
+    out = []
+    for c in str(s or ""):
+        o = ord(c)
+        if c in _INVISIBLE or unicodedata.category(c) == "Cf" \
+                or 0xFE00 <= o <= 0xFE0F or 0xE0100 <= o <= 0xE01EF \
+                or 0xE0000 <= o <= 0xE0FFF:
+            continue
+        if unicodedata.category(c) in ("Zs", "Zl", "Zp"):
+            out.append(" ")
+        else:
+            out.append(c)
+    return "".join(out)
+
+
+def _fold_accents(t, keep_enye=False):
+    """NFKD sin diacriticos combinantes. En identidad la n con tilde
+    se conserva como letra propia (nino != niño, pero josé == jose);
+    en palabras/modos pliega (campaña == campana)."""
+    if keep_enye:
+        t = t.replace("ñ", "\ue001").replace("Ñ", "\ue002")
+    t = unicodedata.normalize("NFKD", t)
+    t = "".join(c for c in t if not unicodedata.combining(c)
+                and unicodedata.category(c) not in ("Mn", "Me"))
+    if keep_enye:
+        t = t.replace("\ue001", "ñ").replace("\ue002", "ñ")
+    return t
+
+
+def _skeleton(s, keep_enye=False):
+    """Esqueleto confundeable compartido por identidad, roles y
+    evidencia: invisibles fuera, confundeables a latino, acentos
+    plegados, casefold, espacios colapsados."""
+    t = _strip_format(s)
+    t = "".join(_CONFUSABLES.get(c, c) for c in t)
+    t = _fold_accents(t.casefold(), keep_enye=keep_enye)
+    t = "".join(_CONFUSABLES.get(c, c) for c in t)
+    return " ".join(t.split())
+
+
+def _norm_word(s):
+    return _skeleton(s)
 
 
 def norm_agent(name):
-    """Identidad de agente: NFKC (fullwidth/NFD colapsan), sin
-    caracteres de formato, casefold, esqueleto de confundeables y
-    espacios colapsados. ' ANA ', 'аna' (cirilica) y 'ana' con
-    zero-width son el mismo agente."""
-    t = unicodedata.normalize("NFKC", _strip_format(name))
-    t = "".join(_CONFUSABLES.get(c, c) for c in t)
-    t = t.casefold().replace("ı", "i")
-    # casefold de İ deja i + punto combinante: fuera, irem == İrem.
-    t = t.replace("̇", "")
-    return " ".join(t.split())
+    """Identidad de agente: esqueleto confundeable completo. ' ANA ',
+    'ána', 'аna' (cirilica), small-cap, cherokee, armenio y 'ana'
+    con invisibles (ZW/VS/hangul/braille/CGJ) son el mismo agente.
+    Un nombre legitimo con acento funciona igual siempre: se
+    registra una vez y se encuentra con o sin tilde."""
+    return _skeleton(name, keep_enye=True)
 
 
 def _visible_text(s):
@@ -419,33 +506,67 @@ def _finite_number(v):
 
 
 def _clean_text(v, minimum=2):
-    """Texto real, no placeholder: sin invisibles, con letras o
-    digitos, longitud visible >= minimum, y no compuesto solo de
-    placeholders/puntuacion/repeticiones ('ok.', 'xx', 'ok ok',
-    '..........', 'xxxxxxxxxx' no valen)."""
+    """Texto real, no placeholder ni relleno repetido: tokens
+    normalizados sin acentos/confundeables ('sí.', 'nó', 'tódo',
+    'ningún' no valen), sin token/frase repetida ('aviso aviso
+    aviso', 'no aplica no aplica', 'a1 a1 a1'), sin lorem/ipsum,
+    y en textos largos (minimum>=10: disclosure/coverage) con
+    letras y >=2 tokens distintos con letras (digitos solos como
+    '1234567890' no valen). Textos cortos legitimos de una palabra
+    ('test' como motivo) siguen valiendo."""
     if not isinstance(v, str):
         return False
     t = _visible_text(v)
     if len(t) < minimum:
         return False
-    core = [c for c in t.casefold() if c.isalnum()]
+    core = [c for c in _skeleton(t) if c.isalnum()]
     if not core:
         return False
-    tokens = [tok.strip(".,;:!?¡¿()[]{}<>\"'«»-_/\\|")
-              for tok in t.casefold().split()]
+    raw_tokens = [tok.strip(".,;:!?¡¿()[]{}<>\"'«»-_/\\|")
+                  for tok in t.split()]
+    tokens = [_skeleton(tok) for tok in raw_tokens]
     tokens = [tok for tok in tokens if tok]
-    if tokens and all(tok in PLACEHOLDERS or len(set(tok)) == 1
-                      for tok in tokens):
+    if not tokens:
+        return False
+    if all(tok in PLACEHOLDERS or len(set(tok)) == 1 for tok in tokens):
+        return False
+    if any(tok in ("lorem", "ipsum") for tok in tokens):
+        return False
+    # Repeticion de token o de frase corta = relleno.
+    if len(tokens) >= 2:
+        for size in range(1, len(tokens) // 2 + 1):
+            if len(tokens) % size == 0 and all(
+                    tokens[i:i + size] == tokens[:size]
+                    for i in range(0, len(tokens), size)):
+                return False
+        if len(set(tokens)) == 1:
+            return False
+    if all(tok in PLACEHOLDERS | PLACEHOLDERS_SOFT
+           or len(set(tok)) == 1 for tok in tokens) and (
+            len(tokens) >= 2 or minimum >= 10):
         return False
     if len(core) >= 2 and len(set(core)) == 1:
         return False
+    if minimum >= 10:
+        letter_tokens = {tok for tok in tokens
+                         if any(c.isalpha() for c in tok)}
+        if len(letter_tokens) < 2:
+            return False
+        if not any(c.isalpha() for c in core):
+            return False
     return True
 
 
+_TRACKING_PARAMS = {"fbclid", "gclid", "dclid", "msclkid", "mc_cid",
+                    "mc_eid", "igshid", "ref_src", "spm", "_ga"}
+
+
 def norm_url(url):
-    """URL normalizada para identidad de placement/source: scheme y
-    host en minusculas, puerto por defecto fuera, fragmento fuera,
-    slash final fuera (salvo raiz), query ordenada."""
+    """URL normalizada para identidad de placement/source: http y
+    https equivalentes, www. fuera, host en minusculas, puerto por
+    defecto fuera, fragmento fuera, slash final fuera (salvo raiz),
+    query ordenada sin parametros de tracking (utm_*, fbclid...).
+    La misma fuente con variantes de scheme/www/utm es una raiz."""
     if not isinstance(url, str):
         return ""
     u = url.strip()
@@ -458,8 +579,12 @@ def norm_url(url):
     host = (parts.hostname or "").casefold()
     if not scheme or not host:
         return u.casefold()
-    if (scheme, port) in (("http", 80), ("https", 443)):
-        port = None
+    if host.startswith("www."):
+        host = host[4:]
+    if scheme in ("http", "https"):
+        scheme = "https"
+        if port in (80, 443):
+            port = None
     netloc = host + (f":{port}" if port else "")
     if parts.username:
         netloc = parts.username + "@" + netloc
@@ -467,8 +592,18 @@ def norm_url(url):
     if len(path) > 1:
         path = path.rstrip("/")
     query = urllib.parse.urlencode(sorted(
-        urllib.parse.parse_qsl(parts.query, keep_blank_values=True)))
+        (k, v) for k, v in urllib.parse.parse_qsl(
+            parts.query, keep_blank_values=True)
+        if k.casefold() != "utm"
+        and not k.casefold().startswith("utm_")
+        and k.casefold() not in _TRACKING_PARAMS))
     return urllib.parse.urlunsplit((scheme, netloc, path, query, ""))
+
+
+def _norm_group(g):
+    """Grupo de independencia sin separadores: 'estudio-a',
+    'estudio a' y 'estudio_a' son el mismo grupo."""
+    return re.sub(r"[^0-9a-zñ]+", "", _skeleton(str(g or "")))
 
 
 def valid_http_url(url):
@@ -517,66 +652,102 @@ def norm_files(files):
     return sorted({norm_path(f) for f in files if norm_path(f)})
 
 
-def _glob_regex(pattern, kind):
-    """Glob a regex: * no cruza / en rutas (en temas si), ** cruza,
-    ? un caracter que no sea /, [..] clase de caracteres."""
-    i, out = 0, []
-    n = len(pattern)
+def _glob_tokens(pattern, kind="file"):
+    """Tokens glob unificados para match y overlap (misma gramatica):
+    ('lit',c) ('any',) ? sin cruzar / en rutas, ('star',) * sin
+    cruzar /, ('globstar',) ** cruzando / tambien dentro de segmento
+    (a**b, src/**.py), ('globstar_slash',) **/ = cero+ directorios,
+    ('slash_globstar',) /** final = el directorio y todo debajo,
+    ('class',neg,intervalos) clase que NUNCA casa / en rutas
+    ([!a] no cruza directorios; [/] explicito se rechaza al validar).
+    ] inicial en clase es literal incluido en el cuerpo ([]a] casa
+    ] y a; [!]a] niega ambos). Rangos como intervalos: [a-Ω] no se
+    degrada. Clase invalida legada ([z-a]) = literales."""
+    toks, i, n = [], 0, len(pattern)
     while i < n:
         c = pattern[i]
         if c == "*":
             if pattern[i:i + 2] == "**":
-                # **/ = cero o mas directorios; /** final = todo debajo
-                if pattern[i:i + 3] == "**/":
-                    out.append("(?:.*/)?")
-                    i += 3
-                elif i > 0 and pattern[i - 1] == "/" and i + 2 == n:
-                    # /** final casa el directorio y todo debajo;
-                    # el '/' ya emitido se retira y va opcional.
-                    if out and out[-1] == "/":
-                        out.pop()
-                    out.append("(?:/.*)?")
-                    i += 2
+                if pattern[i:i + 3] == "**/" and kind == "file":
+                    toks.append(("globstar_slash",))
+                    toks.append(("globstar_slash_mid",)); i += 3
+                elif kind == "file" and i > 0 and pattern[i - 1] == "/" \
+                        and i + 2 == n:
+                    if toks and toks[-1] == ("lit", "/"):
+                        toks.pop()
+                    toks.append(("slash_globstar",))
+                    toks.append(("slash_globstar_mid",)); i += 2
                 else:
-                    out.append(".*")
-                    i += 2
+                    toks.append(("globstar",)); i += 2
             else:
-                out.append(".*" if kind == "topic" else "[^/]*")
-                i += 1
+                toks.append(("star",)); i += 1
         elif c == "?":
-            out.append("." if kind == "topic" else "[^/]")
-            i += 1
+            toks.append(("any",)); i += 1
         elif c == "[":
             j = i + 1
-            if j < n and pattern[j] == "!":
+            neg = j < n and pattern[j] == "!"
+            if neg:
                 j += 1
+            body_start = j
             if j < n and pattern[j] == "]":
                 j += 1
             while j < n and pattern[j] != "]":
                 j += 1
             if j >= n:
-                out.append(re.escape(c))
-                i += 1
-            else:
-                # [!..] niega; [^..] es clase positiva con '^'
-                # literal (glob, no regex). Clase invalida legada
-                # ([z-a] ya guardada) degrada a literal: nunca
-                # re.error suelto en operaciones de otros.
-                stuff = pattern[i + 1:j].replace("\\", "\\\\")
-                if stuff.startswith("!"):
-                    stuff = "^" + stuff[1:].replace("^", "\\^")
-                elif stuff.startswith("^"):
-                    stuff = "\\" + stuff
-                try:
-                    re.compile("[" + stuff + "]")
-                except re.error:
-                    out.append(re.escape(pattern[i:j + 1]))
+                toks.append(("lit", c)); i += 1
+                continue
+            body = pattern[body_start:j]
+            intervals, k, valid = [], 0, bool(body)
+            while k < len(body):
+                if k + 2 < len(body) and body[k + 1] == "-":
+                    lo, hi = ord(body[k]), ord(body[k + 2])
+                    if hi < lo:
+                        valid = False
+                        break
+                    intervals.append((lo, hi)); k += 3
                 else:
-                    out.append("[" + stuff + "]")
-                i = j + 1
+                    intervals.append((ord(body[k]), ord(body[k])))
+                    k += 1
+            if valid and intervals:
+                toks.append(("class", neg, tuple(intervals)))
+            else:
+                toks.extend(("lit", ch) for ch in pattern[i:j + 1])
+            i = j + 1
         else:
-            out.append(re.escape(c))
-            i += 1
+            toks.append(("lit", c)); i += 1
+    return toks
+
+
+def _glob_regex(pattern, kind):
+    """Compatibilidad: regex equivalente a la gramatica unificada
+    (la clase no casa / en rutas). El matching real usa NFA."""
+    out = []
+    for tok in _glob_tokens(pattern, kind):
+        if tok[0] == "lit":
+            out.append(re.escape(tok[1]))
+        elif tok[0] == "any":
+            out.append("." if kind == "topic" else "[^/]")
+        elif tok[0] == "star":
+            out.append(".*" if kind == "topic" else "[^/]*")
+        elif tok[0] == "globstar":
+            out.append(".*")
+        elif tok[0] == "globstar_slash":
+            out.append("(?:.*/)?")
+        elif tok[0] == "slash_globstar":
+            out.append("(?:/.*)?")
+        elif tok[0] in ("globstar_slash_mid", "slash_globstar_mid"):
+            pass
+        elif tok[0] == "class":
+            chars = "".join(
+                re.escape(chr(lo)) if lo == hi else
+                re.escape(chr(lo)) + "-" + re.escape(chr(hi))
+                for lo, hi in tok[2])
+            if kind == "file" and not tok[1]:
+                out.append("(?![/])[" + chars + "]")
+            elif kind == "file" and tok[1]:
+                out.append("[^/" + chars + "]")
+            else:
+                out.append("[" + ("^" if tok[1] else "") + chars + "]")
     return re.compile("^" + "".join(out) + "$")
 
 
@@ -586,9 +757,25 @@ def _has_glob(p):
 
 def validate_pattern(pattern, kind="file"):
     """Patron aceptable al registrarlo (reserva/suscripcion/evento):
-    clase invalida tipo [z-a] se rechaza aqui, no envenena la
-    pizarra para operaciones posteriores de otros agentes."""
+    cotas de longitud/segmentos/estrellas (sin ReDoS ni overlap
+    explosivo), clase invalida [z-a] y clase con / explicito se
+    rechazan aqui, no envenenan la pizarra para otros agentes."""
     p = norm_path(pattern) if kind == "file" else norm_topic(pattern)
+    if len(p) > MAX_PATTERN_CHARS:
+        raise SystemExit(
+            f"patron demasiado largo: {len(p)} caracteres"
+            f" (max {MAX_PATTERN_CHARS})")
+    if kind == "file" and p.count("/") + 1 > MAX_PATTERN_SEGMENTS:
+        raise SystemExit(
+            f"patron con demasiados segmentos: {p.count('/') + 1}"
+            f" (max {MAX_PATTERN_SEGMENTS})")
+    toks = _glob_tokens(p, kind)
+    stars = sum(1 for t in toks if t[0] in (
+        "star", "globstar", "globstar_slash", "slash_globstar"))
+    if stars > MAX_PATTERN_STARS:
+        raise SystemExit(
+            f"patron con demasiadas estrellas: {stars}"
+            f" (max {MAX_PATTERN_STARS})")
     i, n = 0, len(p)
     while i < n:
         if p[i] != "[":
@@ -597,14 +784,21 @@ def validate_pattern(pattern, kind="file"):
         j = i + 1
         if j < n and p[j] == "!":
             j += 1
+        body_start = j
         if j < n and p[j] == "]":
             j += 1
-        start = j
         while j < n and p[j] != "]":
             j += 1
         if j >= n:
-            break  # '[' sin cerrar: literal, como en _glob_regex
-        body = p[start:j]
+            break  # '[' sin cerrar: literal
+        body = p[body_start:j]
+        if "/" in body and not body.startswith("!"):
+            # [/] o [./] explicitamente cruzando /: la clase no casa
+            # / en rutas; se rechaza en vez de patron muerto.
+            if kind == "file":
+                raise SystemExit(
+                    f"patron invalido: {pattern!r} (la clase [{body}]"
+                    " no puede casar /; usa ** para cruzar directorios)")
         k = 0
         while k < len(body):
             if k + 2 < len(body) and body[k + 1] == "-":
@@ -612,20 +806,101 @@ def validate_pattern(pattern, kind="file"):
                     raise SystemExit(
                         f"patron invalido: {pattern!r} (rango de clase"
                         f" invertido [{body}])")
+                if kind == "file" and ord(body[k]) <= ord("/") \
+                        <= ord(body[k + 2]) and body[k] != "/":
+                    raise SystemExit(
+                        f"patron invalido: {pattern!r} (el rango"
+                        f" [{body}] incluye /; la clase no cruza /)")
                 k += 3
             else:
                 k += 1
         i = j + 1
-    try:
-        _glob_regex(p, kind)
-    except re.error as e:
-        raise SystemExit(f"patron invalido: {pattern!r} ({e})")
     return p
 
 
 def validate_patterns(patterns, kind="file"):
     for p in patterns:
         validate_pattern(p, kind)
+
+
+def _token_matches(tok, ch, kind="file"):
+    kind_tok = tok[0]
+    if kind_tok == "lit":
+        return tok[1] == ch
+    if kind_tok == "any":
+        return kind == "topic" or ch != "/"
+    if kind_tok == "star":
+        return kind == "topic" or ch != "/"
+    if kind_tok in ("globstar", "globstar_slash", "slash_globstar"):
+        return True
+    if kind_tok == "class":
+        if kind == "file" and ch == "/":
+            return False
+        inside = any(lo <= ord(ch) <= hi for lo, hi in tok[2])
+        return inside != tok[1]
+    return False
+
+
+_EPSILON_TOKENS = {"star", "globstar"}
+
+
+def _closure(states, toks):
+    out = set(states)
+    stack = list(states)
+    while stack:
+        i = stack.pop()
+        if i >= len(toks):
+            continue
+        t = toks[i][0]
+        nxt = None
+        if t in _EPSILON_TOKENS or t == "slash_globstar_mid":
+            nxt = i + 1
+        elif t in ("globstar_slash", "slash_globstar"):
+            nxt = i + 2  # saltar el par entero (cero directorios)
+        if nxt is not None and nxt not in out:
+            out.add(nxt); stack.append(nxt)
+    return frozenset(out)
+
+
+def _advance(states, toks, ch, kind="file"):
+    """Un paso del NFA: las estrellas consumen quedandose, el resto
+    avanza. globstar_slash/slash_globstar consumen cualquier cosa
+    (su semantica de / opcional vive en la clausura epsilon mas el
+    consumo libre: **/a casa a y x/a; a/** casa a y a/b)."""
+    nxt = set()
+    for i in states:
+        if i >= len(toks):
+            continue
+        tok = toks[i]
+        t = tok[0]
+        if t == "globstar_slash":
+            nxt.add(i + 1)  # entra en el tramo .*/ obligatorio
+        elif t == "globstar_slash_mid":
+            nxt.add(i)
+            if ch == "/":
+                nxt.add(i + 1)
+        elif t == "slash_globstar":
+            if ch == "/":
+                nxt.add(i + 1)
+        elif t == "slash_globstar_mid":
+            nxt.add(i)
+        elif t in _EPSILON_TOKENS:
+            if _token_matches(tok, ch, kind):
+                nxt.add(i)
+        elif _token_matches(tok, ch, kind):
+            nxt.add(i + 1)
+    return _closure(nxt, toks) if nxt else frozenset()
+
+
+def _nfa_match(toks, value, kind="file"):
+    """Matching DP/NFA sin backtracking: O(tokens x len), un patron
+    *a repetido no cuelga publish ajeno."""
+    states = _closure({0}, toks)
+    for ch in value:
+        states = _advance(states, toks, ch, kind)
+        if not states:
+            return False
+    return len(toks) in states
 
 
 def pattern_match(pattern, value, kind="file"):
@@ -642,11 +917,9 @@ def pattern_match(pattern, value, kind="file"):
         return True
     if not _has_glob(pattern):
         return value.startswith(pattern + "/")
-    if _glob_regex(pattern, kind).match(value):
+    if _nfa_match(_glob_tokens(pattern, kind), value, kind):
         return True
     if kind == "file" and not _has_glob(value):
-        # El evento habla de un directorio: afecta a suscritos cuyo
-        # patron casa algo bajo el (*/a.py afecta a src).
         return patterns_overlap(pattern, value)
     return False
 
@@ -656,141 +929,64 @@ def match_any(patterns, values, kind="file"):
 
 
 def _segment_tokens(seg):
-    """Tokens de un segmento glob: ('lit',c) ('any',) ('star',)
-    ('class', neg, frozenset). [!..] niega, [^..] es positiva con
-    '^' literal. Clase invalida legada = literales."""
-    toks, i, n = [], 0, len(seg)
-    while i < n:
-        c = seg[i]
-        if c == "*":
-            toks.append(("star",)); i += 1
-        elif c == "?":
-            toks.append(("any",)); i += 1
-        elif c == "[":
-            j = i + 1
-            neg = j < n and seg[j] == "!"
-            if neg:
-                j += 1
-            if j < n and seg[j] == "]":
-                j += 1
-            start = j
-            while j < n and seg[j] != "]":
-                j += 1
-            if j >= n:
-                toks.append(("lit", c)); i += 1
-                continue
-            body, chars, k, valid = seg[start:j], set(), 0, True
-            while k < len(body):
-                if k + 2 < len(body) and body[k + 1] == "-":
-                    lo, hi = ord(body[k]), ord(body[k + 2])
-                    if hi < lo or hi - lo > 512:
-                        valid = False
-                        break
-                    chars.update(chr(x) for x in range(lo, hi + 1))
-                    k += 3
-                else:
-                    chars.add(body[k]); k += 1
-            if valid and chars:
-                toks.append(("class", neg, frozenset(chars)))
-            else:
-                toks.extend(("lit", ch) for ch in seg[i:j + 1])
-            i = j + 1
-        else:
-            toks.append(("lit", c)); i += 1
-    return toks
-
-
-def _token_matches(tok, ch):
-    if tok[0] == "lit":
-        return tok[1] == ch
-    if tok[0] in ("any", "star"):
-        return ch != "/"
-    return (ch in tok[2]) != tok[1] and ch != "/"
+    return _glob_tokens(seg, "file")
 
 
 def _segment_overlap(a, b):
-    """Interseccion exacta de dos segmentos glob (NFA producto):
-    existe una cadena que casa ambos. Sin falsos positivos de
-    clases negadas/prefijos ni falsos negativos."""
+    return patterns_overlap(a, b)
+
+
+def patterns_overlap(p1, p2):
+    """Solape entre dos patrones de ruta con la MISMA gramatica que
+    pattern_match: existe una ruta que casa ambos, contando que un
+    literal es tambien directorio ('src' solapa con '*/a.py').
+    NFA producto sobre la cadena entera: ** dentro de segmento y
+    clases se comportan igual que en el match. Representantes por
+    fronteras de intervalos de clase (sin expandir rangos)."""
+    a, b = norm_path(p1), norm_path(p2)
+    if not a or not b:
+        return False
     if a == b:
         return True
-    ta, tb = _segment_tokens(a), _segment_tokens(b)
-    reps = set()
+    if not _has_glob(a):
+        a = a + "/**"
+    if not _has_glob(b):
+        b = b + "/**"
+    ta, tb = _glob_tokens(a), _glob_tokens(b)
+    # Patron legado enorme ya guardado: conservador (conflicto) en
+    # vez de explotar; los nuevos se acotan al validar.
+    if len(ta) > 512 or len(tb) > 512:
+        return True
+    reps = {"/"}
     for tok in ta + tb:
         if tok[0] == "lit":
             reps.add(tok[1])
         elif tok[0] == "class":
-            reps.update(tok[2])
-    reps.discard("/")
+            for lo, hi in tok[2]:
+                for cp in (lo - 1, lo, hi, hi + 1):
+                    if 0x20 <= cp <= 0x2FFFF and chr(cp) != "/":
+                        reps.add(chr(cp))
     other = "\ue000"
     while other in reps:
         other = chr(ord(other) + 1)
     reps.add(other)
-
-    def closure(states, toks):
-        out = set(states)
-        stack = list(states)
-        while stack:
-            i = stack.pop()
-            if i < len(toks) and toks[i][0] == "star" \
-                    and i + 1 not in out:
-                out.add(i + 1); stack.append(i + 1)
-        return frozenset(out)
-
-    start = (closure({0}, ta), closure({0}, tb))
+    start = (_closure({0}, ta), _closure({0}, tb))
     seen, stack = {start}, [start]
     while stack:
         sa, sb = stack.pop()
         if len(ta) in sa and len(tb) in sb:
             return True
         for ch in reps:
-            na = {i if ta[i][0] == "star" else i + 1
-                  for i in sa if i < len(ta)
-                  and _token_matches(ta[i], ch)}
+            na = _advance(sa, ta, ch)
             if not na:
                 continue
-            nb = {j if tb[j][0] == "star" else j + 1
-                  for j in sb if j < len(tb)
-                  and _token_matches(tb[j], ch)}
+            nb = _advance(sb, tb, ch)
             if not nb:
                 continue
-            state = (closure(na, ta), closure(nb, tb))
+            state = (na, nb)
             if state not in seen:
                 seen.add(state); stack.append(state)
     return False
-
-
-def patterns_overlap(p1, p2):
-    """Solape entre dos patrones de ruta: existe una ruta que casa
-    ambos, contando que un literal es tambien directorio (casa lo
-    que cuelga de el: 'src' solapa con '*/a.py'). DP por segmentos
-    con **; el lado literal se expande a literal/**."""
-    a, b = norm_path(p1), norm_path(p2)
-    if not a or not b:
-        return False
-    if a == b:
-        return True
-    sa = a.split("/") + ([] if _has_glob(a) else ["**"])
-    sb = b.split("/") + ([] if _has_glob(b) else ["**"])
-    from functools import lru_cache
-
-    @lru_cache(maxsize=None)
-    def rec(i, j):
-        if i == len(sa) and j == len(sb):
-            return True
-        if i < len(sa) and sa[i] == "**":
-            if rec(i + 1, j):
-                return True
-            return j < len(sb) and rec(i, j + 1)
-        if j < len(sb) and sb[j] == "**":
-            if rec(i, j + 1):
-                return True
-            return i < len(sa) and rec(i + 1, j)
-        if i >= len(sa) or j >= len(sb):
-            return False
-        return _segment_overlap(sa[i], sb[j]) and rec(i + 1, j + 1)
-
-    return rec(0, 0)
 
 
 def _static_prefix(pattern):
@@ -1041,6 +1237,21 @@ def _schema_gaps(db):
     return missing_tables, missing_cols
 
 
+def _legacy_migratable_gaps(db, version):
+    """(migrable, miss_t, miss_c): uv==2 solo migra si faltan
+    unicamente columnas post-791e8f0 y ninguna tabla; uv<2 es
+    legado antiguo (core comprobado aparte) y migra aditivo;
+    uv actual exige esquema completo."""
+    miss_t, miss_c = _schema_gaps(db)
+    if version < 2:
+        return True, miss_t, miss_c
+    if version == 2:
+        bad_cols = {(t, c) for t, cols in miss_c.items() for c in cols} \
+            - LEGACY_MIGRATABLE_COLUMNS
+        return (not miss_t and not bad_cols), miss_t, miss_c
+    return (not miss_t and not miss_c), miss_t, miss_c
+
+
 def _is_board_schema(db):
     """True si es pizarra (legada o actual) o db vacia; False si es
     una db ajena con tablas que no son de pizarra."""
@@ -1061,7 +1272,9 @@ def norm_location(loc):
     dependencia@version en minusculas sin espacios."""
     t = _visible_text(loc)
     m = re.match(r"^(.*?)\s*:\s*(\d+)(?:\s*[-:]\s*(\d+))?$", t)
-    if m and m.group(1).strip() and "://" not in t:
+    if m and m.group(1).strip() and "://" not in t \
+            and len(m.group(2)) <= 8 \
+            and (m.group(3) is None or len(m.group(3)) <= 8):
         line = int(m.group(2))
         end = f"-{int(m.group(3))}" if m.group(3) else ""
         return f"{norm_path(m.group(1))}:{line}{end}"
@@ -1077,6 +1290,8 @@ def valid_location(loc):
         return False
     m = re.fullmatch(r"(.+?)\s*:\s*(\d+)(?:\s*[-:]\s*(\d+))?", t)
     if m:
+        if len(m.group(2)) > 8 or (m.group(3) and len(m.group(3)) > 8):
+            return False
         path = m.group(1)
         line = int(m.group(2))
         return (bool(re.search(r"[\w]", path, re.UNICODE))
@@ -1153,10 +1368,30 @@ def _migrate(db):
                    (run["run_id"],))
         db.execute("UPDATE usage SET run_id=? WHERE run_id IS NULL",
                    (run["run_id"],))
-        if not jlist(run["modes_visited"]) and run["mode"]:
-            db.execute("UPDATE run SET modes_visited=? WHERE id=1",
-                       (json.dumps([f"{run['mode']}/"
-                                    f"{run['level'] or 'estandar'}"]),))
+        if not jlist(run["modes_visited"]):
+            # Legado 791e8f0 sin modes_visited: reconstruir desde
+            # los mode-change historicos (from del primero + to de
+            # cada uno + vigente), no solo el modo final.
+            visited = []
+            for e in db.execute(
+                    "SELECT meta FROM events WHERE type='mode-change'"
+                    " AND status<>'rejected' ORDER BY seq"):
+                mm = meta_of(e)
+                for key in ("from", "to"):
+                    try:
+                        mo, le = _parse_mode_level(mm.get(key), key)
+                    except SystemExit:
+                        continue
+                    entry = f"{mo}/{le or 'estandar'}"
+                    if entry not in visited:
+                        visited.append(entry)
+            if run["mode"]:
+                entry = f"{run['mode']}/{run['level'] or 'estandar'}"
+                if entry not in visited:
+                    visited.append(entry)
+            if visited:
+                db.execute("UPDATE run SET modes_visited=? WHERE id=1",
+                           (json.dumps(visited),))
     for e in db.execute("SELECT seq,meta FROM events"
                         " WHERE type='finding'"
                         " AND location_norm IS NULL").fetchall():
@@ -1249,12 +1484,13 @@ def connect(path, allow_create=False, read_only=False):
             raise SystemExit(
                 f"no es una pizarra: {path} (faltan tablas/columnas del"
                 " esquema); no se migra ni se adopta una db ajena")
-        if version == SCHEMA_VERSION and _tables(db) and not read_only:
-            # uv actual pero esquema incompleto = datos borrados
-            # (tabla/columna caida): migrar recrearia vacio en
-            # silencio. Legado uv<actual si migra.
-            miss_t, miss_c = _schema_gaps(db)
-            if miss_t or miss_c:
+        if _tables(db) and not read_only and version >= 2:
+            # uv actual incompleto = datos borrados: no recrear vacio.
+            # uv=2 legado 791e8f0: solo faltan columnas post-791 y
+            # migra aditivo; tabla/columna nucleo caida se rechaza.
+            migrable, miss_t, miss_c = _legacy_migratable_gaps(
+                db, version)
+            if not migrable:
                 db.close()
                 raise SystemExit(
                     f"pizarra actual incompleta: faltan tablas {miss_t}"
@@ -1418,7 +1654,8 @@ def is_lead(row):
     'sin liderazgo' o 'principalmente verificador' no lideran."""
     if row is None:
         return False
-    return (norm_agent(row["name"]) in ("lider", "coordinador")
+    return (norm_agent(row["name"]) in (
+                "lider", "coordinador", "coordinadora")
             or _norm_word(row["role"] or "") in LEAD_ROLES)
 
 
@@ -1579,7 +1816,7 @@ def validate_event(type_, meta, reply_to):
         if _expiry_dt(meta["date"]) is None:
             raise SystemExit("evento source: meta.date fecha ISO valida"
                              " obligatoria")
-        meta["independence_group"] = _norm_word(
+        meta["independence_group"] = _norm_group(
             meta["independence_group"])
         if not meta["independence_group"]:
             raise SystemExit("evento source: meta.independence_group"
@@ -1773,7 +2010,7 @@ def validate_event(type_, meta, reply_to):
                              + "|".join(sorted(DISCLOSURE_STATUSES)))
         if "cve" in meta:
             cve = str(meta["cve"]).strip().upper()
-            m = re.fullmatch(r"CVE-(\d{4})-(\d{4,})", cve)
+            m = re.fullmatch(r"CVE-(\d{4})-(\d{4,10})", cve)
             year = int(m.group(1)) if m else 0
             if not m or not (1999 <= year <=
                              datetime.now(timezone.utc).year + 1) \
@@ -1858,6 +2095,14 @@ def publish(db, author, type_, summary, severity="info",
         raise SystemExit(f"confianza invalida: {confidence}")
     if not _visible_text(summary):
         raise SystemExit("summary vacio (sin caracteres visibles)")
+    for _what, _val, _max in (("summary", summary, MAX_SUMMARY_CHARS),
+                              ("detail", detail or "", MAX_TEXT_CHARS),
+                              ("evidence", evidence or "",
+                               MAX_TEXT_CHARS)):
+        if len(_val) > _max:
+            raise SystemExit(
+                f"{_what} demasiado largo: {len(_val)} caracteres"
+                f" (max {_max})")
     _check_clean(summary, "summary")
     _check_clean(detail or "", "detail")
     _check_clean(evidence or "", "evidence")
@@ -1902,6 +2147,36 @@ def publish(db, author, type_, summary, severity="info",
     if type_ in ("placement", "disclosure") and "status" in raw_meta:
         meta["status"] = raw_meta["status"]
     validate_event(type_, meta, reply_to)
+    approval_stamp = None
+    if type_ == "approval":
+        obj = _approval_object(meta.get("scope"))
+        if obj is not None:
+            kind, ident = obj
+            if kind == "finding":
+                target_ev = db.execute(
+                    "SELECT * FROM events WHERE seq=?",
+                    (ident,)).fetchone()
+                if not target_ev or target_ev["type"] != "finding" \
+                        or (target_ev["run_id"]
+                            and target_ev["run_id"] != run["run_id"]):
+                    raise SystemExit(
+                        "approval retest_exception: el finding"
+                        f" #{ident} no existe todavia; no se aprueba"
+                        " un objeto futuro")
+            else:
+                task_row = db.execute(
+                    "SELECT * FROM tasks WHERE id=?",
+                    (ident,)).fetchone()
+                if not task_row or (task_row["run_id"]
+                                    and task_row["run_id"]
+                                    != run["run_id"]):
+                    raise SystemExit(
+                        "approval parity_exempt: la tarea"
+                        f" {ident!r} no existe todavia; no se aprueba"
+                        " un objeto futuro")
+            approval_stamp = {
+                "kind": kind, "id": ident,
+                "sha256": _object_fingerprint(db, kind, ident)}
 
     old = None
     if supersedes is not None:
@@ -2092,7 +2367,10 @@ def publish(db, author, type_, summary, severity="info",
     stored_meta = dict(meta)
     stored_meta["_board"] = {"routing": routing,
                              "recipients": recipients or None,
-                             "delivered_to": delivered}
+                             "delivered_to": delivered,
+                             "author_lead": bool(is_lead(author_row))}
+    if approval_stamp is not None:
+        stored_meta["_board"]["approval_object"] = approval_stamp
     status = "verified" if confidence == "verified" else "proposed"
     with write_txn(db):
         run_now = require_open_run(db, "publicar")
@@ -2302,6 +2580,68 @@ def _vigente_events(db, type_=None):
             if e["seq"] not in superseded]
 
 
+def _event_chain(db, event):
+    """Cadena supersedes completa [original ... vigente]. La
+    independencia se mide contra TODOS sus autores: superseder el
+    finding/question ajeno no lava la autoria original."""
+    chain, seen, cur = [], set(), event
+    while cur is not None and cur["seq"] not in seen:
+        seen.add(cur["seq"])
+        chain.append(cur)
+        sup = cur["supersedes"] if "supersedes" in cur.keys() else None
+        if not sup:
+            break
+        cur = db.execute("SELECT * FROM events WHERE seq=?",
+                         (sup,)).fetchone()
+    chain.reverse()
+    return chain
+
+
+def _chain_authors(db, event):
+    return {norm_agent(e["author"]) for e in _event_chain(db, event)}
+
+
+def _object_fingerprint(db, kind, ident):
+    """Huella del objeto aprobado (finding/tarea) sin campos
+    mutables de verdict/lease: si el contenido cambia tras la
+    approval, la huella deja de casar y la approval no vale."""
+    if kind == "finding":
+        e = db.execute("SELECT * FROM events WHERE seq=?",
+                       (ident,)).fetchone()
+        if not e:
+            return None
+        m = {k: v for k, v in meta_of(e).items()
+             if k not in RESERVED_META and k != "_board"}
+        payload = [e["seq"], e["author"], e["type"], e["summary"],
+                   e["detail"], e["evidence"], m]
+    else:
+        t = db.execute("SELECT * FROM tasks WHERE id=?",
+                       (ident,)).fetchone()
+        if not t:
+            return None
+        payload = [t["id"], t["title"], t["detail"],
+                   jlist(t["depends_on"]), jlist(t["files"]),
+                   meta_of(t)]
+    return hashlib.sha256(json.dumps(
+        payload, sort_keys=True, ensure_ascii=False,
+        default=str).encode()).hexdigest()
+
+
+def _approval_object(scope):
+    """(kind, ident) si el scope referencia un objeto concreto
+    (retest_exception:<seq> / parity_exempt:<task>), si no None."""
+    if not isinstance(scope, str):
+        return None
+    if scope.startswith("retest_exception:"):
+        ident = scope.split(":", 1)[1]
+        if ident.isdigit() and len(ident) <= 18:
+            return ("finding", int(ident))
+        return ("finding", -1)
+    if scope.startswith("parity_exempt:"):
+        return ("task", scope.split(":", 1)[1])
+    return None
+
+
 def _visited_modes(run):
     """[(mode, max_level)] visitados, incluido el vigente."""
     seen = {}
@@ -2321,8 +2661,13 @@ def _visited_modes(run):
 
 def _approval_for(db, scope, exclude_author=None, lead_or=None):
     """Approval vigente (scope exacto, sin caducar) de otro agente.
-    lead_or: conjunto de autores tambien validos ademas de lider
-    (p.ej. el verificador). Sin lead_or vale cualquier otro."""
+    lead_or: conjunto de autores tambien validos ademas de lider.
+    Si el scope referencia un objeto (retest_exception/parity_exempt)
+    la approval debe ser POSTERIOR al objeto, llevar la huella del
+    objeto registrada por la pizarra al publicarse y casar con el
+    contenido actual: una approval pre-registrada con seq/tarea
+    futura y hash arbitrario no satisface la puerta."""
+    obj = _approval_object(scope)
     for e in _vigente_events(db, "approval"):
         m = meta_of(e)
         if m.get("scope") != scope:
@@ -2330,13 +2675,25 @@ def _approval_for(db, scope, exclude_author=None, lead_or=None):
         exp = _expiry_dt(m.get("expires"))
         if exp is None or exp <= datetime.now(timezone.utc):
             continue
-        if exclude_author and norm_agent(e["author"]) == \
-                norm_agent(exclude_author):
+        if exclude_author and norm_agent(exclude_author) in \
+                _chain_authors(db, e):
             continue
         if lead_or is not None and not is_lead(find_agent(db, e["author"])) \
                 and norm_agent(e["author"]) not in {
                     norm_agent(x) for x in lead_or if x}:
             continue
+        if obj is not None:
+            kind, ident = obj
+            stamp = (meta_of(e).get("_board") or {}).get(
+                "approval_object") or {}
+            if stamp.get("kind") != kind \
+                    or str(stamp.get("id")) != str(ident):
+                continue
+            if kind == "finding" and e["seq"] <= ident:
+                continue
+            current = _object_fingerprint(db, kind, ident)
+            if current is None or stamp.get("sha256") != current:
+                continue
         return e
     return None
 
@@ -2367,10 +2724,15 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
             missing = []
             for d in fv["confirmed"]:
                 m = d["meta"]
-                def _retest_ok(e, d=d, m=m):
+                finding_row = db.execute(
+                    "SELECT * FROM events WHERE seq=?",
+                    (d["seq"],)).fetchone()
+                chain_authors = _chain_authors(db, finding_row) \
+                    if finding_row else {norm_agent(d["author"])}
+                def _retest_ok(e, d=d, m=m, chain_authors=chain_authors):
                     if meta_of(e).get("retest_of") != d["seq"]:
                         return False
-                    if norm_agent(e["author"]) == norm_agent(d["author"]):
+                    if norm_agent(e["author"]) in chain_authors:
                         return False
                     after = m.get("verdict_after_seq")
                     if isinstance(after, int):
@@ -2391,19 +2753,45 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
             checks["confirmados_con_retest"] = not missing
     elif mode == "refactorizar":
         zv = zones_view(db)
-        exempt_tasks = [t for t in db.execute(
-            "SELECT * FROM tasks WHERE run_id=?", (run["run_id"],))
-            if _parity_exempt_reason(t)]
-        # Exenta solo cuenta aprobada por otro agente (approval
-        # scope parity_exempt:<task>); autodeclarada sola no cierra.
+        all_tasks = list(db.execute(
+            "SELECT * FROM tasks WHERE run_id=?", (run["run_id"],)))
+        exempt_tasks = [t for t in all_tasks if _parity_exempt_reason(t)]
         exempt = [t for t in exempt_tasks if _approval_for(
             db, f"parity_exempt:{t['id']}",
             exclude_author=t["owner"]) is not None]
-        if not hard_only or zv["total"] or exempt_tasks:
+        # Zonas declaradas alguna vez (historial en meta reservada):
+        # redefinir meta.zone a otra zona o borrarla no lava la
+        # paridad de la original. Solo la retira una approval de
+        # lider scope zone_change:<task>:<zona>-><nueva|->.
+        migrated = {z["zone"] for z in zv["zones"] if z["migrated"]}
+        declared_missing = []
+        no_zone = []
+        for t in all_tasks:
+            tm = meta_of(t)
+            declared = list(tm.get("_zones_declared") or [])
+            if tm.get("zone") and tm["zone"] not in declared:
+                declared.append(tm["zone"])
+            if not declared and t not in exempt_tasks:
+                no_zone.append(t["id"])
+            for zone in declared:
+                if zone in migrated:
+                    continue
+                if t in exempt and zone == tm.get("zone"):
+                    continue
+                dropped = any(
+                    _approval_for(
+                        db, f"zone_change:{t['id']}:{zone}->{nueva}",
+                        exclude_author=t["owner"],
+                        lead_or=set()) is not None
+                    for nueva in (tm.get("zone") or "-", "-"))
+                if not dropped:
+                    declared_missing.append((t["id"], zone))
+        if not hard_only or zv["total"] or exempt_tasks or all_tasks:
             checks["paridad_completa"] = \
                 (zv["total"] + len(exempt)) >= 1 and \
                 zv["migrated"] == zv["total"] and \
-                len(exempt) == len(exempt_tasks)
+                len(exempt) == len(exempt_tasks) and \
+                not declared_missing and not no_zone
     elif mode == "optimizar":
         pair = _measurement_pair(db, None)
         if not hard_only or _vigente_events(db, "measurement"):
@@ -2543,10 +2931,15 @@ def success_criteria(db, run, errors_after=None, errors_before=None):
 
 
 def _valid_final_report(db, run):
-    """Ultimo final-report vigente del run, no rechazado/superado,
-    de lider/coordinador. None si no hay valido."""
+    """Ultimo final-report vigente del run de quien era lider AL
+    PUBLICARLO (sello _board.author_lead): hacerse lider despues no
+    valida un informe de verificador, ni dejar de serlo invalida el
+    de un lider. Legado sin sello: rol actual."""
     for e in reversed(_vigente_events(db, "final-report")):
-        if is_lead(find_agent(db, e["author"])):
+        stamp = (meta_of(e).get("_board") or {}).get("author_lead")
+        if stamp is True:
+            return e
+        if stamp is None and is_lead(find_agent(db, e["author"])):
             return e
     return None
 
@@ -2587,7 +2980,8 @@ def _run_usage(db, run):
 
 def _cost_known(db, run):
     u = _run_usage(db, run)
-    return u["c"] > 0 and (u["i"] + u["o"] > 0 or u["u"] > 0)
+    return u["c"] > 0 and (u["i"] + u["o"] > 0
+                           or u["u"] >= MIN_COST_USD)
 
 
 def cmd_close(db, a):
@@ -2643,10 +3037,23 @@ def cmd_close(db, a):
         if a.outcome != "success" and not (a.reason or "").strip():
             raise SystemExit("close no-success exige --reason")
         if agent:
-            agent = canon_agent(db, agent)
+            # Firmar informe o coste exige agente activo: planned/
+            # done no firman el cierre (417/389).
+            if len(rep_given) == 3 or a.input_tokens or \
+                    a.output_tokens or a.cost_usd:
+                agent = require_active_agent(db, agent, "agente")["name"]
+            else:
+                agent = canon_agent(db, agent)
         # Coste capturado en el cierre: >0 real o motivo desconocido.
         in_tok, out_tok, usd = a.input_tokens, a.output_tokens, a.cost_usd
-        close_cost = (in_tok or 0) + (out_tok or 0) > 0 or (usd or 0) > 0
+        close_cost = (in_tok or 0) + (out_tok or 0) > 0 or \
+            (usd or 0) >= MIN_COST_USD
+        if (usd or 0) > 0 and not (in_tok or out_tok) \
+                and usd < MIN_COST_USD:
+            raise SystemExit(
+                f"coste de {usd} USD sin tokens no es coste conocido"
+                f" (minimo {MIN_COST_USD} USD o tokens >=1); pasa"
+                " coste real o --cost-unknown-reason")
         if (in_tok is not None or out_tok is not None
                 or usd is not None) and not close_cost:
             raise SystemExit(
@@ -2702,6 +3109,11 @@ def cmd_close(db, a):
                 raise SystemExit(
                     "informe final solo de lider/coordinador:"
                     f" {author} tiene rol {author_row['role']!r}")
+            for _val in rep:
+                if len(_val) > MAX_TEXT_CHARS:
+                    raise SystemExit(
+                        "informe final demasiado largo"
+                        f" (max {MAX_TEXT_CHARS} caracteres por campo)")
             meta = {"resultado": rep[0].strip(),
                     "evidencia": rep[1].strip(),
                     "pendiente": rep[2].strip()}
@@ -2715,23 +3127,22 @@ def cmd_close(db, a):
                  rep[0].strip(), rep[1].strip(), "[]", "[]", "verified",
                  json.dumps({"_board": {"routing": "close",
                                         "recipients": None,
-                                        "delivered_to": []}, **meta}),
+                                        "delivered_to": [],
+                                        "author_lead": True}, **meta}),
                  run["run_id"]))
             report_seq = cur.lastrowid
             db.execute("UPDATE run SET reconciled_seq=? WHERE id=1",
                        (report_seq,))
-        # Coste: en re-cierre, el mismo coste ya registrado no se
-        # duplica (idempotencia por valores+agente+run).
+        # Coste: el mismo coste ya registrado por el mismo agente
+        # (cost previo o re-cierre) no se duplica en el cierre.
         cost_inserted = False
         if close_cost:
-            duplicate = False
-            if reclose:
-                duplicate = db.execute(
-                    "SELECT 1 FROM usage WHERE run_id=? AND"
-                    " input_tokens=? AND output_tokens=? AND cost_usd=?"
-                    " AND COALESCE(agent,'')=COALESCE(?,'') LIMIT 1",
-                    (run["run_id"], in_tok or 0, out_tok or 0, usd or 0,
-                     agent)).fetchone() is not None
+            duplicate = agent is not None and db.execute(
+                "SELECT 1 FROM usage WHERE run_id=? AND"
+                " input_tokens=? AND output_tokens=? AND cost_usd=?"
+                " AND agent=? LIMIT 1",
+                (run["run_id"], in_tok or 0, out_tok or 0, usd or 0,
+                 agent)).fetchone() is not None
             if not duplicate:
                 db.execute(
                     "INSERT INTO usage(task_id,agent,provider,model,"
@@ -3022,6 +3433,11 @@ def cmd_task(db, a):
         a.parent = _visible_text(a.parent)
     if not a.id or not _visible_text(a.title):
         raise SystemExit("tarea y titulo con caracteres visibles")
+    if len(a.title) > MAX_TITLE_CHARS or \
+            len(a.detail or "") > MAX_TEXT_CHARS:
+        raise SystemExit(
+            f"titulo/detalle de tarea demasiado largo"
+            f" (max {MAX_TITLE_CHARS}/{MAX_TEXT_CHARS} caracteres)")
     meta = strip_reserved(parse_meta(a.meta))
     _check_clean(meta, "meta")
     depends = sorted(set(csv(a.depends)))
@@ -3029,6 +3445,8 @@ def cmd_task(db, a):
         raise SystemExit("tarea no puede depender de si misma")
     files = norm_files(csv(a.files))
     validate_patterns(files, "file")
+    if getattr(a, "by", None):
+        require_active_agent(db, a.by, "agente")
     with write_txn(db):
         existing = db.execute("SELECT * FROM tasks WHERE id=?",
                               (a.id,)).fetchone()
@@ -3041,7 +3459,7 @@ def cmd_task(db, a):
                 raise SystemExit(
                     f"tarea {a.id} ya existe: redefinirla exige"
                     " --by <agente> (y token si tiene dueno)")
-            by_row = require_agent(db, by)
+            by_row = require_active_agent(db, by, "agente")
             by = by_row["name"]
             owner = existing["owner"]
             if not owner and not is_lead(by_row):
@@ -3086,6 +3504,19 @@ def cmd_task(db, a):
                 row = db.execute("SELECT parent_id FROM tasks WHERE id=?",
                                  (cur,)).fetchone()
                 cur = row["parent_id"] if row else None
+        # Historial de zonas declaradas (meta reservada): redefinir
+        # meta.zone no borra la zona original de la puerta paridad.
+        declared = []
+        if existing:
+            declared = list(meta_of(existing).get(
+                "_zones_declared") or [])
+            old_zone = meta_of(existing).get("zone")
+            if old_zone and old_zone not in declared:
+                declared.append(old_zone)
+        if meta.get("zone") and meta["zone"] not in declared:
+            declared.append(meta["zone"])
+        if declared:
+            meta["_zones_declared"] = declared
         db.execute(
             "INSERT INTO tasks(id,title,detail,depends_on,files,"
             "created_at,namespace,parent_id,meta,run_id)"
@@ -3260,33 +3691,53 @@ def done_gates(db, task):
     if mode == "crear" and meta_of(task).get("phase0") is not True:
         if not _vigente_events(db, "phase0"):
             raise SystemExit("modo crear: sin phase0 no se cierra tarea")
-    zone = meta_of(task).get("zone")
-    if mode == "refactorizar" and not zone and \
+    tm = meta_of(task)
+    zone = tm.get("zone")
+    declared = list(tm.get("_zones_declared") or [])
+    if zone and zone not in declared:
+        declared.append(zone)
+    if mode == "refactorizar" and not declared and \
             not _parity_exempt_reason(task):
         raise SystemExit(
             "modo refactorizar: tarea sin meta.zone no se cierra"
             " (paridad no evadible; o meta.parity_exempt con motivo"
             " real >=10 caracteres)")
-    if zone:
+    # Toda zona declarada alguna vez exige paridad verde completa,
+    # salvo retirada aprobada por lider (zone_change) o exencion
+    # aprobada de la tarea para su zona vigente.
+    for zone in declared:
         latest = None
         for e in _vigente_events(db, "parity-result"):
             if meta_of(e).get("zone") == zone:
                 latest = meta_of(e)
+        if latest is not None and latest.get("green") and \
+                (latest.get("old_remaining") or 0) == 0:
+            continue
+        if zone == tm.get("zone") and _parity_exempt_reason(task) \
+                and _approval_for(
+                    db, f"parity_exempt:{task['id']}",
+                    exclude_author=task["owner"]) is not None:
+            continue
+        if any(_approval_for(
+                db, f"zone_change:{task['id']}:{zone}->{nueva}",
+                exclude_author=task["owner"], lead_or=set())
+               is not None
+               for nueva in (tm.get("zone") or "-", "-")):
+            continue
         if latest is None:
             raise SystemExit(
                 f"zona {zone}: sin parity-result; no se cierra sin paridad")
         if not latest.get("green"):
             raise SystemExit(f"zona {zone}: paridad en rojo; no se cierra")
-        if (latest.get("old_remaining") or 0) > 0:
-            raise SystemExit(
-                f"zona {zone}: paridad incompleta, quedan "
-                f"{latest['old_remaining']} usos de lo viejo; no se cierra")
+        raise SystemExit(
+            f"zona {zone}: paridad incompleta, quedan "
+            f"{latest['old_remaining']} usos de lo viejo; no se cierra")
 
 
 def _check_actor(db, task, by, token, action):
     if not by:
         raise SystemExit(f"{action} exige --by <agente>")
-    by_row = require_agent(db, by)
+    by_row = require_active_agent(db, by, "agente")
     by = by_row["name"]
     owner = task["owner"]
     if owner:
@@ -3336,13 +3787,24 @@ def _structured_evidence(db, task, by):
 
 
 def _evidence_declares_failure(evidence):
-    """Fallo declarado en evidencia de done, sin invisibles que lo
-    escondan ('fall<ZW>aron') y con negacion simple ('sin fallos',
-    'no hay fallos', 'no fallaron' no bloquean)."""
-    t = _norm_word(evidence)
-    t = re.sub(r"\b(sin|ningun|ninguna|no hay|no hubo)\s+"
-               r"(fallos?|failures?|errores)\b", " ", t)
-    t = re.sub(r"\bno\s+(fallaron|fallo|failed)\b", " ", t)
+    """Fallo declarado en evidencia de done: esqueleto confundeable
+    ('fаllaron' cirilico, 'fall<ZW>aron'), guiones como espacio
+    ('en-rojo', 'sin-probar'), errores/failing/broken cuentan, y
+    negaciones reales no bloquean ('sin fallos', 'cero fallos',
+    '0 fallos', 'sin errores ni fallos', 'no se detectaron fallos',
+    'nunca fallaron'). 'sin fallos pero fallaron' si bloquea."""
+    t = _skeleton(evidence).replace("-", " ").replace("_", " ")
+    t = " " + re.sub(r"[^0-9a-zñ ]+", " ", t) + " "
+    t = re.sub(r"\s+", " ", t)
+    neg = (r"(?:sin|ningun|ninguna|ninguno|cero|0|no hay|no hubo|"
+           r"no se detectaron|no se encontraron|no se observo|"
+           r"no se observaron|nunca hubo)")
+    t = re.sub(r"\b" + neg + r"\s+"
+               r"(?:fallos?|failures?|errores|errors?)\b", " ", t)
+    t = re.sub(r"\bni\s+(?:fallos?|failures?|errores|errors?)\b",
+               " ", t)
+    t = re.sub(r"\b(?:no|nunca)\s+(?:fallaron|fallo|failed|failing)\b",
+               " ", t)
     return any(w in t for w in FAILURE_EVIDENCE)
 
 
@@ -3496,14 +3958,20 @@ def apply_verdict(db, seq, by, status, final_severity, reason,
                 f"verdict/reject sobre #{seq} superado: no esta"
                 " vigente (un verdict latente resucitaria al"
                 " rechazar el reemplazo)")
-        if is_reject and e["type"] in GOVERNANCE_TYPES \
-                and not is_lead(by_row):
+        if is_reject and e["type"] not in VERDICT_TYPES:
+            # Retirar lo propio vale; rechazar nota/discovery/etc.
+            # ajeno solo lider (final-report incluido). Finding/claim
+            # reject es verdict: autor no, verificador si.
+            if norm_agent(by) != norm_agent(e["author"]) \
+                    and not is_lead(by_row):
+                raise SystemExit(
+                    f"reject de {e['type']} ajeno: solo su autor"
+                    f" ({e['author']}) o lider/coordinador")
+        elif norm_agent(by) in _chain_authors(db, e):
             raise SystemExit(
-                f"reject de {e['type']} ajeno: solo lider/coordinador")
-        if norm_agent(by) == norm_agent(e["author"]):
-            raise SystemExit(
-                f"verdict prohibido: {by} es el autor del {e['type']} "
-                f"#{seq}; verifica otro agente registrado")
+                f"verdict prohibido: {by} es autor (o de la cadena"
+                f" supersedes) del {e['type']} #{seq}; verifica otro"
+                " agente registrado")
         if status == "confirmed" and not _clean_text(evidence, 2):
             raise SystemExit(
                 "verdict confirmed exige --evidence real"
@@ -3607,7 +4075,7 @@ def cmd_answer(db, a):
     if q["status"] == "rejected" or q["seq"] in _superseded_seqs(db):
         raise SystemExit("pregunta rechazada/superada no se responde")
     author = canon_agent(db, a.author)
-    if norm_agent(author) == norm_agent(q["author"]):
+    if norm_agent(author) in _chain_authors(db, q):
         raise SystemExit("auto-respuesta no cuenta: responde otro agente")
     out(publish(db, author, "note", a.text, severity="important",
                 confidence="verified", topics=jlist(q["topics"]),
@@ -3842,12 +4310,16 @@ def board_state(db):
             _vigente_events(db, "blocker")[-20:])],
         "recent_events": [dict(r) for r in _current_events(db)][-30:],
         "open_questions": [dict(r) for r in _vigente_events(db, "question")
-                           if not db.execute(
-                               "SELECT 1 FROM events r WHERE r.reply_to=?"
-                               " AND r.type='note'"
-                               " AND r.status<>'rejected'"
-                               " AND r.author<>?",
-                               (r["seq"], r["author"])).fetchone()],
+                           if not any(
+                               n["seq"] not in _superseded_seqs(db)
+                               and norm_agent(n["author"]) not in
+                               _chain_authors(db, r)
+                               and _clean_text(n["summary"], 2)
+                               for n in db.execute(
+                                   "SELECT * FROM events WHERE"
+                                   " reply_to=? AND type='note'"
+                                   " AND status<>'rejected'",
+                                   (r["seq"],)))],
         "reservations": reservations,
         "unacked": [dict(r) for r in db.execute(
             "SELECT d.recipient, d.event_seq, e.severity, e.summary"
@@ -3927,76 +4399,118 @@ def audit_view(db):
     }
 
 
+def _substantive(meta, keys):
+    out = {}
+    for k in keys:
+        v = meta.get(k)
+        if isinstance(v, list):
+            out[k] = tuple(_skeleton(str(x)) for x in v)
+        elif isinstance(v, (int, float)) and not isinstance(v, bool):
+            out[k] = float(v)
+        else:
+            out[k] = _skeleton(str(v or ""))
+    return out
+
+
+PROTOCOL_SUBSTANTIVE = ("question", "threshold", "decision", "queries",
+                        "inclusion", "exclusion", "cutoff", "stop_rule")
+SCOPE_SUBSTANTIVE = ("target", "out_of_scope", "authorization",
+                     "version", "lab", "disclosure_contact",
+                     "stop_rules")
+
+
 def research_view(db):
     superseded = _superseded_seqs(db)
+    vigente_questions = {q["seq"] for q in _vigente_events(db, "question")}
     questions = []
     for q in _vigente_events(db, "question"):
         d = _event_view(q)
+        chain_authors = _chain_authors(db, q)
+        # Responde una nota vigente con texto real de alguien que no
+        # sea autor de la cadena de la pregunta ('ok' no responde).
         d["answered"] = any(
-            r["seq"] not in superseded for r in db.execute(
-                "SELECT seq FROM events WHERE reply_to=? AND type='note'"
-                " AND status<>'rejected' AND author<>?",
-                (q["seq"], q["author"])))
+            r["seq"] not in superseded
+            and norm_agent(r["author"]) not in chain_authors
+            and _clean_text(r["summary"], 2)
+            for r in db.execute(
+                "SELECT * FROM events WHERE reply_to=? AND type='note'"
+                " AND status<>'rejected'", (q["seq"],)))
         questions.append(d)
     claims = []
     for c in _current_events(db, "type='claim'"):
         if c["seq"] in superseded and c["status"] != "rejected":
             continue
         d = _event_view(c)
-        groups, primary_groups, seen_urls, sources = set(), set(), set(), 0
+        # Raices independientes por union-find: misma URL normalizada
+        # (scheme/www/utm) o mismo grupo sin separadores = una raiz.
+        src_rows = []
         for src in db.execute(
                 "SELECT * FROM events WHERE type='source' AND reply_to=?"
                 " AND status<>'rejected' ORDER BY seq", (c["seq"],)):
             if src["seq"] in superseded:
                 continue
             m = meta_of(src)
-            url = norm_url(m.get("url"))
-            if url and url in seen_urls:
-                continue  # misma URL no es otra raiz
-            seen_urls.add(url)
-            sources += 1
-            g = _norm_word(str(m.get("independence_group") or ""))
-            if g:
-                groups.add(g)
-                if m.get("primary") is True:
-                    primary_groups.add(g)
-        d["sources"] = sources
-        d["independent_sources"] = len(groups)
-        d["primary_sources"] = len(primary_groups)
+            src_rows.append((norm_url(m.get("url")),
+                             _norm_group(m.get("independence_group")),
+                             m.get("primary") is True))
+        parent = list(range(len(src_rows)))
+
+        def find(x):
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]; x = parent[x]
+            return x
+        for i in range(len(src_rows)):
+            for j in range(i + 1, len(src_rows)):
+                same_url = src_rows[i][0] and \
+                    src_rows[i][0] == src_rows[j][0]
+                same_group = src_rows[i][1] and \
+                    src_rows[i][1] == src_rows[j][1]
+                if same_url or same_group:
+                    parent[find(i)] = find(j)
+        roots = {}
+        for i, (_url, _g, primary) in enumerate(src_rows):
+            roots.setdefault(find(i), []).append(primary)
+        d["sources"] = len({u for u, _g, _p in src_rows if u})
+        d["independent_sources"] = len(roots)
+        d["primary_sources"] = sum(
+            1 for primaries in roots.values() if any(primaries))
         d["state"] = ("confirmed" if c["status"] == "verified" else
                       "rejected" if c["status"] == "rejected" else
                       d["meta"].get("verdict") or "pending")
+        # Claim colgando de question superseded/rechazada despues:
+        # no cuenta como confirmado hasta re-enlazarlo a la vigente.
+        if c["reply_to"] not in vigente_questions \
+                and d["state"] == "confirmed":
+            d["state"] = "orphaned"
         claims.append(d)
     by_state = {}
     for c in claims:
         by_state[c["state"]] = by_state.get(c["state"], 0) + 1
     protocols = [_event_view(e) for e in _vigente_events(db, "protocol")]
-    # Pre-registrado: protocolo anterior al primer trabajo
-    # HISTORICO (question/claim/source incluidos superseded/
-    # rechazados: superseder copias no lava un protocolo tardio).
+    # Pre-registrado: la version sustantiva vigente ya existia antes
+    # del primer trabajo HISTORICO. Enmienda tras el trabajo que
+    # cambia question/threshold/decision/queries/inclusion/exclusion
+    # (o cutoff/stop_rule) pierde el pre-registro; aclarar sin tocar
+    # lo sustantivo, o enmendar antes del trabajo, lo conserva.
     first_work = min(
         [e["seq"] for e in _current_events(
             db, "type IN ('question','claim','source')")],
         default=None)
-    pre = bool(protocols) and (first_work is None
-                               or protocols[0]["seq"] < first_work)
-    # Enmienda: el protocolo original pre-registrado + enmienda
-    # registrada tambien cuenta como pre-registrado.
-    if protocols and not pre:
-        chain = []
-        cur = protocols[-1]
-        seen = set()
-        while cur and cur.get("supersedes") and cur["seq"] not in seen:
-            seen.add(cur["seq"])
-            row = db.execute("SELECT * FROM events WHERE seq=?",
-                             (cur["supersedes"],)).fetchone()
-            if not row:
-                break
-            chain.append(row)
-            cur = _event_view(row)
-        if chain and (first_work is None
-                      or chain[-1]["seq"] < first_work):
+    pre = False
+    if protocols:
+        vigente = db.execute("SELECT * FROM events WHERE seq=?",
+                             (protocols[-1]["seq"],)).fetchone()
+        chain = _event_chain(db, vigente)
+        if first_work is None or vigente["seq"] < first_work:
             pre = True
+        else:
+            before = [e for e in chain if e["seq"] < first_work]
+            if before:
+                vigente_sub = _substantive(meta_of(vigente),
+                                           PROTOCOL_SUBSTANTIVE)
+                pre = any(
+                    _substantive(meta_of(e), PROTOCOL_SUBSTANTIVE)
+                    == vigente_sub for e in before)
     return {"questions": questions,
             "questions_answered": sum(1 for q in questions if q["answered"]),
             "questions_total": len(questions),
@@ -4110,9 +4624,13 @@ def security_view(db):
     confirmed = fv["confirmed"]
     poc_ok, poc_missing, poc_seq = [], [], {}
     for f in confirmed:
+        f_row = db.execute("SELECT * FROM events WHERE seq=?",
+                           (f["seq"],)).fetchone()
+        f_authors = _chain_authors(db, f_row) if f_row else \
+            {norm_agent(f["author"])}
         ok = [p for p in pocs
               if p["reply_to"] == f["seq"]
-              and norm_agent(p["author"]) != norm_agent(f["author"])
+              and norm_agent(p["author"]) not in f_authors
               and p["meta"].get("result") == "reproduced"
               and p["meta"].get("safe_poc") is True]
         if ok:
@@ -4166,9 +4684,23 @@ def security_view(db):
     first_finding = min(
         [e["seq"] for e in _current_events(db, "type='finding'")],
         default=None)
-    scope_before = bool(all_scopes) and (first_finding is None
-                                         or all_scopes[0]["seq"]
-                                         < first_finding)
+    # Alcance previo del scope VIGENTE: cambiar target/out_of_scope
+    # (o lo sustantivo) tras el primer finding no hereda el seq del
+    # scope original; enmendar antes del finding si vale.
+    scope_before = False
+    if scopes:
+        vigente = db.execute("SELECT * FROM events WHERE seq=?",
+                             (scopes[-1]["seq"],)).fetchone()
+        chain = _event_chain(db, vigente)
+        if first_finding is None or vigente["seq"] < first_finding:
+            scope_before = True
+        else:
+            before = [e for e in chain if e["seq"] < first_finding]
+            vigente_sub = _substantive(meta_of(vigente),
+                                       SCOPE_SUBSTANTIVE)
+            scope_before = any(
+                _substantive(meta_of(e), SCOPE_SUBSTANTIVE)
+                == vigente_sub for e in before)
     return {"scopes": scopes, "scope": bool(scopes),
             "scope_before_findings": scope_before,
             "confirmed": [f["seq"] for f in confirmed],
@@ -4901,10 +5433,16 @@ def cmd_cost(db, a):
         raise SystemExit(
             "coste cero no es coste conocido: pasa tokens/usd >0 o"
             " declara el motivo al cerrar (--cost-unknown-reason)")
+    if a.input_tokens + a.output_tokens == 0 and a.usd < MIN_COST_USD:
+        raise SystemExit(
+            f"coste de {a.usd} USD sin tokens no es coste conocido"
+            f" (minimo {MIN_COST_USD} USD o tokens >=1)")
     provider = _norm_word(a.provider) or "claude"
+    model = _norm_word(a.model) or None
+    phase_norm = _norm_word(a.phase) if a.phase else None
     task_id = None if a.task in ("-", "none") else a.task
     agent = require_active_agent(db, a.agent)["name"] if a.agent else None
-    phase = a.phase or run["mode"]
+    phase = phase_norm or run["mode"]
     duplicate = False
     with write_txn(db):
         owner = None
@@ -4917,16 +5455,22 @@ def cmd_cost(db, a):
         cutoff = (datetime.now(timezone.utc)
                   - timedelta(seconds=120)).isoformat(
                       timespec="milliseconds")
-        dup = db.execute(
-            "SELECT id FROM usage WHERE run_id=? AND ts>=?"
-            " AND COALESCE(task_id,'')=COALESCE(?,'')"
-            " AND COALESCE(agent,'')=COALESCE(?,'')"
-            " AND COALESCE(provider,'')=? AND COALESCE(model,'')=?"
-            " AND COALESCE(phase,'')=? AND input_tokens=?"
-            " AND output_tokens=? AND cost_usd=? LIMIT 1",
-            (run["run_id"], cutoff, task_id, agent, provider,
-             a.model or "", phase or "", a.input_tokens,
-             a.output_tokens, a.usd)).fetchone()
+        # Dedup con model/phase/provider normalizados tambien en lo
+        # ya guardado: 'm1 ' / 'auditar ' no lavan el duplicado.
+        dup = None
+        for row in db.execute(
+                "SELECT * FROM usage WHERE run_id=? AND ts>=?"
+                " AND COALESCE(task_id,'')=COALESCE(?,'')"
+                " AND COALESCE(agent,'')=COALESCE(?,'')"
+                " AND input_tokens=? AND output_tokens=?"
+                " AND cost_usd=?",
+                (run["run_id"], cutoff, task_id, agent,
+                 a.input_tokens, a.output_tokens, a.usd)):
+            if _norm_word(row["provider"] or "") == provider \
+                    and _norm_word(row["model"] or "") == (model or "") \
+                    and _norm_word(row["phase"] or "") == (phase or ""):
+                dup = row
+                break
         if dup:
             duplicate = True
             if task:
@@ -4952,11 +5496,11 @@ def cmd_cost(db, a):
                 "INSERT INTO usage(task_id,agent,provider,model,phase,"
                 "input_tokens,output_tokens,cost_usd,ts,run_id)"
                 " VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (task_id, agent, provider, a.model or None, phase or None,
+                (task_id, agent, provider, model, phase or None,
                  a.input_tokens, a.output_tokens, a.usd, now(),
                  run["run_id"]))
     result = {"ok": True, "task": task_id, "provider": provider,
-              "agent": agent, "model": a.model or None,
+              "agent": agent, "model": model,
               "phase": phase or None,
               "gen_ai.usage.input_tokens": totals[0],
               "gen_ai.usage.output_tokens": totals[1],
@@ -5215,10 +5759,17 @@ def _integrity(db):
     rows = [r[0] for r in db.execute("PRAGMA integrity_check")]
     tables = _tables(db)
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version == SCHEMA_VERSION:
-        # Esquema actual: completo o no es integro (sin events.meta
-        # o sin verdicts no da ok perdiendo datos en silencio).
-        missing_tables, missing_cols = _schema_gaps(db)
+    if version >= 2:
+        # Esquema actual completo, o legado uv=2 al que solo le
+        # faltan columnas post-791e8f0 (migrable al abrir: integro,
+        # con los huecos listados). Tabla/columna nucleo caida en
+        # uv>=2 no da ok perdiendo datos en silencio (338).
+        migrable, missing_tables, missing_cols = \
+            _legacy_migratable_gaps(db, version)
+        if migrable and version == 2:
+            missing_tables, missing_cols = [], {}
+            # has_run/counts abajo necesitan tablas presentes: lo
+            # estan (migrable uv2 exige ninguna tabla ausente).
     else:
         missing_tables = sorted(SCHEMA_TABLES - tables)
         missing_cols = {}
@@ -5235,7 +5786,7 @@ def _integrity(db):
             counts[t] = db.execute(
                 f"SELECT COUNT(*) c FROM {t}").fetchone()["c"]
     has_run = False
-    if "run" in tables and not missing_cols.get("run"):
+    if "run" in tables and "id" in _cols(db, "run"):
         has_run = db.execute(
             "SELECT 1 FROM run WHERE id=1").fetchone() is not None
     ok = (rows == ["ok"] and not fk and not missing_tables
@@ -5313,9 +5864,10 @@ def cmd_restore(db, a):
                 raise SystemExit(
                     "backup no es una pizarra (faltan tablas/columnas"
                     " del esquema completo)")
-            if version == SCHEMA_VERSION:
-                miss_t, miss_c = _schema_gaps(sdb)
-                if miss_t or miss_c:
+            if version >= 2:
+                migrable, miss_t, miss_c = _legacy_migratable_gaps(
+                    sdb, version)
+                if not migrable:
                     raise SystemExit(
                         "backup actual incompleto: faltan tablas"
                         f" {miss_t} columnas {miss_c}; no se restaura"
@@ -5341,14 +5893,35 @@ def cmd_restore(db, a):
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
+    # Lock exclusivo del destino antes de reemplazar: si hay un
+    # escritor en curso, abortar sin tocar la pizarra (su commit no
+    # debe perderse en silencio sobre el inodo viejo).
     db.close()
-    for suffix in ("-wal", "-shm"):
-        with contextlib.suppress(OSError):
-            os.unlink(target + suffix)
-    os.replace(tmp, target)
-    for suffix in ("-wal", "-shm"):
-        with contextlib.suppress(OSError):
-            os.unlink(tmp + suffix)
+    lock_db = sqlite3.connect(target, timeout=0.25,
+                              isolation_level=None)
+    try:
+        lock_db.execute("PRAGMA busy_timeout=250")
+        try:
+            lock_db.execute("BEGIN EXCLUSIVE")
+        except sqlite3.OperationalError as e:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise SystemExit(
+                "restore abortado: hay un escritor en curso en la"
+                f" pizarra destino ({e}); reintenta cuando termine,"
+                " la pizarra actual queda intacta")
+        try:
+            os.replace(tmp, target)
+            for suffix in ("-wal", "-shm"):
+                with contextlib.suppress(OSError):
+                    os.unlink(target + suffix)
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp + suffix)
+        finally:
+            with contextlib.suppress(sqlite3.Error):
+                lock_db.execute("ROLLBACK")
+    finally:
+        lock_db.close()
     _write_marker(target)
     ndb = connect(target)
     try:
@@ -5601,7 +6174,7 @@ def run_argv(argv, default_db=None):
     except sqlite3.DatabaseError as e:
         buf.write(f"error sqlite: {e}\n")
         return buf.getvalue(), 1
-    except (OverflowError, RecursionError, re.error) as e:
+    except (OverflowError, RecursionError, re.error, ValueError) as e:
         buf.write(f"error: valor fuera de rango o patron invalido: {e}\n")
         return buf.getvalue(), 1
     except (OSError, UnicodeError) as e:
@@ -5613,12 +6186,38 @@ def run_argv(argv, default_db=None):
 
 def cmd_batch(db, a):
     """Batch streaming: responde por linea con stdin abierto; rc
-    refleja fallos parciales (las lineas ok ya aplicadas quedan,
-    se dice en cada respuesta, no hay atomicidad de lote)."""
+    refleja fallos parciales. Linea >MAX_LINE_BYTES se rechaza sin
+    bufferizarla entera (se descarta por trozos hasta el salto) y
+    una linea parcial sin salto al EOF no se ejecuta."""
     path = db.execute("PRAGMA database_list").fetchone()["file"]
     failures = 0
-    for line in sys.stdin:
-        line = line.strip()
+    stream = sys.stdin.buffer
+    while True:
+        raw = stream.readline(MAX_LINE_BYTES + 2)
+        if not raw:
+            break
+        if len(raw) > MAX_LINE_BYTES + 1 or (
+                len(raw) == MAX_LINE_BYTES + 2
+                and not raw.endswith(b"\n")):
+            # Descartar el resto de la linea por trozos acotados.
+            while raw and not raw.endswith(b"\n"):
+                raw = stream.readline(65536)
+            failures += 1
+            print(json.dumps(
+                {"ok": False, "code": 1,
+                 "output": f"linea demasiado larga"
+                           f" (max {MAX_LINE_BYTES} bytes)"},
+                ensure_ascii=False), flush=True)
+            continue
+        if not raw.endswith(b"\n"):
+            failures += 1
+            print(json.dumps(
+                {"ok": False, "code": 1,
+                 "output": "linea parcial sin salto de linea:"
+                           " no se ejecuta"},
+                ensure_ascii=False), flush=True)
+            break
+        line = raw.decode("utf-8", "replace").strip()
         if not line:
             continue
         try:
@@ -5683,8 +6282,33 @@ def cmd_serve(db, a):
 
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
-            for line in self.rfile:
-                line = line.strip()
+            while True:
+                raw = self.rfile.readline(MAX_LINE_BYTES + 2)
+                if not raw:
+                    return
+                if len(raw) > MAX_LINE_BYTES + 1:
+                    # Linea enorme sin salto: rechazar sin bufferizar
+                    # y cerrar esta conexion; otros clientes siguen.
+                    with contextlib.suppress(OSError):
+                        self.wfile.write((json.dumps(
+                            {"ok": False, "code": 1,
+                             "output": "linea demasiado larga"
+                                       f" (max {MAX_LINE_BYTES} bytes)"})
+                            + "\n").encode())
+                        self.wfile.flush()
+                    return
+                if not raw.endswith(b"\n"):
+                    # Peticion parcial + cierre: no se ejecuta (un
+                    # reintento no duplica) y se avisa si se puede.
+                    with contextlib.suppress(OSError):
+                        self.wfile.write((json.dumps(
+                            {"ok": False, "code": 1,
+                             "output": "peticion parcial sin salto"
+                                       " de linea: no se ejecuta"})
+                            + "\n").encode())
+                        self.wfile.flush()
+                    return
+                line = raw.decode("utf-8", "replace").strip()
                 if not line:
                     continue
                 try:
@@ -5815,7 +6439,8 @@ def main():
         except sqlite3.DatabaseError as e:
             sys.stderr.write(f"error sqlite: {e}\n")
             raise SystemExit(1)
-        except (OSError, UnicodeError) as e:
+        except (OSError, UnicodeError, ValueError, OverflowError,
+                RecursionError) as e:
             sys.stderr.write(f"error: {e}\n")
             raise SystemExit(1)
         return

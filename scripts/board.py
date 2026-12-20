@@ -885,9 +885,6 @@ _LANG_CODES = {"es", "en", "fr", "de", "pt", "it", "ca", "gl",
 # /print/, /amp/, /img/, /cdn1/, /static1/ no son otro recurso;
 # misma clase que los subdominios de presentacion, con digito
 # opcional (img1 = img = mobile1 en la raiz de la fuente).
-_PRESENTATION_SEGMENTS = {"amp", "mobile", "m", "print", "desktop",
-                          "tablet", "www", "cdn", "api", "static",
-                          "assets", "media", "img", "images"}
 _PRESENTATION_SEGMENT_RE = re.compile(
     r"(?:amp|mobile|m|print|desktop|tablet|www|cdn|api|static|"
     r"assets|media|img|images)(?:[-_]?\d{1,3})?")
@@ -1121,39 +1118,6 @@ def _glob_tokens(pattern, kind="file"):
     return toks
 
 
-def _glob_regex(pattern, kind):
-    """Compatibilidad: regex equivalente a la gramatica unificada
-    (la clase no casa / en rutas). El matching real usa NFA."""
-    out = []
-    for tok in _glob_tokens(pattern, kind):
-        if tok[0] == "lit":
-            out.append(re.escape(tok[1]))
-        elif tok[0] == "any":
-            out.append("." if kind == "topic" else "[^/]")
-        elif tok[0] == "star":
-            out.append(".*" if kind == "topic" else "[^/]*")
-        elif tok[0] == "globstar":
-            out.append(".*")
-        elif tok[0] == "globstar_slash":
-            out.append("(?:.*/)?")
-        elif tok[0] == "slash_globstar":
-            out.append("(?:/.*)?")
-        elif tok[0] in ("globstar_slash_mid", "slash_globstar_mid"):
-            pass
-        elif tok[0] == "class":
-            chars = "".join(
-                re.escape(chr(lo)) if lo == hi else
-                re.escape(chr(lo)) + "-" + re.escape(chr(hi))
-                for lo, hi in tok[2])
-            if kind == "file" and not tok[1]:
-                out.append("(?![/])[" + chars + "]")
-            elif kind == "file" and tok[1]:
-                out.append("[^/" + chars + "]")
-            else:
-                out.append("[" + ("^" if tok[1] else "") + chars + "]")
-    return re.compile("^" + "".join(out) + "$")
-
-
 def _has_glob(p):
     return any(c in p for c in "*?[")
 
@@ -1334,14 +1298,6 @@ def match_any(patterns, values, kind="file"):
     return any(pattern_match(p, v, kind) for p in patterns for v in values)
 
 
-def _segment_tokens(seg):
-    return _glob_tokens(seg, "file")
-
-
-def _segment_overlap(a, b):
-    return patterns_overlap(a, b)
-
-
 def patterns_overlap(p1, p2):
     """Solape entre dos patrones de ruta con la MISMA gramatica que
     pattern_match: existe una ruta que casa ambos, contando que un
@@ -1451,21 +1407,6 @@ def patterns_overlap(p1, p2):
             state = (na, nb)
             if state not in seen:
                 seen.add(state); stack.append(state)
-    return False
-
-
-def _static_prefix(pattern):
-    static = re.split(r"[*?\[]", pattern, maxsplit=1)[0]
-    return static.rsplit("/", 1)[0] if "/" in static else static
-
-
-def relevant(agent, topics, files, recipients):
-    if recipients:
-        return agent["name"] in recipients
-    if match_any(jlist(agent["topics"]), topics, "topic"):
-        return True
-    if match_any(jlist(agent["files"]), files, "file"):
-        return True
     return False
 
 

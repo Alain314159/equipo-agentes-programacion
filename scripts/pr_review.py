@@ -84,7 +84,7 @@ class PrivacyBlocked(Exception):
     """Bloqueo de privacidad: nada salio a ningun modelo."""
 
 
-# --- Escaner comun (ronda 6, seq 579-592) ---------------------------
+# --- Escaner comun (ronda 7, seq 642-658) ---------------------------
 # gemini_worker y pr_review llevan ESTE MISMO bloque duplicado a
 # proposito: son scripts que se copian sueltos y un import entre
 # hermanos romperia la ejecucion suelta. La asimetria entre ambos
@@ -147,11 +147,14 @@ _SECRET_PATTERNS = [
     # total sigue siendo 8-15 digitos (1-3 entre parentesis y
     # 7-12 despues). wa.me/message/<id> no casa.
     ("telefono-sensible", re.compile(
-        r"(?i)\bwa\.me/(\(\+?\d{1,3}\)(?:[ -]?\d){7,12})"
-        r"(?![ -]?\d)"
-        r"|\bwa\.me/(\+?\d(?:[ -]?\d){7,14})(?![ -]?\d)"
+        r"(?i)\bwa\.me/(\(\+?\d{1,3}\)(?:[ .-]?\d){7,12})"
+        r"(?![ .-]?\d)"
+        # Punto como separador (wa.me/53.5123.4567) y plus
+        # codificado (wa.me/%2B5351234567): mismo total 8-15.
+        r"|\bwa\.me/((?:\+|%2b)?\d(?:[ .-]?\d){7,14})"
+        r"(?![ .-]?\d)"
         r"|whatsapp\.com/send\?phone="
-        r"(\+?\d(?:[ -]?\d){7,14})(?![ -]?\d)")),
+        r"((?:\+|%2b)?\d(?:[ .-]?\d){7,14})(?![ .-]?\d)")),
     ("webhook", re.compile(
         r"(?i)https?://hooks\.slack\.com/services/"
         r"([A-Za-z0-9/._~-]{10,})"
@@ -172,10 +175,23 @@ _SECRET_PATTERNS = [
         r"(?:access_token|refresh_token|api[_-]?key|apikey|"
         r"api[_-]?token|auth[_-]?token|session[_-]?id|"
         r"access[_-]?key|private[_-]?key|security[_-]?token|"
-        r"client_secret|credential|secret|token|password|"
+        r"client_secret|credentials?|secret|token|password|"
+        # camelCase (accessToken/refreshToken/clientSecret/
+        # sessionId/apiToken/privateKey) y nombres cortos de
+        # credencial en query: session/cookie/jwt/otp/pwd/pass.
+        r"accesstoken|refreshtoken|clientsecret|sessionid|"
+        r"apitoken|privatekey|session|cookie|jwt|otp|pwd|pass|"
         r"passwd|auth|key|"
         r"signature|sig)"
         r"=([^&\s\"'<>#]{4,})")),
+    # OAuth ?code=/?state= solo con valor token-like largo:
+    # code=200 y state=CA son metadatos legitimos.
+    ("token-url", re.compile(
+        r"(?i)[?&#](?:code|state)="
+        r"((?=[A-Za-z0-9._~%+/=-]*\d)[A-Za-z0-9._~%+/=-]{8,}"
+        r"|(?=[A-Za-z0-9._~%+/=-]*[a-z])"
+        r"(?=[A-Za-z0-9._~%+/=-]*[A-Z])"
+        r"[A-Za-z0-9._~%+/=-]{20,})")),
     ("cookie", re.compile(
         r"(?i)\b(?:set-)?cookie\s*:\s*[^\n;]*?=\s*"
         r"([A-Za-z0-9._~+/=-]{12,})")),
@@ -204,10 +220,12 @@ _SECRET_PATTERNS = [
     # debe parecer secreto (digito y 8+, o mixto largo), igual
     # que en webhook: /session/login y /reset/confirm pasan.
     ("token-url", re.compile(
-        r"(?i)\bhttps?://[^\s\"'<>]*?/(?:session|token|reset|"
+        r"(?i)\bhttps?://[^\s\"'<>]*?/(?:session[-_]?id|"
+        r"login[-_]?token|confirm[-_]email|verify[-_]email|"
+        r"one[-_]time|session|token|reset|activation|confirm|"
         r"password[-_]?reset|reset[-_]?password|access[-_]?token|"
         r"refresh[-_]?token|api[-_]?token|auth|secret|credential|"
-        r"invite|magic[-_]?link|verify)/"
+        r"invite|magic[-_]?link|verify|otp|recovery|unlock)/"
         r"((?=[A-Za-z0-9._~%+/=-]*\d)[A-Za-z0-9._~%+/=-]{8,}"
         r"|(?=[A-Za-z0-9._~%+/=-]*[a-z])"
         r"(?=[A-Za-z0-9._~%+/=-]*[A-Z])"
@@ -215,7 +233,10 @@ _SECRET_PATTERNS = [
     # Credencial en URL, tambien con usuario vacio: la forma
     # canonica de Redis es redis://:<password>@host.
     ("credencial-url", re.compile(
-        r"\b[a-z][a-z0-9+.-]*://[^\s/:@]*:([^\s/@]{3,})@")),
+        r"\b[a-z][a-z0-9+.-]*://[^\s/:@]*:([^\s/@]{3,})@"
+        # Protocol-relative: //admin:<valor>@host tambien lleva
+        # la credencial en claro aunque falte el esquema.
+        r"|(?<![\w/:])//[^\s/:@]*:([^\s/@]{3,})@")),
     # Fecha de nacimiento etiquetada o en prosa (numerica o con el
     # mes en palabra: "nacio el 12 de marzo de 1990").
     # Mes abreviado EN/ES (12 Mar 1990, Mar 12, 1990, 12 mar
@@ -237,8 +258,10 @@ _SECRET_PATTERNS = [
         r"|(?:january|february|march|april|may|june|july|august|"
         r"september|october|november|december|jan|feb|mar|apr|"
         r"jun|jul|aug|sep|sept|oct|nov|dec)\.?"
-        r"[\s-]+\d{1,2},?[\s-]+\d{2,4}"
-        r"|\d{1,2}[\s-]+(?:january|february|march|april|may|june|"
+        # Ordinal ingles: March 12th, 1990 / 12th March 1990.
+        r"[\s-]+\d{1,2}(?:st|nd|rd|th)?,?[\s-]+\d{2,4}"
+        r"|\d{1,2}(?:st|nd|rd|th)?[\s-]+"
+        r"(?:january|february|march|april|may|june|"
         r"july|august|september|october|november|december|jan|"
         r"feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\.?"
         r"[\s-]+\d{2,4})")),
@@ -272,7 +295,7 @@ _PRIVATE_END_RE = re.compile(
 # sensibilidad se decide por segmentos, no por \b tras la palabra.
 # Parentesis de apertura opcional: password = ('sec' + 'ret').
 _ASSIGN_RE = re.compile(
-    r"(?<![\w.])(?P<q>[\"\'`]?)(?P<name>[A-Za-z0-9_][\w .-]{0,79}?)"
+    r"(?<![\w.])(?P<q>[\"\'`]?)(?P<name>\.?[A-Za-z0-9_][\w .-]{0,79}?)"
     r"(?P=q)\s*(?P<sep><<-|<-|:=|=>|\+=|\|\|=|\?\?=|[:=])"
     r"\s*\(?\s*(?:&[\w-]+\s+|!!?[\w-]+\s+)?"
     r"(?:\"(?P<dq>[^\"\n]{0,500})\""
@@ -322,9 +345,10 @@ _BRACKET_ASSIGN_RE = re.compile(
 # un secreto de reserva escrito en el codigo.
 _CALL_ASSIGN_RE = re.compile(
     r"(?<![\w.])(?:[A-Za-z_][\w.]*\s*\.\s*)?"
-    r"(?:setdefault|putenv|setenv|getenv|fetch|setItem|setitem|"
-    r"set|put|add|insert|store|append|define|get|register|save|"
-    r"write|create|update|upsert|persist|configure|assign)"
+    r"(?:setdefault|putenv|setenv|getenv|get_env|getOrElse|fetch|"
+    r"setItem|setitem|set|put|add|insert|store|append|define|get|"
+    r"register|save|write|create|update|upsert|persist|configure|"
+    r"assign|bind|seed|provision|inject)"
     r"\s*\(\s*"
     r"(?P<q>[\"'])(?P<name>[A-Za-z_][\w .-]{0,79}?)(?P=q)"
     r"\s*,\s*\(?\s*"
@@ -382,6 +406,9 @@ _SENSITIVE_SEGMENTS = {
     "authorization", "session", "cookie", "key", "clave", "llave",
     "pin", "cvv",
     "cvc", "otp", "pasaporte", "passport", "ssn", "dni", "nie",
+    # .dockerconfigjson es el secreto canonico de
+    # imagePullSecrets; tls.crt/ca.crt no son sensibles.
+    "dockerconfigjson", "requirepass",
 }
 _SENSITIVE_COMPOUNDS = (
     "apikey", "secretkey", "accesskey", "accountkey", "authtoken",
@@ -405,6 +432,7 @@ _CODE_PREFIXES = {
     # push/voice/call_code son el codigo, no un metadato como
     # country/zip/status/error/language/currency/promo_code.
     "verify", "unlock", "signal", "duo", "push", "voice", "call",
+    "activation", "pairing", "device", "magic", "signin",
 }
 _CODIGO_SUFFIXES = {
     "acceso", "verificacion", "verificación", "seguridad",
@@ -434,7 +462,8 @@ _GENERIC_SEGMENTS = {"key", "clave", "llave"}
 _METADATA_SUFFIXES = {
     "length", "len", "count", "type", "field", "label", "text",
     "title", "hint", "placeholder", "required", "enabled", "visible",
-    "policy", "header", "name", "id", "url", "endpoint", "format",
+    "policy", "header", "name", "id", "url", "uri", "endpoint",
+    "format",
     "pattern", "rule", "rules", "error", "message", "msg", "icon",
     "class", "style", "autocomplete", "visibility", "strength",
     "score", "expiry", "expiration", "provider", "method", "store",
@@ -456,7 +485,8 @@ _METADATA_SUFFIXES = {
 # password_policy="minimo 12 caracteres" pasan, pero
 # token_url="abc123XYZ9secretoLargo..." sigue bloqueando.
 _METADATA_DEBIL = {
-    "name", "url", "endpoint", "header", "provider", "method",
+    "name", "url", "uri", "endpoint", "header", "provider",
+    "method",
     "store", "domain", "issuer", "scheme", "algorithm", "algo",
     "type", "format", "pattern", "question", "path", "file",
     "dir", "directory", "location", "host",
@@ -697,7 +727,8 @@ def _segment_base(seg):
 
 def _code_sensitive(bases, joined=""):
     """access_code/mfa_code/... y codigo_verificacion."""
-    if bases[-3:] == ["one", "time", "code"]:
+    if bases[-3:] in (["one", "time", "code"],
+                      ["sign", "in", "code"]):
         return True
     for a, b in zip(bases, bases[1:]):
         if b == "code" and a in _CODE_PREFIXES:
@@ -1246,7 +1277,7 @@ _FSTRING_ASSIGN_RE = re.compile(
     r"(?<![\w.])(?P<name>[A-Za-z_][\w .-]{0,79}?)\s*"
     r"(?:[:=]|:=|=>)\s*[fF](?P<q>[\"'])(?P<body>[^\"'\n]{0,500})"
     r"(?P=q)" + _CONCAT_TAIL)
-# --- Expresion con nombre sensible (ronda 6, seq 579-588) -----
+# --- Expresion con nombre sensible (ronda 7, seq 642-656) -----
 # Principio: nombre sensible en CUALQUIER contexto de asignacion/
 # uso (asignacion, kwarg interior, coleccion, fallback tras
 # getenv/env, llamada set/put/add/fetch, CLI, concat/format/join
@@ -1256,16 +1287,17 @@ _FSTRING_ASSIGN_RE = re.compile(
 # los literales de su expresion; placeholder combinado, metadato
 # y clave SSH publica eximen igual que en asignacion simple.
 _HEAD_ASSIGN_RE = re.compile(
-    r"(?<![\w.-])(?P<q>[\"\'`]?)(?P<name>[A-Za-z0-9_][\w.-]{0,79}?)"
+    r"(?<![\w.-])(?P<q>[\"\'`]?)(?P<name>\.?[A-Za-z0-9_][\w.-]{0,79}?)"
     r"(?P=q)\s*(?P<sep><<-|<-|:=|=>|\+=|\|\|=|\?\?=|[:=])\s*")
 _HEAD_BRACKET_RE = re.compile(
     r"\[\s*(?P<q>[\"'])(?P<name>[A-Za-z_][\w .-]{0,79}?)"
     r"(?P=q)\s*\]\s*(?P<sep>:=|=>|\+=|\|\|=|\?\?=|=)\s*")
 _HEAD_CALL_RE = re.compile(
     r"(?<![\w.])(?:[A-Za-z_][\w.]*\s*\.\s*)?"
-    r"(?:setdefault|putenv|setenv|getenv|fetch|setItem|setitem|set|put|"
-    r"add|insert|store|append|define|get|register|save|write|create|"
-    r"update|upsert|persist|configure|assign)\s*\(\s*"
+    r"(?:setdefault|putenv|setenv|getenv|get_env|getOrElse|fetch|"
+    r"setItem|setitem|set|put|add|insert|store|append|define|get|"
+    r"register|save|write|create|update|upsert|persist|configure|"
+    r"assign|bind|seed|provision|inject)\s*\(\s*"
     r"(?P<q>[\"'])(?P<name>[A-Za-z_][\w .-]{0,79}?)(?P=q)"
     r"\s*,\s*")
 _HEAD_CALL_KW_RE = re.compile(
@@ -1285,17 +1317,37 @@ _HEAD_CALL_KW_RE = re.compile(
 # con barra invertida tras el operador. El literal de reserva
 # escrito en el codigo es el secreto; sin default no hay span.
 _CONT = r"(?:[ \t]*\\[ \t]*\r?\n[ \t]*)?"
-_GETTER = (r"(?:[A-Za-z_][\w.:]*?(?:getenv|GetEnvironmentVariable|"
-           r"getEnvironmentVariable|env::var(?:_os)?|get|fetch)"
-           r"|getenv|fetch|env::var(?:_os)?)")
+_GETTER = (r"(?:[A-Za-z_][\w.:]*?(?:getenv|get_env|"
+           r"GetEnvironmentVariable|getEnvironmentVariable|"
+           r"GetValue|GetSection|env::var(?:_os)?|get|fetch)"
+           r"|getenv|get_env|fetch|env::var(?:_os)?"
+           r"|\[Environment\]::GetEnvironmentVariable)")
+# Cadena tras el getter antes del literal de reserva: Rust
+# .ok()/.map(|v| v) antes de unwrap_or, Scala/Java
+# .getOrElse/.orElse/.orElseGet(() -> ...), C# .Value tras
+# GetSection(...), y el operador pelado de siempre.
+_FALLBACK_TAIL = (
+    r"(?:\s*\.\s*Value)?" + _CONT
+    + r"(?:\s*(?:\|\||\?\?|\?:|\bor\b|//|\{)"
+    r"|\s*(?:\.\s*(?:(?:ok|cloned|as_deref|to_owned)"
+    r"\s*\(\s*\)|map\s*\((?:[^()]|\([^()]*\))*\))\s*)*\.\s*"
+    r"(?:unwrap_or(?:_else)?|getOrElse|orElseGet|orElse)"
+    r"\s*\(\s*(?:\|[^|]*\|\s*|\(\)\s*->\s*)?)"
+    + _CONT + r"\s*")
 _HEAD_FALLBACK_RE = re.compile(
     r"(?i)" + _GETTER
-    + r"\s*\(\s*(?P<q>[\"'])(?P<name>[A-Za-z_][\w .-]{0,79}?)"
-    r"(?P=q)\s*\)" + _CONT
-    + r"(?:\s*(?:\|\||\?\?|\?:|\bor\b|\{)"
-    r"|\s*\.\s*unwrap_or(?:_else)?\s*\(\s*(?:\|[^|]*\|\s*)?)"
-    + _CONT + r"\s*"
-    r"|\b(?:process\.env|import\.meta\.env)\."
+    + r"\s*(?:<[^<>()]*>)?\s*\(\s*(?P<q>[\"'])"
+    r"(?P<name>[A-Za-z_][\w .-]{0,79}?)"
+    r"(?P=q)\s*\)" + _FALLBACK_TAIL
+    # Optional.ofNullable(getter("X")).orElse("reserva") y
+    # Optional.ofNullable(config.get("x")).orElseGet(...)
+    + r"|Optional\.ofNullable\s*\(\s*" + _GETTER
+    + r"\s*(?:<[^<>()]*>)?\s*\(\s*(?P<q7>[\"'])"
+    r"(?P<name7>[A-Za-z_][\w .-]{0,79}?)"
+    r"(?P=q7)\s*\)\s*\)\s*\.\s*"
+    r"(?:orElseGet|orElse|getOrElse)\s*\(\s*"
+    r"(?:\(\)\s*->\s*)?"
+    r"|\b(?:process\.env|import\.meta\.env|Bun\.env)\."
     r"(?P<name2>[A-Za-z_][\w]*)\s*(?:\|\||\?\?|\?:)\s*"
     r"|\b[\w.]*environment\s*\[\s*"
     r"(?P<q3>[\"'])(?P<name3>[A-Za-z_][\w .-]{0,79}?)"
@@ -1304,12 +1356,27 @@ _HEAD_FALLBACK_RE = re.compile(
     r"(?P<q4>[\"'])(?P<name4>[A-Za-z_][\w .-]{0,79}?)"
     r"(?P=q4)\s*\]\s*(?:\|\||\?\?|\?:|\bor\b)\s*"
     r"|\$env:(?P<name5>[A-Za-z_][\w]*)\s*(?:\?\?|\?:)\s*"
+    # Indice de entorno/config en otros lenguajes: PHP
+    # $_ENV['X'] ?? / $_SERVER['X'] ?:, Perl $ENV{X} //,
+    # C# Configuration["X"] ??, Swift environment["X",
+    # default: "reserva"] y Julia get(ENV, "X", "reserva").
+    # El nombre sensible manda; sin literal no hay span.
+    r"|(?:\$_ENV|\$_SERVER|\$ENV|Configuration|config|"
+    r"settings|[\w.]*environment|[\w.]*env)\s*(?:\[\s*|\{\s*)"
+    r"(?P<q8>[\"']?)(?P<name8>[A-Za-z_][\w .-]{0,79}?)"
+    r"(?P=q8)\s*(?:\]\s*(?:\|\||\?\?|\?:|\bor\b|//)\s*"
+    r"|\}\s*(?:\|\||//|\?\?)\s*"
+    r"|,\s*default\s*:\s*)"
+    r"|\bget\s*\(\s*ENV\s*,\s*(?P<q9>[\"'])"
+    r"(?P<name9>[A-Za-z_][\w .-]{0,79}?)"
+    r"(?P=q9)\s*,\s*"
     # Ternario con chequeo de nulo: getenv("X") != null ?
     # getenv("X") : "reserva" (y == null ? "reserva" : ...).
     # La expresion abarca ambas ramas; el getter se enmascara
     # y el literal de reserva es el span.
     r"|" + _GETTER
-    + r"\s*\(\s*(?P<q6>[\"'])(?P<name6>[A-Za-z_][\w .-]{0,79}?)"
+    + r"\s*(?:<[^<>()]*>)?\s*\(\s*(?P<q6>[\"'])"
+    r"(?P<name6>[A-Za-z_][\w .-]{0,79}?)"
     r"(?P=q6)\s*\)\s*(?:!==?|!=|===?|==)\s*"
     r"(?:null|nil|None|undefined)\s*\?\s*")
 # Metodo sensible como cabeza (builder/setter): .password("..."),
@@ -1318,7 +1385,7 @@ _HEAD_FALLBACK_RE = re.compile(
 # prefijo set/with + nombre sensible, o metodo sensible tras
 # punto. Un getter sin literal no produce span.
 _HEAD_METHOD_RE = re.compile(
-    r"(?:(?P<dot>\.)\s*|(?<![\w.]))(?P<name>[A-Za-z_][\w]*)"
+    r"(?:(?P<dot>\.|->)\s*|(?<![\w.]))(?P<name>[A-Za-z_][\w]*)"
     r"\s*\(\s*")
 # Bloque HCL/Terraform con nombre sensible en la cabecera:
 # variable "password" { default = "..." }, output "api_token"
@@ -1335,20 +1402,45 @@ _HEAD_CLI_RE = re.compile(
     r"|[^\s;|&]+)")
 _HEAD_CLI_P_RE = re.compile(
     r"(?i)\b(?:sshpass|mysql|mysqldump|mariadb|mariadb-dump|"
+    r"mongosh|mongo|az\s+login|"
     r"(?:docker|podman)\s+login)\b"
     r"[^\n;]*?\s-p\s*(?P<value>\"[^\"\n]*\"|'[^'\n]*'"
     r"|[^\s;|&]+)")
+# redis-cli -a <valor> es la contrasena (no un puerto).
+_HEAD_CLI_A_RE = re.compile(
+    r"(?i)\bredis-cli\b[^\n;]*?\s-a\s*"
+    r"(?P<value>\"[^\"\n]*\"|'[^'\n]*'|[^\s;|&]+)")
+# npm config set //registry/:_authToken <valor>, aws configure
+# set aws_secret_access_key <valor>: nombre sensible + valor
+# por espacio tras el verbo set de la herramienta.
+_CLI_SET_RE = re.compile(
+    r"(?i)\b(?:npm\s+config\s+set\s+(?:\S*?:)?|"
+    r"aws\s+configure\s+set\s+|yarn\s+config\s+set\s+|"
+    r"gcloud\s+config\s+set\s+|az\s+config\s+set\s+)"
+    r"(?P<name>[A-Za-z_][\w.-]*)\s+"
+    r"(?P<value>\"[^\"\n]*\"|'[^'\n]*'|[^\s;|&]+)")
+# htpasswd -b <archivo> <usuario> <valor> (-nb sin archivo).
+_HTPASSWD_RE = re.compile(
+    r"(?i)\bhtpasswd\s+-(?P<flags>[A-Za-z]+)\s+"
+    r"(?:\S+\s+)?\S+\s+"
+    r"(?P<value>\"[^\"\n]*\"|'[^'\n]*'|[^\s;|&]+)")
 _HEAD_CLI_USER_RE = re.compile(
     r"(?i)\b(?:curl|wget)\b[^\n;|&]*?\s"
     r"(?:--user(?:\s*=\s*|\s+)|-u\s*=?\s*)"
     r"(?P<value>\"[^\"\n]*\"|'[^'\n]*'|[^\s;|&]+)")
 _GETTER_REF_RE = re.compile(
-    r"(?i)\b[\w.:]*(?:getenv|GetEnvironmentVariable|"
-    r"env::var(?:_os)?|get|fetch)\s*\(\s*"
+    r"(?i)(?:\b[\w.:]*|\[Environment\]::)"
+    r"(?:getenv|get_env|GetEnvironmentVariable|GetValue|"
+    r"GetSection|env::var(?:_os)?|get|fetch)"
+    r"\s*(?:<[^<>()]*>)?\s*\(\s*"
     r"([\"'])[A-Za-z_][\w .-]*\1\s*\)"
     r"|\b[\w.]*environ\s*\[\s*([\"'])[\w .-]+\2\s*\]"
-    r"|\b(?:process\.env|import\.meta\.env)\.[\w]+"
-    r"|\bENV\s*\[\s*([\"'])[\w .-]+\3\s*\]")
+    r"|\b(?:process\.env|import\.meta\.env|Bun\.env)\.[\w]+"
+    r"|(?:\$_ENV|\$_SERVER|\$ENV|Configuration|config|"
+    r"settings|[\w.]*environment|[\w.]*env|ENV)"
+    r"\s*(?:\[|\{)\s*([\"'])[\w .-]+\3\s*(?:\]|\})"
+    r"|\$ENV\{\s*[A-Za-z_][\w]*\s*\}"
+    r"|\bget\s*\(\s*ENV\s*,\s*([\"'])[\w .-]+\4")
 
 
 def _expression_end(text, start):
@@ -1501,8 +1593,61 @@ def _cli_spans(text):
         s, e = m.span("value")
         out.append((s + 1 if quoted else s,
                     e - 1 if quoted else e, "secreto-asignado"))
+    for m in _HEAD_CLI_A_RE.finditer(text):
+        value = m.group("value")
+        quoted = value[:1] in "\"'"
+        v = value[1:-1] if quoted and len(value) >= 2 else value
+        if v.startswith("-") or _is_placeholder(v) or len(v) < 4:
+            continue
+        s, e = m.span("value")
+        out.append((s + 1 if quoted else s,
+                    e - 1 if quoted else e, "secreto-asignado"))
+    for m in _CLI_SET_RE.finditer(text):
+        value = m.group("value")
+        quoted = value[:1] in "\"'"
+        v = value[1:-1] if quoted and len(value) >= 2 else value
+        if _assign_is_secret(m.group("name"), "cli", v, quoted):
+            s, e = m.span("value")
+            out.append((s + 1 if quoted else s,
+                        e - 1 if quoted else e,
+                        "secreto-asignado"))
+    for m in _HTPASSWD_RE.finditer(text):
+        if "b" not in m.group("flags").lower():
+            continue  # sin -b pide la contrasena por prompt
+        value = m.group("value")
+        quoted = value[:1] in "\"'"
+        v = value[1:-1] if quoted and len(value) >= 2 else value
+        if _is_placeholder(v) or len(v) < 4:
+            continue
+        s, e = m.span("value")
+        out.append((s + 1 if quoted else s,
+                    e - 1 if quoted else e, "secreto-asignado"))
     return out
 
+
+
+def _call_args_end(text, start):
+    """Indice del ) que cierra la llamada abierta antes de
+    start (o fin de expresion si no cierra)."""
+    depth, i, quote = 1, start, None
+    while i < min(len(text), start + 2000):
+        c = text[i]
+        if quote:
+            if c == "\\" and quote != "`":
+                i += 2
+                continue
+            if c == quote or (c == "\n" and quote != "`"):
+                quote = None
+        elif c in "\"'`":
+            quote = c
+        elif c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return i
 
 
 def _method_spans(text):
@@ -1524,6 +1669,24 @@ def _method_spans(text):
             continue
         if not _sensitive_name(nombre)[0]:
             continue
+        if metodo.lower() == "auth" and m.group("dot"):
+            # db.auth("admin", "valor"): el secreto es el
+            # segundo literal; cortar en la coma redactaba el
+            # usuario y dejaba el valor. Un solo literal con
+            # coma detras es el usuario, sin coma es el valor.
+            fin = _call_args_end(text, m.end())
+            literales = _literal_spans(text, m.end(), fin)
+            if len(literales) >= 2:
+                partes = literales[1:]
+                combinado = "".join(c for _s, _e, c in partes)
+                if _assign_is_secret("password", "=", combinado,
+                                     True):
+                    out.extend((s, e, "secreto-asignado")
+                               for s, e, c in partes if c.strip())
+                continue
+            if len(literales) == 1 and "," in text[
+                    literales[0][1]:fin]:
+                continue
         out.extend(_expression_spans(text, nombre, m.end()))
     return out
 
@@ -1544,10 +1707,41 @@ _SQL_PASSWORD_RE = re.compile(
     r"identified\s+(?:with\s+[\w\"]+\s+)?by)\s+"
     r"(?P<q>['\"])(?P<value>[^'\"]+)(?P=q)"
     r"|\b(?:create|alter)\s+(?:user|role)\b[^;\n]{0,80}?"
-    r"\bpassword\s+(?P<q2>['\"])(?P<value2>[^'\"]+)(?P=q2)")
+    r"\bpassword\s+(?P<q2>['\"])(?P<value2>[^'\"]+)(?P=q2)"
+    # SET PASSWORD FOR 'admin'@'%' = PASSWORD('valor')
+    r"|\bset\s+password\b[^;\n]{0,80}?\bpassword\s*\(\s*"
+    r"(?P<q3>['\"])(?P<value3>[^'\"]+)(?P=q3)\s*\)"
+    # Oracle: CREATE USER admin IDENTIFIED BY valor (sin
+    # comillas); la prosa "identified by email" no casa.
+    r"|\b(?:create|alter)\s+(?:user|role)\b[^;\n]{0,80}?"
+    r"\bidentified\s+(?:with\s+[\w\"]+\s+)?by\s+"
+    r"(?P<value4>(?!password\b|externally\b)[^\s;'\"]+)")
 _R_ARROW_RE = re.compile(
     r"(?P<q>[\"'])(?P<value>[^\"\n]{0,500})(?P=q)"
     r"\s*-{1,2}>\s*(?P<name>[A-Za-z_][\w.-]*)")
+_NETRC_RE = re.compile(
+    r"(?im)^[ \t]*(?:machine[ \t]+\S+|default)\b[^\n]*?"
+    r"\b(?P<name>password)[ \t]+"
+    r"(?P<value>\"[^\"\n]*\"|'[^'\n]*'|[^\s#]+)")
+_FISH_SET_RE = re.compile(
+    r"(?m)^[ \t]*set[ \t]+(?:-[A-Za-z]+[ \t]+)*"
+    r"(?P<name>[A-Za-z_][\w.-]*)[ \t]+"
+    r"(?P<value>\"[^\"\n]*\"|'[^'\n]*'|[^\s#;]+)")
+_LISP_DEF_RE = re.compile(
+    r"\(\s*(?:def|defvar|defparameter|defonce|setf|setq)\s+"
+    r"(?P<name>[A-Za-z_][\w.-]*)\s+"
+    r"(?P<value>\"[^\"\n]*\"|'[^'\n]*')")
+_REQUIREPASS_RE = re.compile(
+    r"(?im)(?:^[ \t]*|\bCONFIG[ \t]+SET[ \t]+)"
+    r"(?P<name>requirepass)[ \t]+"
+    r"(?P<value>\"[^\"\n]*\"|'[^'\n]*'|[^\s#;]+)")
+_SERVICE_AUTH_RE = re.compile(
+    r"(?im)^[ \t]*(?:redis-cli\b[^\n]*?\s)?AUTH[ \t]+"
+    r"(?:(?P<user>[^\s\"']+)[ \t]+)?"
+    r"(?P<value>\"[^\"\n]*\"|'[^'\n]*'|[^\s#;]+)[ \t]*$")
+_RABBITMQ_RE = re.compile(
+    r"(?i)\brabbitmqctl\s+(?:add_user|change_password)\s+"
+    r"\S+\s+(?P<value>\"[^\"\n]*\"|'[^'\n]*'|[^\s;|&]+)")
 _HCL_DEFAULT_UQ_RE = re.compile(
     r"\b(?:variable|output|module)?\s*\"(?P<name>[\w.-]+)\""
     r"\s*\{[^}]{0,500}?\b(?:default|value)\s*=\s*"
@@ -1561,6 +1755,10 @@ def _context_spans(text):
     out = []
     for regex, sep in ((_ENV_SPACE_RE, "env"),
                        (_SHELL_DEFAULT_RE, "shell"),
+                       (_NETRC_RE, "env"),
+                       (_FISH_SET_RE, "env"),
+                       (_LISP_DEF_RE, "env"),
+                       (_REQUIREPASS_RE, "env"),
                        (_HCL_DEFAULT_UQ_RE, "env")):
         for m in regex.finditer(text):
             value = m.group("value")
@@ -1572,11 +1770,34 @@ def _context_spans(text):
                             e - 1 if quoted else e,
                             "secreto-asignado"))
     for m in _SQL_PASSWORD_RE.finditer(text):
-        grupo = "value" if m.group("value") is not None else "value2"
+        grupo = next(g for g in ("value", "value2", "value3",
+                                 "value4")
+                     if m.group(g) is not None)
         v = m.group(grupo)
-        if _assign_is_secret("password", "env", v, True):
+        if _assign_is_secret("password", "env", v,
+                             grupo != "value4"):
             s, e = m.span(grupo)
             out.append((s, e, "secreto-asignado"))
+    for regex in (_SERVICE_AUTH_RE, _RABBITMQ_RE):
+        for m in regex.finditer(text):
+            value = m.group("value")
+            quoted = value[:1] in "\"'"
+            v = value[1:-1] if quoted and len(value) >= 2 \
+                else value
+            # AUTH sin valor / AUTH required / AUTH failed son
+            # estado, no credencial (un solo argumento).
+            if regex is _SERVICE_AUTH_RE \
+                    and not m.group("user") and (
+                        v.lower() in _PROSA_NO_VALOR or v.lower()
+                        in ("failed", "failure", "ok", "success",
+                            "error", "denied", "enabled",
+                            "disabled", "mode", "type")):
+                continue
+            if _assign_is_secret("password", "env", v, quoted):
+                s, e = m.span("value")
+                out.append((s + 1 if quoted else s,
+                            e - 1 if quoted else e,
+                            "secreto-asignado"))
     for m in _R_ARROW_RE.finditer(text):
         if _assign_is_secret(m.group("name"), "env",
                              m.group("value"), True):
@@ -1585,9 +1806,160 @@ def _context_spans(text):
     return out
 
 
+# Asignacion interior tras ; " ' = : ? & : el match exterior
+# (connectionString="Server=db;Password=...", --from-literal=
+# password=..., -var="password=...") consumia el literal y el
+# nombre sensible interior nunca se escaneaba. Esta pasada es
+# independiente de los matches exteriores; la fusion de spans
+# deduplica. Solo redacta el valor interior.
+_INNER_ASSIGN_RE = re.compile(
+    r"(?<=[;\"'=:?&])(?P<name>[A-Za-z_][\w.-]{0,79}?)"
+    r"\s*=\s*(?P<value>\"[^\"\n]*\"|'[^'\n]*'"
+    r"|[^\s;\"',)\]}<>]+)")
+
+
+def _inner_assign_spans(text):
+    out = []
+    for m in _INNER_ASSIGN_RE.finditer(text):
+        value = m.group("value")
+        quoted = value[:1] in "\"'"
+        v = value[1:-1] if quoted and len(value) >= 2 else value
+        if not _assign_is_secret(m.group("name"), "=compact",
+                                 v, quoted):
+            continue
+        s, e = m.span("value")
+        out.append((s + 1 if quoted else s,
+                    e - 1 if quoted else e, "secreto-asignado"))
+    return out
+
+
+# XML nombre/valor como contenido: <string name="api_token">
+# valor</string>, <entry key="password">valor</entry>,
+# <secret><value>valor</value></secret>, .NET <setting
+# name="password"><value>valor</value></setting> y plist
+# <key>apiToken</key><string>valor</string>. La etiqueta key
+# pelada es el nombre (CFBundleIdentifier), no el valor.
+_XML_NAME_CONTENT_RE = re.compile(
+    r"<(?P<tag>[A-Za-z][\w.-]*)\b[^>]*?"
+    r"\b(?:name|key)\s*=\s*(?P<q>[\"'])"
+    r"(?P<name>[A-Za-z_][\w .-]*)(?P=q)[^>]*>\s*"
+    r"(?P<value>[^<]{1,500}?)\s*</(?P=tag)>", re.I)
+_XML_VALUE_CHILD_RE = re.compile(
+    r"<(?P<tag>[A-Za-z][\w.-]*)\b(?P<attrs>[^>]*)>\s*"
+    r"<value>\s*(?P<value>[^<]{1,500}?)\s*</value>", re.I)
+_XML_PLIST_RE = re.compile(
+    r"<key>\s*(?P<name>[^<]{1,80}?)\s*</key>\s*"
+    r"<string>\s*(?P<value>[^<]{1,500}?)\s*</string>", re.I)
+_XML_ATTR_NAME_RE = re.compile(
+    r"\b(?:name|key)\s*=\s*([\"'])([A-Za-z_][\w .-]*)\1", re.I)
+
+
+def _xml_content_spans(text):
+    out = []
+    for m in _XML_NAME_CONTENT_RE.finditer(text):
+        if _assign_is_secret(m.group("name"), "xml",
+                             m.group("value").strip(), True):
+            out.append((m.start("value"), m.end("value"),
+                        "secreto-asignado"))
+    for m in _XML_VALUE_CHILD_RE.finditer(text):
+        attr = _XML_ATTR_NAME_RE.search(m.group("attrs"))
+        nombre = attr.group(2) if attr else m.group("tag")
+        if _assign_is_secret(nombre, "xml",
+                             m.group("value").strip(), True):
+            out.append((m.start("value"), m.end("value"),
+                        "secreto-asignado"))
+    for m in _XML_PLIST_RE.finditer(text):
+        if _assign_is_secret(m.group("name").strip(), "xml",
+                             m.group("value").strip(), True):
+            out.append((m.start("value"), m.end("value"),
+                        "secreto-asignado"))
+    return out
+
+
+# SQL INSERT: la columna sensible manda sobre su VALUES
+# posicional (INSERT INTO users (username,password) VALUES
+# ('admin','valor')) y el par (key,value) con nombre sensible
+# en el primer literal. Sin columna sensible no hay span.
+_SQL_INSERT_RE = re.compile(
+    r"(?is)\binsert\s+into\s+[\w.\"]+\s*"
+    r"\((?P<cols>[^()]*)\)\s*values\s*"
+    r"(?P<rows>(?:\([^()]*(?:\([^()]*\)[^()]*)*\)\s*,?\s*)+)")
+
+
+def _split_top(texto):
+    """[(inicio, fin)] de trozos separados por coma a
+    profundidad 0 y fuera de comillas."""
+    out, depth, quote, ini = [], 0, None, 0
+    for i, c in enumerate(texto):
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in "\"'":
+            quote = c
+        elif c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif c == "," and depth == 0:
+            out.append((ini, i))
+            ini = i + 1
+    out.append((ini, len(texto)))
+    return out
+
+
+def _sql_insert_spans(text):
+    out = []
+    for m in _SQL_INSERT_RE.finditer(text):
+        cols = [c.strip().strip("\"'`[]").rsplit(".", 1)[-1]
+                for c in m.group("cols").split(",")]
+        rows, base = m.group("rows"), m.start("rows")
+        for ini, fin in _split_top(rows):
+            trozo = rows[ini:fin].strip()
+            if not (trozo.startswith("(")
+                    and trozo.endswith(")")):
+                continue
+            cuerpo_ini = ini + rows[ini:fin].index("(") + 1
+            cuerpo = rows[cuerpo_ini:ini + rows[ini:fin]
+                          .rindex(")")]
+            valores = []
+            for vi, vf in _split_top(cuerpo):
+                crudo = cuerpo[vi:vf]
+                valor = crudo.strip()
+                if not valor:
+                    valores.append(None)
+                    continue
+                desplazamiento = crudo.index(valor)
+                quoted = len(valor) >= 2 and valor[0] in "\"'" \
+                    and valor[-1] == valor[0]
+                contenido = valor[1:-1] if quoted else valor
+                s = base + cuerpo_ini + vi + desplazamiento \
+                    + (1 if quoted else 0)
+                valores.append((s, s + len(contenido),
+                                contenido, quoted))
+            for idx, col in enumerate(cols):
+                if idx >= len(valores) or not valores[idx]:
+                    continue
+                s, e, contenido, quoted = valores[idx]
+                if _assign_is_secret(col, "=", contenido,
+                                     quoted):
+                    out.append((s, e, "secreto-asignado"))
+            # Par (key,value)/(name,value): el nombre sensible
+            # va en el primer literal y el valor en el segundo.
+            if len(cols) >= 2 and cols[0].lower() in (
+                    "key", "name") and cols[1].lower() == "value" \
+                    and len(valores) >= 2 and valores[0] \
+                    and valores[1]:
+                nombre = valores[0][2]
+                s, e, contenido, quoted = valores[1]
+                if _assign_is_secret(nombre, "=", contenido,
+                                     quoted):
+                    out.append((s, e, "secreto-asignado"))
+    return out
+
+
 _YAML_KEY_RE = re.compile(
     r"^(?P<indent>[ \t]*)(?:(?P<item>-)\s+)?"
-    r"(?P<q>[\"']?)(?P<name>[A-Za-z_][\w.-]*)(?P=q)"
+    r"(?P<q>[\"']?)(?P<name>\.?[A-Za-z_][\w.-]*)(?P=q)"
     r"\s*:\s*(?P<value>.*)$")
 _YAML_ITEM_RE = re.compile(r"^(?P<indent>[ \t]*)-\s+(?P<value>.*)$")
 
@@ -1842,7 +2214,8 @@ def _scan_spans(text):
         for m in regex.finditer(text):
             name = next((m.groupdict().get(g) for g in
                          ("name", "name2", "name3", "name4",
-                          "name5", "name6")
+                          "name5", "name6", "name7", "name8",
+                          "name9")
                          if m.groupdict().get(g)), None)
             if not name:
                 continue
@@ -1855,12 +2228,18 @@ def _scan_spans(text):
                 text, _effective_name(
                     name, bool(m.groupdict().get("q")
                                or m.groupdict().get("q2")
-                               or m.groupdict().get("q3"))),
+                               or m.groupdict().get("q3")
+                               or m.groupdict().get("q7")
+                               or m.groupdict().get("q8")
+                               or m.groupdict().get("q9"))),
                 start, m.groupdict().get("sep") or "="))
     spans.extend(_cli_spans(text))
     spans.extend(_method_spans(text))
     spans.extend(_context_spans(text))
     spans.extend(_yaml_spans(text))
+    spans.extend(_inner_assign_spans(text))
+    spans.extend(_xml_content_spans(text))
+    spans.extend(_sql_insert_spans(text))
     for m in _XML_ATTR_VALUE_RE.finditer(text):
         quoted = next((g for g in ("dq", "sq")
                        if m.group(g) is not None), None)
@@ -1872,6 +2251,10 @@ def _scan_spans(text):
         spans.append((s, e, "secreto-asignado"))
     for m in _XML_SECRET_RE.finditer(text):
         tag, valor = m.group(1), m.group(2).strip()
+        if tag.lower() == "key" and re.fullmatch(
+                r"[A-Za-z_][A-Za-z_.-]*", valor):
+            continue  # plist: <key>CFBundleIdentifier</key>
+            # lleva el nombre; <clave>valor</clave> si bloquea
         if not _sensitive_name(tag)[0] or _is_placeholder(valor):
             continue
         if not _assign_is_secret(tag, "=", valor, True):
@@ -3106,23 +3489,35 @@ _CI_VERDE_NEGADO = re.compile(
     r"[^.\n]{0,40}?\b(?:current|currently|now|actual|ahora)\b"
     r"[^.\n]{0,20}?\b(?:pending|pendiente|running|queued|"
     r"failed|failure|in[-\s]progress)\b"
-    # Verde reclamado/no verificado (seq 592): success (not
-    # verified)/unverified, claimed/reported/allegedly success,
-    # verde sin verificar/sin confirmar/sin comprobar, success
-    # no verificado. "verified success" y "success, verified"
+    # Verde reclamado/no verificado (seq 592 y 659): success
+    # (not verified)/unverified, claimed/reported/allegedly
+    # success, verde sin verificar/sin confirmar/sin
+    # comprobar, success no verificado, y las variantes
+    # claimed by/claims/according to/supposed/presumed/
+    # self-reported/not-yet-verified/reportedly/alleged/is
+    # claimed/presuntamente junto al verde. "verified
+    # success", "confirmed success" y "passed with warnings"
     # si cuentan: solo la forma negada/reclamada manda.
-    r"|\b(?:unverified|unconfirmed|claimed|reported|allegedly|"
+    r"|\b(?:unverified|unconfirmed|claimed|claims|reported|"
+    r"allegedly|alleged|supposed|presumed|reportedly|"
+    r"presumably|supposedly|self[-\s]reported|"
+    r"not[-\s]yet[-\s]verified|"
     r"presuntamente|supuestamente)\b[^.\n]{0,30}?"
     r"\b(?:success|successful|passed|passing|green|verde)\b"
     r"|\b(?:success|successful|passed|passing|green|verde)\b"
-    r"[^.\n]{0,30}?\b(?:unverified|unconfirmed|"
+    r"[^.\n]{0,30}?\b(?:unverified|unconfirmed|claimed|"
+    r"claims|alleged|supposed|presumed|reportedly|"
+    r"presumably|supposedly|self[-\s]reported|"
+    r"according\s+to|presuntamente|supuestamente|"
+    r"not[-\s]yet[-\s]verified|"
     r"not\s+(?:yet\s+)?verified|not\s+(?:yet\s+)?confirmed|"
     r"no\s+verificado|no\s+confirmado|no\s+comprobado|"
     r"sin\s+(?:verificar|confirmar|comprobar))\b"
     r"|\b(?:not\s+(?:yet\s+)?verified|"
     r"not\s+(?:yet\s+)?confirmed|no\s+verificado|"
+    r"according\s+to|"
     r"sin\s+(?:verificar|confirmar|comprobar))\b"
-    r"[^.\n]{0,30}?\b(?:success|successful|passed|passing|"
+    r"[^.\n]{0,40}?\b(?:success|successful|passed|passing|"
     r"green|verde)\b")
 # Conclusion estructurada en archivo: sujeto + verde ("tests
 # passed", "conclusion: success"). Un "success" pelado en un

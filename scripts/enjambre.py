@@ -1488,12 +1488,29 @@ def _board_modulo():
     return _BOARD_MOD
 
 
-def board(db, *args):
+def board(db, *args, env=None):
     # argparse escribe usage en stderr real al fallar: se captura para
     # que el error salga solo por el SystemExit de aqui.
-    with contextlib.redirect_stderr(io.StringIO()):
-        salida, codigo = _board_modulo().run_argv(list(args),
-                                                  default_db=db)
+    # 615: credenciales por entorno, nunca en argv (visible en
+    # /proc si esto pasa a subproceso); sin env se limpian las
+    # heredadas para no autenticar con el token de otro agente.
+    claves = ("ENJAMBRE_AGENT_TOKEN", "ENJAMBRE_BY_TOKEN",
+              "ENJAMBRE_LEASE_TOKEN")
+    previas = {k: os.environ.get(k) for k in claves}
+    try:
+        for k in claves:
+            os.environ.pop(k, None)
+        if env:
+            os.environ.update(env)
+        with contextlib.redirect_stderr(io.StringIO()):
+            salida, codigo = _board_modulo().run_argv(
+                list(args), default_db=db)
+    finally:
+        for k, v in previas.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
     if codigo:
         # Sin volcar args enteros (title/meta pueden ser grandes): basta
         # el comando y la salida de la pizarra, truncada.
@@ -1679,7 +1696,8 @@ def _brief(p, a_, info, db_abs, coord, agent_token=None):
         "  # board lo exige si tu agente tiene token; sin el,"
         " publish/ack/claim/cost/verdict fallan. Si lo pierdes,"
         f" el coordinador rota: B agent {a_['name']} --role <rol>"
-        f" --rotate-token --by {coord} --by-token <token-coord>.\n"
+        f" --rotate-token --by {coord} (con ENJAMBRE_BY_TOKEN="
+        "<token-coord> en el entorno, nunca en argv).\n"
         if agent_token else "")
     txt = (f"# Brief {a_['name']}\n" + token_line +
            f"OBJETIVO: {p['objective']}\n"
@@ -1723,10 +1741,11 @@ def _brief(p, a_, info, db_abs, coord, agent_token=None):
            "agente no colisiona; si no conoces tus tokens NO los "
            "inventes: cierra con --cost-unknown-reason 'runtime "
            "no entrega usage' y el coordinador ingiere despues "
-           "con ingest-usage o cost --lease-token, que vale tras "
+           "con ingest-usage o cost con ENJAMBRE_LEASE_TOKEN, que vale tras "
            "done); termina B task-status "
            "<tarea> done "
-           f"--evidence texto --by {a_['name']} --lease-token <token> "
+           f"--evidence texto --by {a_['name']} "
+           "(con ENJAMBRE_LEASE_TOKEN=<lease_token> en el entorno) "
            "(sin tareas vivas quedas done solo). "
            f"Coordinador: {coord}. " + cierre)
     for t in mine:
@@ -1920,7 +1939,12 @@ def launch(p, db, out, plan_dir=None):
               f"--mode={p.get('mode', 'crear')}",
               f"--level={p.get('level', 'estandar')}",
               f"--acceptance={p.get('acceptance', '')}")
-        for a in p["agents"]:
+        # Coordinador primero: es el bootstrap de lider (606);
+        # si otro agente con token se registrara antes, crear
+        # al lider en pizarra con tokens quedaria bloqueado.
+        agentes_orden = sorted(
+            p["agents"], key=lambda a: a["name"] != coord)
+        for a in agentes_orden:
             topics = ",".join(sorted({t["id"] for t in p["tasks"]
                                       if t["agent"] == a["name"]}))
             files = ",".join(sorted({norm_zona(f) for t in p["tasks"]
@@ -1942,7 +1966,15 @@ def launch(p, db, out, plan_dir=None):
                 args.append(f"--topics={topics}")
             if files:
                 args.append(f"--files={files}")
-            board(tmp_db, *args)
+            if a["name"] == coord:
+                board(tmp_db, *args)  # bootstrap de lider
+            else:
+                # El coordinador ya registrado autoriza el alta
+                # (tambien si el plan trae otro lider, 606) con
+                # su credencial por entorno, nunca en argv.
+                args.append(f"--by={coord}")
+                board(tmp_db, *args, env={
+                    "ENJAMBRE_BY_TOKEN": agent_tokens[coord]})
         ordered, done, rest = [], set(), list(p["tasks"])
         while rest:
             ready = [t for t in rest
@@ -2002,8 +2034,9 @@ def launch(p, db, out, plan_dir=None):
                 board(tmp_db, "publish", a["name"], "note",
                       f"registro perfil/permisos {a['name']}",
                       "--severity=info", f"--to={coord}",
-                      "--agent-token=" + agent_tokens[a["name"]],
-                      "--meta=" + json.dumps(registro, ensure_ascii=False))
+                      "--meta=" + json.dumps(registro, ensure_ascii=False),
+                      env={"ENJAMBRE_AGENT_TOKEN":
+                           agent_tokens[a["name"]]})
         tmp_briefs = tempfile.mkdtemp(prefix=".briefs-tmp-", dir=padre_out)
         for nombre, txt in briefs_txt.items():
             fd = os.open(os.path.join(tmp_briefs, nombre + ".md"),
@@ -2143,14 +2176,13 @@ def ingest_usage(db, path, by, by_token=None):
                     f"--by={by}", f"--input-tokens={tin}",
                     f"--output-tokens={tout}", f"--usd={usd}",
                     f"--idempotency-key={key}"]
-            if by_token:
-                args.append(f"--by-token={by_token}")
             for campo, flag in (("provider", "--provider"),
                                 ("model", "--model"),
                                 ("phase", "--phase")):
                 if _es_str(row.get(campo)) and row[campo].strip():
                     args.append(f"{flag}={row[campo].strip()}")
-            res = board(db, *args)
+            res = board(db, *args, env=(
+                {"ENJAMBRE_BY_TOKEN": by_token} if by_token else None))
             if isinstance(res, dict) and res.get("duplicate"):
                 duplicates += 1
             else:
@@ -2243,7 +2275,9 @@ if __name__ == "__main__":
     ap.add_argument("--db")
     ap.add_argument("--out", default="briefs")
     ap.add_argument("--by")
-    ap.add_argument("--by-token", default=None)
+    ap.add_argument("--by-token", default=None,
+                    help="token del lider (mejor: ENJAMBRE_BY_TOKEN"
+                         " en el entorno, fuera de argv)")
     a = ap.parse_args()
     if a.cmd == "verify":
         if not a.db:
@@ -2255,7 +2289,9 @@ if __name__ == "__main__":
         if not a.db or not a.plan or not a.by:
             ap.error("ingest-usage exige --db, fichero.jsonl y"
                      " --by <lider>")
-        r = ingest_usage(a.db, a.plan, a.by, a.by_token)
+        r = ingest_usage(a.db, a.plan, a.by,
+                         a.by_token or os.environ.get(
+                             "ENJAMBRE_BY_TOKEN"))
         print(json.dumps(r, ensure_ascii=False, indent=1))
         sys.exit(0 if r["ok"] else 1)
     if not a.plan:

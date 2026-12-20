@@ -12,13 +12,24 @@ Modelo de identidad: launch acuña un token por agente (32 bytes,
 solo sha256 en agents.token_hash, migracion aditiva) y lo entrega
 en su brief 0600. Si un agente tiene hash, publish/verdict/ack/
 claim/task-status/agent-status/cost/reserve/heartbeat/inbox/
-context exigen --agent-token o ENJAMBRE_AGENT_TOKEN; sin hash
-(pizarra legada) sigue el comportamiento anterior. Rotacion:
-agent <nombre> --role <rol> --rotate-token --by <lider> (el lider
-presenta su token si tiene hash; auto-rotacion de lider exige el
-token vigente). Residual declarado: mismo uid puede leer briefs
-ajenos o la db; es integridad de proceso, no frontera OS. El
-lease_token nunca se revela por nombre ni token_hash en salidas.
+context/wait exigen su token (ENJAMBRE_AGENT_TOKEN o
+--agent-token); sin hash (pizarra legada) sigue el comportamiento
+anterior. La credencial del actor --by viaja en
+ENJAMBRE_BY_TOKEN (o --by-token): los subprocesos MCP/enjambre
+la pasan por entorno, nunca en argv (615). Crear/promover lider
+habiendo lider, acuñar sobre agente legado, rotar token ajeno e
+init --force-new sobre run activo exigen lider autenticado
+(606/607/608): bootstrap de lider solo en pizarra sin tokens
+(legado sin tokens: primer lider libre, despues --by lider).
+Rotacion: agent <nombre> --role <rol> --rotate-token --by
+<lider> con su token; auto-rotacion de lider exige el vigente.
+Excepcion anti-alias (500): approval independence:<norm_a>:
+<norm_b> de lider autenticado ajeno a la pareja declara
+independientes dos nombres legitimos que colisionan.
+Db, sidecars WAL y backup nacen/quedan 0600 (603).
+Residual declarado: mismo uid puede leer briefs ajenos o la db;
+es integridad de proceso, no frontera OS. El lease_token nunca
+se revela por nombre ni token_hash en salidas.
 """
 import argparse
 import contextlib
@@ -830,9 +841,27 @@ def norm_agent(name):
 
 
 # Pre-mapeo anti-alias: glifos que el esqueleto general lee de
-# otra forma (ʌ->v) pero como nombre se leen a/l.
+# otra forma (ʌ->v) pero como nombre se leen a/l, y glifos que
+# valen DOS letras (610/F5): ligaduras latinas Ꜳ/Ꜵ/Ꜷ/Ꜹ/Ꜽ (y
+# Ꜻ con barra), digrafos IPA ʣ/ʤ/ʦ/ʧ/ʨ, ŉ (NFKD lo parte en
+# ʼ+n y el comodín alargaba el esqueleto), squared de dos o mas
+# letras (🆎=ab...) y cirilicos cuya descomposicion cambia la
+# letra (ѓ->г=r en esqueleto, ю/я no expanden): lectura fonetica
+# antes de NFKD. Sin esto un solo glifo sustituia dos letras y
+# el alias ganaba independencia (Ꜳna verificaba a aana).
 _ALIAS_PRE = {"ᶏ": "a", "ʌ": "a", "ꮁ": "l", "Ꮁ": "l", "æ": "ae",
-              "Æ": "ae", "œ": "oe", "Œ": "oe"}
+              "Æ": "ae", "œ": "oe", "Œ": "oe",
+              "Ꜳ": "aa", "ꜳ": "aa", "Ꜵ": "ao", "ꜵ": "ao",
+              "Ꜷ": "au", "ꜷ": "au", "Ꜹ": "av", "ꜹ": "av",
+              "Ꜻ": "av", "ꜻ": "av", "Ꜽ": "ay", "ꜽ": "ay",
+              "ʣ": "dz", "ʤ": "dʒ", "ʦ": "ts", "ʧ": "tʃ",
+              "ʨ": "tɕ", "ŉ": "n",
+              "🆎": "ab", "🆑": "cl", "🆒": "cool", "🆓": "free",
+              "🆔": "id", "🆕": "new", "🆖": "ng", "🆗": "ok",
+              "🆘": "sos", "🆙": "up", "🆚": "vs",
+              "ѓ": "g", "Ѓ": "g", "ќ": "k", "Ќ": "k",
+              "ґ": "g", "Ґ": "g", "ю": "yu", "Ю": "yu",
+              "я": "ya", "Я": "ya"}
 # Leet ambiguo por clases: 3 puede ser e o i (l3der y lid3r son
 # lider), 1 es i/l, 6 es b/g, 9 es g/q. La i/l literal tambien
 # es una clase (Iider = lider); la e literal no se pliega con
@@ -866,12 +895,20 @@ def _alias_units(name):
     t = _skeleton(raw, keep_enye=True)
     chars = []
     for c in t:
+        if 0x1F3FB <= ord(c) <= 0x1F3FF:
+            continue  # modificador de tono emoji: no es letra
+            # (a🏽na = ana, F5); sin esto era comodin y alargaba.
         if c.isdigit() and not c.isascii():
             d = unicodedata.digit(c, None)
             c = str(d) if d is not None else c
         if c.isalnum() or c in _ALIAS_SYMBOLS or (
                 not c.isascii()
-                and unicodedata.category(c).startswith("S")):
+                and unicodedata.category(c)[0] in "SP"):
+            # Puntuacion no-ASCII (610): ¡/¿/«/·... no se descarta
+            # como separador; sustituyendo una letra acortaba el
+            # esqueleto (¡ider lideraba, an¡ verificaba a ana).
+            # Comodin fail-closed abajo, como los simbolos S*.
+            # La puntuacion ASCII (.-_) sigue siendo separador.
             chars.append(c)
     trailing = 0
     while trailing < len(chars) and chars[-1 - trailing].isdigit():
@@ -888,10 +925,11 @@ def _alias_units(name):
         elif c in _ALIAS_SYMBOLS:
             tokens.append(frozenset(_ALIAS_SYMBOLS[c]))
         elif not c.isascii() \
-                and unicodedata.category(c).startswith("S"):
-            # Simbolo no-ASCII sin lectura conocida (¤, ™, ⌘...):
-            # comodin, no separador: sustituir una letra por el
-            # simbolo no acorta el esqueleto ni da independencia.
+                and unicodedata.category(c)[0] in "SP":
+            # Simbolo/puntuacion no-ASCII sin lectura conocida
+            # (¤, ™, ⌘, ¡, ¿, «...): comodin, no separador:
+            # sustituir una letra por el glifo no acorta el
+            # esqueleto ni da independencia (493/610).
             tokens.append(frozenset(
                 "abcdefghijklmnopqrstuvwxyzñ"))
         elif c in "il":
@@ -914,9 +952,10 @@ def _alias_units(name):
 
 
 # Digrafos que se leen como una letra (675: cl=d, como rn=m y
-# vv=w), ambiguos con su lectura letra a letra.
+# vv=w; F5: uu=w, la w historica es doble u), ambiguos con su
+# lectura letra a letra.
 _ALIAS_DIGRAPHS = {("r", "n"): "m", ("v", "v"): "w",
-                   ("c", "l"): "d"}
+                   ("c", "l"): "d", ("u", "u"): "w"}
 
 
 def _alias_same(a, b):
@@ -3127,6 +3166,15 @@ def _require_regular_file(path, what):
     return True
 
 
+def _chmod_private(path):
+    """0600 best-effort (603): la db guarda token_hash y
+    lease_token en claro; grupo/otros no la leen. Symlink se
+    sigue (es la propia pizarra); errores no tumban la apertura
+    en sistemas sin permisos POSIX."""
+    with contextlib.suppress(OSError):
+        os.chmod(path, 0o600)
+
+
 def connect(path, allow_create=False, read_only=False,
             allow_memory=False):
     """Abre la pizarra. Una db borrada/vaciada NO renace en silencio;
@@ -3194,6 +3242,16 @@ def connect(path, allow_create=False, read_only=False,
             db = sqlite3.connect(uri, uri=True, timeout=5,
                                  isolation_level=None, factory=BoardConn)
         else:
+            if allow_create and path != ":memory:" \
+                    and not os.path.exists(path):
+                # Nace 0600 (603), no 0644 segun umask: sqlite
+                # crearia el fichero con el modo por defecto.
+                try:
+                    fd = os.open(path, os.O_WRONLY | os.O_CREAT
+                                 | os.O_EXCL, 0o600)
+                    os.close(fd)
+                except FileExistsError:
+                    pass
             db = sqlite3.connect(path, timeout=5, isolation_level=None,
                                  factory=BoardConn)
         db.row_factory = sqlite3.Row
@@ -3209,9 +3267,18 @@ def connect(path, allow_create=False, read_only=False,
             except BaseException:
                 db.close()
                 raise
+        if not read_only and path != ":memory:":
+            # Tras validar (una db ajena rechazada queda intacta,
+            # tambien en permisos): la pizarra y sus sidecars
+            # WAL quedan 0600 aunque vinieran 0640/0644 (603).
+            _chmod_private(path)
         if not read_only:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA synchronous=NORMAL")
+            if path != ":memory:":
+                for suffix in ("-wal", "-shm", "-journal"):
+                    if os.path.exists(path + suffix):
+                        _chmod_private(path + suffix)
         if not read_only and _migration_needed(db):
             with write_txn(db):
                 if _migration_needed(db):
@@ -3407,21 +3474,85 @@ def _hash_agent_token(token):
     return hashlib.sha256(str(token).encode()).hexdigest()
 
 
-def _check_agent_token(db, name, token=None):
+def _check_agent_token(db, name, token=None,
+                       env="ENJAMBRE_AGENT_TOKEN"):
     """Si el agente tiene token_hash exige el token (argumento o
-    ENJAMBRE_AGENT_TOKEN); legado sin hash no exige nada."""
+    la variable de entorno indicada); legado sin hash no exige
+    nada. env distingue al actor --by (ENJAMBRE_BY_TOKEN, 615:
+    el token del lider viaja por entorno en los subprocesos
+    MCP/enjambre, nunca en argv) del agente sobre el que se
+    actua (ENJAMBRE_AGENT_TOKEN): sin esa distincion el entorno
+    del agente se presentaba como credencial del lider."""
     row = find_agent(db, name) if name else None
     if not row or "token_hash" not in row.keys() or not row["token_hash"]:
         return row
-    provided = token or os.environ.get("ENJAMBRE_AGENT_TOKEN") or ""
+    provided = token or os.environ.get(env) or ""
     if not provided or not secrets.compare_digest(
             _hash_agent_token(provided), row["token_hash"]):
+        flag = "--by-token" if env == "ENJAMBRE_BY_TOKEN" \
+            else "--agent-token"
         raise SystemExit(
             f"token de agente ausente/invalido para {row['name']}:"
-            " pasa --agent-token o exporta ENJAMBRE_AGENT_TOKEN"
-            " desde tu brief; si lo perdiste, el lider rota con"
+            f" exporta {env} desde tu brief (o pasa {flag});"
+            " si lo perdiste, el lider rota con"
             f" agent {row['name']} --role <rol> --rotate-token"
             " --by <lider>")
+    return row
+
+
+def _check_by_token(db, name, token=None):
+    """Credencial del actor --by: argumento --by-token o
+    ENJAMBRE_BY_TOKEN (615)."""
+    return _check_agent_token(db, name, token,
+                              env="ENJAMBRE_BY_TOKEN")
+
+
+def _board_has_tokens(db):
+    """Hay algun agente con token_hash: la pizarra ya no es
+    legada sin credenciales y las puertas de identidad exigen
+    credencial del actor (606/607/608)."""
+    try:
+        return bool(db.execute(
+            "SELECT 1 FROM agents WHERE token_hash IS NOT NULL"
+            " AND token_hash<>'' LIMIT 1").fetchone())
+    except sqlite3.Error:
+        return False
+
+
+def _require_authenticated_leader(db, by, by_token, what,
+                                  exclude=None):
+    """Exige --by lider autenticado (606): lider registrado
+    distinto de `exclude` (nadie se promueve a si mismo) y, si
+    tiene hash, su token (--by-token o ENJAMBRE_BY_TOKEN).
+    Lider legado sin hash en pizarra sin tokens: manda el
+    nombre, como hasta ahora (compatibilidad)."""
+    if not by:
+        raise SystemExit(
+            f"{what} exige --by <lider> autenticado (no basta"
+            " registrarse/pedirlo sin credencial de lider)")
+    row = require_agent(db, by, "actor")
+    if exclude and norm_agent(row["name"]) == norm_agent(exclude):
+        raise SystemExit(
+            f"{what}: el lider que autoriza debe ser otro agente"
+            " (no auto-promocion)")
+    if not is_lead(row):
+        raise SystemExit(
+            f"{what} exige --by lider/coordinador: {row['name']}"
+            f" rol {row['role']!r} no lidera")
+    if _board_has_tokens(db) and not (
+            "token_hash" in row.keys() and row["token_hash"]):
+        # Pizarra con tokens pero lider sin hash: nombrar al
+        # lider no autentica a nadie. Primero el lider acuña su
+        # token (migracion: agent <lider> --role <rol>
+        # --mint-token --by <lider>) y despues autoriza con
+        # --by-token/ENJAMBRE_BY_TOKEN.
+        raise SystemExit(
+            f"{what}: el lider {row['name']} no tiene token en"
+            " una pizarra con tokens; nombrar al lider no es"
+            " credencial: acuña primero su token con agent"
+            f" {row['name']} --role {row['role']} --mint-token"
+            f" --by {row['name']} y reintenta con su token")
+    _check_by_token(db, row["name"], by_token)
     return row
 
 
@@ -3540,7 +3671,39 @@ def _expiry_within_horizon(value):
 
 
 _STRUCTURED_SCOPES = ("deploy:", "retest_exception:",
-                      "parity_exempt:", "zone_change:")
+                      "parity_exempt:", "zone_change:",
+                      "independence:")
+
+
+def _independence_scope(a, b):
+    """Scope canonico de la excepcion anti-alias (500):
+    independence:<norm_a>:<norm_b> con cada identidad exacta
+    percent-codificada y la pareja ordenada, para que el scope
+    no dependa de quien verifica a quien ni se rompa con
+    espacios/unicode en el nombre."""
+    pair = sorted((norm_agent(a), norm_agent(b)))
+    return "independence:" + ":".join(
+        urllib.parse.quote(p, safe="") for p in pair)
+
+
+def _parse_independence_scope(scope):
+    """(norm_a, norm_b) si el scope es independence: valido."""
+    if not isinstance(scope, str):
+        return None
+    scope = _canonical_approval_scope(scope)
+    if not scope.startswith("independence:"):
+        return None
+    parts = scope.split(":", 1)[1].split(":")
+    if len(parts) != 2 or not all(parts):
+        return None
+    try:
+        pair = tuple(urllib.parse.unquote(p) for p in parts)
+    except ValueError:
+        return None
+    if pair[0] == pair[1] or list(pair) != sorted(pair) or any(
+            norm_agent(p) != p or not p for p in pair):
+        return None
+    return pair
 
 
 def _canonical_approval_scope(scope):
@@ -3587,7 +3750,9 @@ def _parse_mode_level(value, what):
 def _valid_approval_scope(scope):
     """Scope estructurado, nunca prosa: deploy:<artefacto>,
     retest_exception:<seq>, parity_exempt:<tarea>,
-    zone_change:<tarea>:<origen>-><destino|->, o token generico
+    zone_change:<tarea>:<origen>-><destino|->,
+    independence:<norm_a>:<norm_b> (excepcion anti-alias 500,
+    pareja ordenada percent-codificada), o token generico
     sin espacios (solo salda una approval-request del mismo
     token; no satisface ninguna puerta de modo)."""
     if not isinstance(scope, str):
@@ -3614,6 +3779,8 @@ def _valid_approval_scope(scope):
             return False
         task_id, origin = left.rsplit(":", 1)
         return bool(task_id and origin and dest != origin)
+    if scope.startswith("independence:"):
+        return _parse_independence_scope(scope) is not None
     return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", scope))
 
 
@@ -3775,8 +3942,8 @@ def validate_event(type_, meta, reply_to):
                 "evento approval: meta.scope estructurado obligatorio"
                 " (deploy:<artefacto>, retest_exception:<seq>,"
                 " parity_exempt:<tarea>, zone_change:<tarea>:"
-                "<origen>-><destino> o token sin espacios); la prosa"
-                " libre no autoriza")
+                "<origen>-><destino>, independence:<norm_a>:<norm_b>"
+                " o token sin espacios); la prosa libre no autoriza")
         h = meta["hash"].strip()
         # Hash declarado no trivial en TODO scope (74): tambien
         # en objeto, donde la huella real va en el sello _board
@@ -4341,6 +4508,51 @@ def publish(db, author, type_, summary, severity="info",
                         " la delivery vigente; el hash ata la"
                         " aprobacion al artefacto exacto")
                 meta["hash"] = real
+            elif kind == "independence":
+                # 500: excepcion anti-alias solo con aprobacion
+                # de lider autenticado (publish ya exigio su
+                # token si tiene hash) y ajeno a la pareja: nadie
+                # se declara independiente de su alias. La pareja
+                # debe existir y colisionar de verdad; si no
+                # colisiona no hace falta excepcion.
+                pair = _parse_independence_scope(meta.get("scope"))
+                if pair is None:
+                    raise SystemExit(
+                        "approval independence: scope invalido"
+                        " (independence:<norm_a>:<norm_b> pareja"
+                        " ordenada percent-codificada)")
+                if not is_lead(author_row):
+                    raise SystemExit(
+                        "approval independence: solo lider/"
+                        "coordinador autenticado declara la"
+                        " excepcion anti-alias")
+                if _board_has_tokens(db) and not (
+                        "token_hash" in author_row.keys()
+                        and author_row["token_hash"]):
+                    raise SystemExit(
+                        "approval independence: el lider no tiene"
+                        " token en una pizarra con tokens; nombrar"
+                        " al lider no es credencial: acuña primero"
+                        " su token y publica con el")
+                if any(_independence_same(author, p) for p in pair):
+                    raise SystemExit(
+                        "approval independence: el lider que"
+                        " aprueba no puede ser de la pareja"
+                        f" {pair} ni alias suyo")
+                rows = [find_agent(db, p) for p in pair]
+                if not all(rows):
+                    raise SystemExit(
+                        "approval independence: ambos agentes"
+                        f" deben estar registrados: {pair}")
+                if not _independence_same(pair[0], pair[1]):
+                    raise SystemExit(
+                        "approval independence: la pareja no"
+                        " colisiona en el esqueleto anti-alias;"
+                        " no necesita excepcion")
+                # Scope canonico desde las identidades exactas.
+                meta["scope"] = _independence_scope(
+                    rows[0]["name"], rows[1]["name"])
+                ident = meta["scope"].split(":", 1)[1]
             else:
                 task_row = db.execute(
                     "SELECT * FROM tasks WHERE id=?",
@@ -4690,6 +4902,22 @@ def cmd_init(db, a):
                         f" firma lider/coordinador: {row['name']}"
                         f" rol {row['role']!r} estado"
                         f" {row['status']}")
+                # 608: nombrar al lider no basta en pizarra con
+                # tokens; exige su credencial (--agent-token o
+                # ENJAMBRE_AGENT_TOKEN; en legado sin tokens
+                # manda el nombre, como hasta ahora).
+                if _board_has_tokens(db):
+                    if not ("token_hash" in row.keys()
+                            and row["token_hash"]):
+                        raise SystemExit(
+                            "init --force-new sobre run activo con"
+                            f" tokens: el lider {row['name']} no"
+                            " tiene token; acuña primero su token"
+                            " (agent --mint-token --by el mismo)"
+                            " y reintenta con su credencial")
+                    _check_agent_token(
+                        db, row["name"],
+                        getattr(a, "agent_token", None))
                 force_agent = row["name"]
         if existing:
             try:
@@ -4848,6 +5076,21 @@ def _object_fingerprint(db, kind, ident, extra=None):
         return hashlib.sha256(json.dumps(
             payload, sort_keys=True, ensure_ascii=False,
             default=str).encode()).hexdigest()
+    if kind == "independence":
+        # Huella de la pareja exacta (500): ambos agentes deben
+        # seguir registrados con esa identidad; si uno desaparece
+        # o la pareja deja de colisionar, la excepcion caduca.
+        pair = _parse_independence_scope(f"independence:{ident}")
+        if pair is None:
+            return None
+        rows = [find_agent(db, p) for p in pair]
+        if not all(rows) or not _independence_same(pair[0], pair[1]):
+            return None
+        payload = ["independence", list(pair),
+                   [r["name"] for r in rows]]
+        return hashlib.sha256(json.dumps(
+            payload, sort_keys=True, ensure_ascii=False,
+            default=str).encode()).hexdigest()
     if kind == "finding":
         e = db.execute("SELECT * FROM events WHERE seq=?",
                        (ident,)).fetchone()
@@ -4893,6 +5136,12 @@ def _approval_object(scope):
         left = rest.rsplit("->", 1)[0]
         task_id, origin = left.rsplit(":", 1)
         return ("zone", task_id, origin)
+    if scope.startswith("independence:"):
+        if _parse_independence_scope(scope) is None:
+            return ("independence", scope, None)
+        # ident = pareja percent-codificada (un nombre puede
+        # llevar ':' y partiria la forma sin codificar)
+        return ("independence", scope.split(":", 1)[1], None)
     return None
 
 
@@ -4986,6 +5235,26 @@ def _approval_for(db, scope, exclude_author=None, lead_or=None):
                     continue
         return e
     return None
+
+
+def _alias_blocked(db, a, b):
+    """Anti-alias con via de excepcion (500): misma identidad
+    exacta nunca se exime; nombres distintos que colisionan en
+    el esqueleto (dara/clara, ana1/ana) solo cuentan como
+    independientes si un lider autenticado y ajeno a la pareja
+    publico approval independence:<norm_a>:<norm_b> vigente
+    (huella de la pareja en el sello, ver publish)."""
+    if norm_agent(a) == norm_agent(b):
+        return True
+    if not _independence_same(a, b):
+        return False
+    return _approval_for(
+        db, _independence_scope(a, b), exclude_author=a) is None
+
+
+def _in_chain_blocked(db, name, chain_names):
+    return any(_alias_blocked(db, name, other)
+               for other in chain_names)
 
 
 def _mode_criteria(db, run, mode, level, errors_after, errors_before,
@@ -6002,6 +6271,9 @@ def _valid_seconds(value, what="--seconds"):
 
 def cmd_wait(db, a):
     agent = canon_agent(db, a.agent)
+    # 612: wait entrega avisos del inbox; exige el token del
+    # agente si tiene hash, como inbox/context.
+    _check_agent_token(db, agent, getattr(a, "agent_token", None))
     _valid_seconds(a.seconds)
     if a.since:
         _valid_seq(a.since, "--since")
@@ -6055,11 +6327,13 @@ def _set_subscriptions(db, name, topics, files, new_agent=False):
 
 
 def _identity_change_gate(db, by, target, promoting, changing):
-    """Mitigacion viable sin credencial (ver docstring del modulo):
-    con --by, cambiar rol/estado de OTRO agente o promover a lider
-    (habiendo ya un lider distinto) exige que --by sea lider; la
-    auto-promocion con --by=uno mismo no vale. Sin --by se permite
-    el flujo legado pero el llamante avisa en la salida."""
+    """Con --by, cambiar rol/estado de OTRO agente exige que
+    --by sea lider. La promocion a lider ya no pasa por aqui
+    sin credencial (606): cmd_agent la exige autenticada con
+    _require_authenticated_leader antes de acuñar o registrar.
+    Sin --by el cambio de otro agente lo frenan el token del
+    objetivo (si tiene hash) y el aviso del llamante; en
+    pizarra legada sin tokens sigue el flujo manual."""
     if not by:
         return None
     actor = require_active_agent(db, by, "actor")
@@ -6145,50 +6419,7 @@ def cmd_agent(db, a):
                 " nombre exacto registrado para re-registrarlo o"
                 " elige otro nombre; no se sobrescribe en silencio")
         name = existing["name"] if existing else a.name.strip()
-        # Token por agente: acunar al crear (launch pasa --token-hash
-        # o --mint-token); sobre agente legado sin hash exige lider;
-        # rotar exige lider (o el token vigente en auto-rotacion).
         by = getattr(a, "by", None)
-        has_hash = bool(existing and "token_hash" in existing.keys()
-                        and existing["token_hash"])
-        if getattr(a, "rotate_token", False):
-            if not existing:
-                raise SystemExit("--rotate-token exige agente ya"
-                                 " registrado")
-            if by and norm_agent(by) != norm_agent(name):
-                if not _is_leader_name(db, by):
-                    raise SystemExit("rotar token de otro agente"
-                                     " exige --by lider")
-                _check_agent_token(db, by, getattr(a, "by_token", None))
-            elif has_hash:
-                _check_agent_token(db, name,
-                                   getattr(a, "agent_token", None))
-                if not is_lead(existing):
-                    raise SystemExit("auto-rotacion solo lider; el"
-                                     " resto rota via --by <lider>")
-            elif not by or not _is_leader_name(db, by):
-                raise SystemExit("rotar token exige --by <lider>")
-            minted = secrets.token_hex(32)
-            token_hash = _hash_agent_token(minted)
-        elif getattr(a, "mint_token", False) or token_hash:
-            if has_hash:
-                raise SystemExit(f"{name} ya tiene token: usa"
-                                 " --rotate-token --by <lider>")
-            if existing and not (by and _is_leader_name(db, by)):
-                raise SystemExit("acunar token sobre agente legado"
-                                 " exige --by <lider>")
-            if getattr(a, "mint_token", False):
-                minted = secrets.token_hex(32)
-                token_hash = _hash_agent_token(minted)
-        elif has_hash:
-            # Cambiar rol/estado de un agente con token exige su
-            # token o un lider autenticado.
-            if by and norm_agent(by) != norm_agent(name) \
-                    and _is_leader_name(db, by):
-                _check_agent_token(db, by, getattr(a, "by_token", None))
-            else:
-                _check_agent_token(db, name,
-                                   getattr(a, "agent_token", None))
         # Sin --topics/--files en re-registro: conservar, no borrar
         # en silencio. Limpiar es explicito: --clear-topics /
         # --clear-files (con --topics/--files nuevos manda lo nuevo).
@@ -6207,11 +6438,6 @@ def cmd_agent(db, a):
                 ([] if clear_files or not existing
                  else jlist(existing["files"]))
             kept = False
-        # Re-registro/promocion visibles (identidad sin credencial):
-        # cambiar rol/estado O suscripciones (494: quitarle el
-        # topic a otro con el mismo rol era silencioso) de un
-        # agente existente, o nacer/pasar a lider habiendo otro
-        # lider, nunca es silencioso; con --by ajeno exige lider.
         new_is_lead = is_lead({"name": name, "role": a.role})
         was_lead = bool(existing and is_lead(existing))
         promoting = new_is_lead and not was_lead
@@ -6222,8 +6448,82 @@ def cmd_agent(db, a):
         changing = bool(existing and (
             _norm_word(existing["role"] or "") != _norm_word(a.role)
             or existing["status"] != a.status or subs_change))
-        _identity_change_gate(db, getattr(a, "by", None), name,
-                              promoting, changing)
+        other_leads = [r for r in db.execute("SELECT * FROM agents")
+                       if norm_agent(r["name"]) != norm_agent(name)
+                       and is_lead(r)]
+        if promoting and other_leads:
+            # 606: crear/promover lider habiendo lider exige ese
+            # lider autenticado (su token si tiene hash; en
+            # pizarra con tokens el lider sin hash no autentica).
+            # Sin --by ya no basta el aviso: era auto-promocion
+            # (nuevo role=lider, re-registro a lider con el token
+            # propio, o tomar el nombre libre lider/coordinador).
+            _require_authenticated_leader(
+                db, by, getattr(a, "by_token", None),
+                f"crear/promover lider {name}", exclude=name)
+        elif promoting and _board_has_tokens(db):
+            # Bootstrap solo en pizarra sin agentes/tokens: con
+            # tokens y sin lider nadie se auto-promueve; el
+            # primer lider se registra antes de acuñar tokens
+            # (launch registra al coordinador primero).
+            raise SystemExit(
+                f"crear/promover lider {name} en pizarra con"
+                " tokens y sin lider: bootstrap solo sin"
+                " agentes/tokens; registra el primer lider antes"
+                " de acuñar tokens o recrea la pizarra")
+        _identity_change_gate(db, by, name, promoting, changing)
+        # Token por agente: acunar al crear (launch pasa --token-hash
+        # o --mint-token); sobre agente legado sin hash exige lider
+        # autenticado (607); rotar exige lider autenticado (o el
+        # token vigente en auto-rotacion de lider).
+        has_hash = bool(existing and "token_hash" in existing.keys()
+                        and existing["token_hash"])
+        if getattr(a, "rotate_token", False):
+            if not existing:
+                raise SystemExit("--rotate-token exige agente ya"
+                                 " registrado")
+            if by and norm_agent(by) != norm_agent(name):
+                _require_authenticated_leader(
+                    db, by, getattr(a, "by_token", None),
+                    f"rotar token de {name}", exclude=name)
+            elif has_hash:
+                _check_agent_token(db, name,
+                                   getattr(a, "agent_token", None))
+                if not is_lead(existing):
+                    raise SystemExit("auto-rotacion solo lider; el"
+                                     " resto rota via --by <lider>")
+            elif not by or not _is_leader_name(db, by):
+                raise SystemExit("rotar token exige --by <lider>")
+            minted = secrets.token_hex(32)
+            token_hash = _hash_agent_token(minted)
+        elif getattr(a, "mint_token", False) or token_hash:
+            if has_hash:
+                raise SystemExit(f"{name} ya tiene token: usa"
+                                 " --rotate-token --by <lider>")
+            if existing and by and norm_agent(by) == norm_agent(name) \
+                    and was_lead:
+                pass  # migracion: el lider legado acuña su token;
+                # a partir de ahi autoriza con credencial (606)
+            elif existing:
+                # 607: acuñar sobre legado exige lider autenticado
+                # (by-token si el lider tiene hash), no solo
+                # nombrar al lider en --by.
+                _require_authenticated_leader(
+                    db, by, getattr(a, "by_token", None),
+                    f"acunar token sobre agente legado {name}",
+                    exclude=name)
+            if getattr(a, "mint_token", False):
+                minted = secrets.token_hex(32)
+                token_hash = _hash_agent_token(minted)
+        elif has_hash:
+            # Cambiar rol/estado de un agente con token exige su
+            # token o un lider autenticado.
+            if by and norm_agent(by) != norm_agent(name) \
+                    and _is_leader_name(db, by):
+                _check_by_token(db, by, getattr(a, "by_token", None))
+            else:
+                _check_agent_token(db, name,
+                                   getattr(a, "agent_token", None))
         if changing:
             warnings.append(
                 f"re-registro de {name}: rol/estado/suscripciones"
@@ -6233,13 +6533,10 @@ def cmd_agent(db, a):
                 f" {a.role}/{a.status} topics={topics}"
                 f" files={files}) sin credencial de identidad;"
                 " si no lo pidio el coordinador, revisalo")
-        if promoting and any(
-                norm_agent(r["name"]) != norm_agent(name)
-                and is_lead(r)
-                for r in db.execute("SELECT * FROM agents")):
+        if promoting and other_leads:
             warnings.append(
                 f"{name} pasa a lider habiendo ya otro lider"
-                " registrado (identidad local sin credencial)")
+                " registrado (autorizado por lider autenticado)")
         db.execute(
             "INSERT INTO agents(name,role,topics,files,status,"
             "heartbeat_at,created_at,token_hash)"
@@ -6286,7 +6583,7 @@ def cmd_agent_status(db, a):
         by = getattr(a, "by", None)
         if by and norm_agent(by) != norm_agent(name) \
                 and _is_leader_name(db, by):
-            _check_agent_token(db, by, getattr(a, "by_token", None))
+            _check_by_token(db, by, getattr(a, "by_token", None))
         else:
             _check_agent_token(db, name,
                                getattr(a, "agent_token", None))
@@ -7135,11 +7432,13 @@ def apply_verdict(db, seq, by, status, final_severity, reason,
                 raise SystemExit(
                     f"reject de {e['type']} ajeno: solo su autor"
                     f" ({e['author']}) o lider/coordinador")
-        elif _in_chain(by, _chain_authors(db, e)):
+        elif _in_chain_blocked(db, by, _chain_authors(db, e)):
             raise SystemExit(
                 f"verdict prohibido: {by} es autor (o de la cadena"
                 f" supersedes) del {e['type']} #{seq}; verifica otro"
-                " agente registrado")
+                " agente registrado (o el lider declara la"
+                " excepcion approval independence:<norm_a>:<norm_b>"
+                " si son agentes legitimos que colisionan)")
         if status == "confirmed" and not _clean_text(evidence, 2):
             raise SystemExit(
                 "verdict confirmed exige --evidence real"
@@ -7153,7 +7452,7 @@ def apply_verdict(db, seq, by, status, final_severity, reason,
                 and _norm_word(final_severity)
                 != prev.get("final_severity")) or (
                 status == "rejected"
-                and not _independence_same(by, prev["by"]))
+                and not _alias_blocked(db, by, prev["by"]))
             if changes and not _clean_text(evidence, 2):
                 raise SystemExit(
                     "re-verdict sobre veredicto terminal exige"
@@ -7165,7 +7464,7 @@ def apply_verdict(db, seq, by, status, final_severity, reason,
                 and sev_order[_norm_word(final_severity)]
                 < sev_order[prev["final_severity"]])
             if (status != prev["status"] or downgrade) and \
-                    _independence_same(by, prev["by"]):
+                    _alias_blocked(db, by, prev["by"]):
                 raise SystemExit(
                     "re-verdict terminal (cambio de estado o bajada"
                     " de severidad) exige otro verificador distinto"
@@ -7256,7 +7555,7 @@ def cmd_answer(db, a):
     if q["status"] == "rejected" or q["seq"] in _superseded_seqs(db):
         raise SystemExit("pregunta rechazada/superada no se responde")
     author = canon_agent(db, a.author)
-    if _in_chain(author, _chain_authors(db, q)):
+    if _in_chain_blocked(db, author, _chain_authors(db, q)):
         raise SystemExit("auto-respuesta no cuenta: responde otro agente")
     out(publish(db, author, "note", a.text, severity="important",
                 confidence="verified", topics=jlist(q["topics"]),
@@ -7618,8 +7917,8 @@ def cmd_release(db, a):
         # (--by-token), no exige el token del dueno; el release
         # propio exige el token del agente si lo tiene.
         if lead_by:
-            _check_agent_token(db, by_row["name"],
-                               getattr(a, "by_token", None))
+            _check_by_token(db, by_row["name"],
+                            getattr(a, "by_token", None))
         else:
             _check_agent_token(db, agent,
                                getattr(a, "agent_token", None))
@@ -9219,8 +9518,8 @@ def cmd_cost(db, a):
             if not by_is_leader:
                 raise SystemExit("cost --by exige lider/coordinador"
                                  " (ingesta del coordinador)")
-            _check_agent_token(db, canon_agent(db, by),
-                               getattr(a, "by_token", None))
+            _check_by_token(db, canon_agent(db, by),
+                            getattr(a, "by_token", None))
         lease_ok = bool(task and getattr(a, "lease_token", None)
                         and task["lease_token"]
                         and secrets.compare_digest(
@@ -9718,10 +10017,9 @@ def cmd_backup(db, a):
     try:
         os.makedirs(parent, exist_ok=True)
         db.execute("VACUUM INTO ?", (tmp,))
-        mode = 0o600
-        if db_path and os.path.exists(db_path):
-            mode = os.stat(db_path).st_mode & 0o777
-        os.chmod(tmp, mode)
+        # 603: backup siempre 0600, no hereda el modo de la db
+        # (0640 dejaba token_hash/lease legibles por grupo).
+        os.chmod(tmp, 0o600)
         with open(tmp, "rb") as f:
             os.fsync(f.fileno())
         # Conteos e integridad del archivo publicado, no de antes
@@ -10004,9 +10302,7 @@ def cmd_restore(db, a):
             db.close()
         # --- Instalar. ---
         if kind == "corrupt":
-            mode = info["fingerprint"] and \
-                (os.stat(install).st_mode & 0o777)
-            os.chmod(tmp, mode or 0o600)
+            os.chmod(tmp, 0o600)  # 603: no heredar modo amplio
             with open(tmp, "rb") as f:
                 os.fsync(f.fileno())
             if _stat_fingerprint(install) != info["fingerprint"]:
@@ -10102,6 +10398,7 @@ def build_parser():
     s.add_argument("--force-new", action="store_true")
     s.add_argument("--agent", default=None)
     s.add_argument("--reason", default="")
+    s.add_argument("--agent-token", default=None)
     s.set_defaults(fn=cmd_init)
 
     s = sub.add_parser("close")
@@ -10278,6 +10575,7 @@ def build_parser():
     s.add_argument("--seconds", type=float, default=60)
     s.add_argument("--since", type=int, default=0)
     s.add_argument("--include-info", action="store_true")
+    s.add_argument("--agent-token", default=None)
     s.set_defaults(fn=cmd_wait)
 
     s = sub.add_parser("cost"); s.add_argument("task")
@@ -10368,6 +10666,15 @@ def run_argv(argv, default_db=None):
     _OUT_TLS.stream = buf
     try:
         a = build_parser().parse_args(argv)
+        # 615: credenciales por entorno si no vienen en argv
+        # (MCP/enjambre las pasan asi; el CLI sigue aceptando
+        # --lease-token/--token para uso manual).
+        if getattr(a, "lease_token", None) is None and \
+                os.environ.get("ENJAMBRE_LEASE_TOKEN"):
+            a.lease_token = os.environ["ENJAMBRE_LEASE_TOKEN"]
+        if a.cmd == "heartbeat" and getattr(a, "token", None) is None \
+                and os.environ.get("ENJAMBRE_LEASE_TOKEN"):
+            a.token = os.environ["ENJAMBRE_LEASE_TOKEN"]
         if a.cmd == "restore":
             # Restore no abre el destino con connect estricto: su
             # trabajo es justamente reemplazar un destino ausente/

@@ -56,7 +56,10 @@ Validacion de protocolo (ningun mensaje tumba el servidor):
 Seguridad de argv: las opciones van como --flag=valor y los posicionales
 tras un separador --, asi un valor como "--help" es un dato literal
 (nombre de agente, resumen, ruta) y nunca una opcion de argparse que
-devuelva un falso exito sin hacer nada.
+devuelva un falso exito sin hacer nada. Las credenciales
+(agent_token/by_token/lease_token) NUNCA van en argv del subproceso
+(visible en /proc, 615): viajan en el entorno
+ENJAMBRE_AGENT_TOKEN/ENJAMBRE_BY_TOKEN/ENJAMBRE_LEASE_TOKEN.
 """
 import argparse
 import ast
@@ -442,7 +445,10 @@ TOKEN_TOOLS = {"board_agent", "board_agent_status", "board_publish",
                "board_release", "board_verdict", "board_reject",
                "board_answer", "board_heartbeat", "board_context",
                "board_cost", "board_close", "board_task",
-               "board_reclaim", "board_remember"}
+               "board_reclaim", "board_remember",
+               # 608/612: init --force-new y wait tambien exigen
+               # la credencial del lider/agente si tiene hash
+               "board_init", "board_wait"}
 for _t in TOOLS:
     if _t["name"] in TOKEN_TOOLS:
         _t["inputSchema"]["properties"]["agent_token"] = _STR
@@ -775,7 +781,7 @@ def _terminate(proc):
         pass
 
 
-def run_board(db, tool, argv, timeout=60, inflight=None):
+def run_board(db, tool, argv, timeout=60, inflight=None, env=None):
     # Red final: ningun argv con NUL/surrogates llega al subproceso
     # (subprocess lanzaria ValueError y caeria a -32603).
     for part in argv:
@@ -783,10 +789,21 @@ def run_board(db, tool, argv, timeout=60, inflight=None):
             raise InvalidParams(
                 f"{tool}: argumento con NUL o surrogates solitarios",
                 {"tool": tool})
+    # 615: credenciales por entorno, nunca en argv (/proc).
+    # Sin credencial en la peticion se limpia la heredada: el
+    # entorno del servidor MCP no debe autenticar peticiones
+    # que no presentaron token.
+    child_env = dict(os.environ)
+    for key in ("ENJAMBRE_AGENT_TOKEN", "ENJAMBRE_BY_TOKEN",
+                "ENJAMBRE_LEASE_TOKEN"):
+        child_env.pop(key, None)
+    if env:
+        child_env.update(env)
     try:
         proc = subprocess.Popen(
             [sys.executable, BOARD, f"--db={db}", *argv],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=child_env)
     except (OSError, ValueError) as e:
         return _tool_error(tool, f"{tool}: no se pudo ejecutar board.py: {e}")
     if inflight is not None:
@@ -923,10 +940,26 @@ def call_tool(db, name, args, inflight=None):
                             {"tool": name})
     t = name
     timeout = 60
-    agent_token = None
-    if t in TOKEN_TOOLS and "agent_token" in args:
-        agent_token = _opt_str(t, args, "agent_token")
-        args = {k: v for k, v in args.items() if k != "agent_token"}
+    # 615: credenciales fuera de argv; se extraen aqui y viajan
+    # en el entorno del subproceso board.py (run_board env=).
+    env = {}
+    def _cred(key, env_key):
+        nonlocal args
+        if key in args:
+            v = _opt_str(t, args, key)
+            args = {k: x for k, x in args.items() if k != key}
+            if v:
+                env[env_key] = v
+    if t in TOKEN_TOOLS:
+        _cred("agent_token", "ENJAMBRE_AGENT_TOKEN")
+    if t in ("board_agent", "board_agent_status", "board_cost",
+             "board_release"):
+        _cred("by_token", "ENJAMBRE_BY_TOKEN")
+    if t in ("board_task", "board_claim", "board_task_status",
+             "board_release", "board_cost"):
+        _cred("lease_token", "ENJAMBRE_LEASE_TOKEN")
+    if t == "board_heartbeat":
+        _cred("token", "ENJAMBRE_LEASE_TOKEN")
     extra_argv = []
     if t == "board_task_status" and "cost_unknown_reason" in args:
         _v = _opt_str(t, args, "cost_unknown_reason")
@@ -935,8 +968,7 @@ def call_tool(db, name, args, inflight=None):
         if _v:
             extra_argv += ["--cost-unknown-reason", _v]
     if t in ("board_agent", "board_agent_status"):
-        for _k, _flag in (("token_hash", "--token-hash"),
-                          ("by_token", "--by-token")):
+        for _k, _flag in (("token_hash", "--token-hash"),):
             if _k in args:
                 _v = _opt_str(t, args, _k)
                 args = {k: v for k, v in args.items() if k != _k}
@@ -950,8 +982,7 @@ def call_tool(db, name, args, inflight=None):
                 if _v:
                     extra_argv.append(_flag)
     if t == "board_cost":
-        for _k, _flag in (("by", "--by"), ("by_token", "--by-token"),
-                          ("lease_token", "--lease-token")):
+        for _k, _flag in (("by", "--by"),):
             if _k in args:
                 _v = _opt_str(t, args, _k)
                 args = {k: v for k, v in args.items() if k != _k}
@@ -1055,12 +1086,10 @@ def call_tool(db, name, args, inflight=None):
         _add(argv, "--parent", _opt_str(t, args, "parent"))
         _add(argv, "--meta", _opt_meta(t, args))
         _add(argv, "--by", _opt_str(t, args, "by"))
-        _add(argv, "--lease-token", _opt_str(t, args, "lease_token"))
         _pos(argv, _req_str(t, args, "id"))
     elif t == "board_claim":
         _check_args(t, args, ("task", "agent", "lease_token"))
         argv = ["claim"]
-        _add(argv, "--lease-token", _opt_str(t, args, "lease_token"))
         _pos(argv, _req_str(t, args, "task"),
              _req_str(t, args, "agent"))
     elif t == "board_task_status":
@@ -1070,7 +1099,6 @@ def call_tool(db, name, args, inflight=None):
         _add(argv, "--evidence", _opt_str(t, args, "evidence"))
         _add(argv, "--result", _opt_str(t, args, "result"))
         _add(argv, "--by", _opt_str(t, args, "by"))
-        _add(argv, "--lease-token", _opt_str(t, args, "lease_token"))
         _pos(argv, _req_str(t, args, "task"),
              _req_enum(t, args, "status", TASK_STATUSES))
     elif t == "board_reserve":
@@ -1090,9 +1118,7 @@ def call_tool(db, name, args, inflight=None):
                               "by_token"))
         argv = ["release"]
         _add(argv, "--task", _opt_str(t, args, "task"))
-        _add(argv, "--lease-token", _opt_str(t, args, "lease_token"))
         _add(argv, "--by", _opt_str(t, args, "by"))
-        _add(argv, "--by-token", _opt_str(t, args, "by_token"))
         _pos(argv, _req_str(t, args, "agent"))
     elif t == "board_verdict":
         _check_args(t, args, ("seq", "by", "status", "final_severity",
@@ -1121,7 +1147,6 @@ def call_tool(db, name, args, inflight=None):
     elif t == "board_heartbeat":
         _check_args(t, args, ("agent", "token", "task"))
         argv = ["heartbeat"]
-        _add(argv, "--token", _opt_str(t, args, "token"))
         _add(argv, "--task", _opt_str(t, args, "task"))
         _pos(argv, _req_str(t, args, "agent"))
     elif t == "board_reclaim":
@@ -1243,17 +1268,15 @@ def call_tool(db, name, args, inflight=None):
     # Opciones ANTES del separador "--" de _pos: tras el, argparse
     # las tomaria por posicionales (agent_token/extra inservibles
     # en toda tool con posicional).
-    extras = []
-    if agent_token:
-        extras += [f"--agent-token={agent_token}"]
-    extras += extra_argv
+    extras = list(extra_argv)
     if extras:
         if "--" in argv:
             i = argv.index("--")
             argv = argv[:i] + extras + argv[i:]
         else:
             argv = argv + extras
-    return run_board(db, t, argv, timeout=timeout, inflight=inflight)
+    return run_board(db, t, argv, timeout=timeout,
+                     inflight=inflight, env=env)
 
 
 # --- protocolo JSON-RPC / MCP --------------------------------------------

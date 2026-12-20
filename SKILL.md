@@ -54,13 +54,21 @@ conoce sus tokens y no los inventa; cierra con
 si hace falta y el coordinador ingiere el usage real con
 `enjambre.py ingest-usage --db <db> --by <lider> uso.jsonl`
 (filas {agent,task,provider,model,input,output,session},
-idempotente por session) o `B cost <tarea> --by <lider>` /
-`--lease-token <lease>` (vale tras done). `B report` da
+idempotente por session) o `B cost <tarea> --by <lider>` (con `ENJAMBRE_BY_TOKEN` en el
+entorno) o con `ENJAMBRE_LEASE_TOKEN=<lease>` (vale tras done;
+credenciales por entorno, nunca en argv). `B report` da
 `cost_coverage` (% tareas done/agentes con usage). Token por
 agente: launch lo acuña, va solo en el brief 0600
 (`ENJAMBRE_AGENT_TOKEN`); board lo exige si el agente tiene hash
 (legado sin hash sigue igual) y el lider rota con
 `B agent <nombre> --role <rol> --rotate-token --by <lider>`.
+Crear/promover lider habiendo lider, acuñar sobre agente legado
+e `init --force-new` sobre run activo exigen lider autenticado
+con su token; el primer lider es bootstrap solo en pizarra sin
+tokens (launch registra al coordinador primero). Nombres
+legitimos que colisionan en el anti-alias (dara/clara) solo
+cuentan independientes con approval del lider
+`independence:<norm_a>:<norm_b>`.
 Tras `close` no se muta la pizarra
 (publish/task/agent/cost/claim/ack... rechazados): run nuevo solo con
 `init --force-new` explicito (init nunca pisa un run activo/cerrado;

@@ -6,7 +6,6 @@ import sqlite3
 import stat
 import subprocess
 import sys
-import tempfile
 import time
 import unittest
 from unittest import mock
@@ -14,6 +13,8 @@ from unittest import mock
 HERE = os.path.dirname(__file__)
 SCRIPTS = os.path.join(HERE, "..", "scripts")
 sys.path.insert(0, SCRIPTS)
+sys.path.insert(0, HERE)
+import harness  # noqa: E402
 import check_branches  # noqa: E402
 import memory_search  # noqa: E402
 import repo_map  # noqa: E402
@@ -27,7 +28,7 @@ def write(path, text):
 
 class RepoMapC11Test(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
+        self.dir = harness.tempdir(self)
 
     def test_kotlin_regex_acotada(self):
         write(os.path.join(self.dir, "A.kt"),
@@ -121,7 +122,7 @@ class RepoMapC11Test(unittest.TestCase):
 
 class MemoryC11Test(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
+        self.dir = harness.tempdir(self)
         self.corpus = os.path.join(self.dir, "corpus")
         write(os.path.join(self.corpus, "x.md"),
               "# T\n\nprimera\nla búsqueda avanzada\ntercera secretoxyz\n")
@@ -147,7 +148,9 @@ class MemoryC11Test(unittest.TestCase):
         cache2 = os.path.join(self.dir, "nuevo", "c.db")
         self.assertEqual(self.run_cli(cache=cache2).returncode, 0)
         self.assertEqual(
-            stat.S_IMODE(os.stat(os.path.dirname(cache2)).st_mode), 0o700)
+            # & 0o777: un TMPDIR setgid hereda el bit sgid (0o2700)
+            stat.S_IMODE(os.stat(os.path.dirname(cache2)).st_mode)
+            & 0o777, 0o700)
         # esquema ajeno válido tampoco tumba
         db = sqlite3.connect(cache2)
         db.executescript("DROP TABLE chunks; DROP TABLE files;"
@@ -235,9 +238,9 @@ class MemoryC11Test(unittest.TestCase):
 
 
 def git(repo, *argv):
-    subprocess.run(["git", "-C", repo, *argv], check=True,
-                   capture_output=True,
-                   env={**os.environ, "GIT_AUTHOR_NAME": "t",
+    harness.run(["git", "-C", repo, *argv], check=True,
+                capture_output=True, timeout=30,
+                env={**os.environ, "GIT_AUTHOR_NAME": "t",
                         "GIT_AUTHOR_EMAIL": "t@t",
                         "GIT_COMMITTER_NAME": "t",
                         "GIT_COMMITTER_EMAIL": "t@t"})
@@ -256,7 +259,7 @@ def make_repo(path, branch):
 
 class BranchesC11Test(unittest.TestCase):
     def test_git_dir_heredado_no_redirige(self):
-        d = tempfile.mkdtemp()
+        d = harness.tempdir(self)
         a, b = os.path.join(d, "A"), os.path.join(d, "B")
         make_repo(a, "onlya")
         make_repo(b, "onlyb")
@@ -271,7 +274,7 @@ class BranchesC11Test(unittest.TestCase):
         self.assertIn("missing_refs", out.stdout)
 
     def test_timeout_y_stdin_devnull(self):
-        d = tempfile.mkdtemp()
+        d = harness.tempdir(self)
         shim = os.path.join(d, "git")
         write(shim, "#!/bin/sh\ncat > " + os.path.join(d, "stdin.txt")
               + "\nsleep 10\n")

@@ -66,6 +66,7 @@ import os
 import subprocess
 import sys
 import threading
+import unicodedata
 from datetime import datetime, timezone
 
 BOARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "board.py")
@@ -155,7 +156,6 @@ OUTCOMES = sorted(_ENUMS["OUTCOMES"])
 VERDICT_STATUSES = sorted(_ENUMS["VERDICT_STATUSES"])
 FINAL_SEVERITIES = sorted(_ENUMS["FINAL_SEVERITIES"])
 # Estos no son constantes en board.py (viven en cmd_agent/cmd_ack):
-AGENT_STATUSES = ["planned", "active"]
 AGENT_STATUSES_ALL = ["planned", "active", "done"]
 ACK_IMPACTS = ["no-afecta", "ajusto", "bloqueado"]
 
@@ -223,7 +223,7 @@ TOOLS = [
                     "(topics y files; admiten glob).",
      "inputSchema": _schema({
          "name": _REQ_STR, "role": _REQ_STR, "topics": _CSV, "files": _CSV,
-         "status": _enum(AGENT_STATUSES),
+         "status": _enum(AGENT_STATUSES_ALL),
          "clear_topics": _BOOL, "clear_files": _BOOL, "by": _STR},
          ["name", "role"])},
     {"name": "board_agent_status",
@@ -478,18 +478,57 @@ def _req_str(tool, args, key):
     return _check_text(tool, key, v)
 
 
-def _opt_str(tool, args, key):
-    v = args.get(key)
+def _present(tool, args, key):
+    """(presente, valor): ausente = omitido; presente con null es
+    invalido (-32602), no un omitido silencioso: el schema declara
+    tipos sin null y el CLI rechaza el equivalente vacio en enums/
+    provider/path (severity=null no debe caer a info en silencio)."""
+    if key not in args:
+        return False, None
+    v = args[key]
     if v is None:
+        raise InvalidParams(
+            f"{tool}: '{key}' no admite null (omite el argumento)",
+            {"tool": tool, "argument": key})
+    return True, v
+
+
+def _opt_str(tool, args, key, nonempty=False):
+    present, v = _present(tool, args, key)
+    if not present:
         return None
     if not isinstance(v, str):
         raise InvalidParams(f"{tool}: '{key}' debe ser texto",
                             {"tool": tool, "argument": key})
+    if nonempty and not v.strip():
+        raise InvalidParams(
+            f"{tool}: '{key}' no puede ser vacio (omite el argumento)",
+            {"tool": tool, "argument": key})
     return _check_text(tool, key, v) or None
 
 
-def _opt_enum(tool, args, key, values):
-    v = _opt_str(tool, args, key)
+def _norm_enum_word(v):
+    """Como _norm_word del CLI para mode/level: NFKD sin diacriticos
+    (campaña->campana), casefold y espacios colapsados. Solo esos dos
+    enums se normalizan en el CLI; el resto es exacto tambien aqui."""
+    t = unicodedata.normalize("NFC", v)
+    t = "".join(c for c in t
+                if unicodedata.category(c) not in ("Cn", "Co"))
+    for _ in range(2):
+        t = unicodedata.normalize("NFKD", t)
+        t = "".join(c for c in t if not unicodedata.combining(c)
+                    and unicodedata.category(c) not in ("Mn", "Me"))
+        t = t.casefold()
+        if t.isascii():
+            break
+    return " ".join(t.split())
+
+
+def _opt_enum(tool, args, key, values, normalize=False):
+    # Vacio presente = invalido, no omitido (CLI: --severity= rc1).
+    v = _opt_str(tool, args, key, nonempty=True)
+    if v is not None and normalize:
+        v = _norm_enum_word(v)
     if v is not None and v not in values:
         raise InvalidParams(
             f"{tool}: '{key}' invalido: {v!r} (validos: {list(values)})",
@@ -497,8 +536,8 @@ def _opt_enum(tool, args, key, values):
     return v
 
 
-def _req_enum(tool, args, key, values):
-    v = _opt_enum(tool, args, key, values)
+def _req_enum(tool, args, key, values, normalize=False):
+    v = _opt_enum(tool, args, key, values, normalize=normalize)
     if v is None:
         raise InvalidParams(f"{tool}: '{key}' obligatorio "
                             f"(validos: {list(values)})",
@@ -508,8 +547,8 @@ def _req_enum(tool, args, key, values):
 
 
 def _opt_int(tool, args, key, minimum=None, maximum=MAX_SEQ):
-    v = args.get(key)
-    if v is None:
+    present, v = _present(tool, args, key)
+    if not present:
         return None
     if isinstance(v, bool) or not isinstance(v, int):
         raise InvalidParams(f"{tool}: '{key}' debe ser un entero",
@@ -534,8 +573,8 @@ def _req_int(tool, args, key, minimum=None, maximum=MAX_SEQ):
 def _opt_number(tool, args, key, minimum=None, maximum=None,
                 exclusive_minimum=False):
     """Numero finito en rango; bool/texto/NaN/Infinity/huge -> -32602."""
-    v = args.get(key)
-    if v is None:
+    present, v = _present(tool, args, key)
+    if not present:
         return None
     if isinstance(v, bool) or not isinstance(v, (int, float)) \
             or not math.isfinite(v):
@@ -553,8 +592,8 @@ def _opt_number(tool, args, key, minimum=None, maximum=None,
 
 
 def _opt_bool(tool, args, key):
-    v = args.get(key)
-    if v is None:
+    present, v = _present(tool, args, key)
+    if not present:
         return False
     if not isinstance(v, bool):
         raise InvalidParams(f"{tool}: '{key}' debe ser true/false",
@@ -571,8 +610,8 @@ def _opt_csv(tool, args, key):
     ok:true (falsa proteccion). Se rechaza con -32602 en vez de
     partirlo en silencio; la forma texto sigue siendo el CSV.
     """
-    v = args.get(key)
-    if v is None or v == "" or v == []:
+    present, v = _present(tool, args, key)
+    if not present or v == "" or v == []:
         return None
     if isinstance(v, str):
         return _check_text(tool, key, v)
@@ -614,8 +653,8 @@ def _check_json_value(tool, key, v):
 
 
 def _opt_meta(tool, args, key="meta"):
-    v = args.get(key)
-    if v is None:
+    present, v = _present(tool, args, key)
+    if not present:
         return None
     if not isinstance(v, dict):
         raise InvalidParams(
@@ -816,7 +855,7 @@ def board_backup(db, tool, args, inflight=None):
     _check_args(tool, args, ("path", "overwrite", "force"))
     overwrite = _opt_bool(tool, args, "overwrite") \
         or _opt_bool(tool, args, "force")
-    dest = _opt_str(tool, args, "path")
+    dest = _opt_str(tool, args, "path", nonempty=True)
     if dest is None:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         dest = f"{db}.bak-{stamp}"
@@ -865,10 +904,12 @@ def call_tool(db, name, args, inflight=None):
         _add(argv, "--repo", _opt_str(t, args, "repo"))
         _add(argv, "--acceptance", _opt_str(t, args, "acceptance"))
         _add(argv, "--memory", _opt_str(t, args, "memory"))
-        _add(argv, "--level", _opt_enum(t, args, "level", LEVELS))
+        _add(argv, "--level",
+             _opt_enum(t, args, "level", LEVELS, normalize=True))
         if _opt_bool(t, args, "force_new"):
             argv.append("--force-new")
-        _add(argv, "--mode", _req_enum(t, args, "mode", MODES))
+        _add(argv, "--mode",
+             _req_enum(t, args, "mode", MODES, normalize=True))
         _add(argv, "--agent", _opt_str(t, args, "agent"))
         _add(argv, "--reason", _opt_str(t, args, "reason"))
     elif t == "board_agent":
@@ -880,7 +921,7 @@ def call_tool(db, name, args, inflight=None):
         _add(argv, "--topics", _opt_csv(t, args, "topics"))
         _add(argv, "--files", _opt_csv(t, args, "files"))
         _add(argv, "--status",
-             _opt_enum(t, args, "status", AGENT_STATUSES))
+             _opt_enum(t, args, "status", AGENT_STATUSES_ALL))
         if _opt_bool(t, args, "clear_topics"):
             argv.append("--clear-topics")
         if _opt_bool(t, args, "clear_files"):
@@ -1069,7 +1110,8 @@ def call_tool(db, name, args, inflight=None):
         _add(argv, "--output-tokens",
              _opt_int(t, args, "output_tokens", 0, MAX_TOKENS))
         _add(argv, "--usd", _opt_number(t, args, "usd", 0, MAX_USD))
-        _add(argv, "--provider", _opt_str(t, args, "provider"))
+        _add(argv, "--provider",
+             _opt_str(t, args, "provider", nonempty=True))
         _add(argv, "--agent", _opt_str(t, args, "agent"))
         _add(argv, "--model", _opt_str(t, args, "model"))
         _add(argv, "--phase", _opt_str(t, args, "phase"))
@@ -1114,7 +1156,8 @@ def call_tool(db, name, args, inflight=None):
              _opt_int(t, args, "output_tokens", 0, MAX_TOKENS))
         _add(argv, "--cost-usd",
              _opt_number(t, args, "cost_usd", 0, MAX_USD))
-        _add(argv, "--provider", _opt_str(t, args, "provider"))
+        _add(argv, "--provider",
+             _opt_str(t, args, "provider", nonempty=True))
         _add(argv, "--agent", _opt_str(t, args, "agent"))
         _add(argv, "--report-resultado",
              _opt_str(t, args, "report_resultado"))
@@ -1176,7 +1219,8 @@ def _id_key(mid):
 def handle(db, msg, registry=None, inflight=None):
     """Procesa un mensaje ya parseado. Devuelve la respuesta o None si
     es una notificacion (sin id) y no hay nada que responder.
-    registry: dict _id_key -> _Inflight de los board_wait en curso,
+    registry: dict _id_key -> [_Inflight] de los board_wait en curso
+    (lista: un id duplicado en vuelo no sobrescribe al primero),
     para atender notifications/cancelled. inflight: el _Inflight de
     ESTA peticion si corre en su hilo (board_wait)."""
     if not isinstance(msg, dict):
@@ -1239,6 +1283,14 @@ def handle(db, msg, registry=None, inflight=None):
             result = {"tools": TOOLS}
         elif method == "tools/call":
             name = params.get("name")
+            if name == "board_wait" and not has_id:
+                # Notificacion de espera: nadie puede recibir la
+                # respuesta y ocuparia hilo/slot hasta el timeout
+                # (3600 s) colgando el cierre al EOF. No se ejecuta.
+                print("board_mcp: board_wait sin id ignorado "
+                      "(notificacion sin respuesta posible)",
+                      file=sys.stderr)
+                return None
             if not isinstance(name, str) or not name:
                 raise InvalidParams("tools/call: 'name' obligatorio "
                                     "(texto)", {"method": method,
@@ -1248,9 +1300,12 @@ def handle(db, msg, registry=None, inflight=None):
                 arguments = {}
             result = call_tool(db, name, arguments, inflight=inflight)
         elif method.startswith("notifications/"):
-            if method == "notifications/cancelled" and registry:
-                destino = registry.get(_id_key(params.get("requestId")))
-                if destino is not None:
+            if method == "notifications/cancelled" and registry \
+                    and "requestId" in params:
+                # Sin requestId NO se cancela nada: params.get daria
+                # None y mataria el wait legitimo con id null.
+                for destino in registry.get(
+                        _id_key(params["requestId"]), []):
                     destino.cancel()
             if has_id:
                 # Con id no es notificacion: responder, o el cliente
@@ -1347,9 +1402,9 @@ def main():
             if not _emit(resp):
                 break
             continue
-        if _is_wait_call(msg):
-            vivos = [h for h in hilos if h.is_alive()]
-            if len(vivos) >= MAX_CONCURRENT_WAITS:
+        if _is_wait_call(msg) and "id" in msg:
+            hilos = [h for h in hilos if h.is_alive()]  # poda
+            if len(hilos) >= MAX_CONCURRENT_WAITS:
                 mid = msg.get("id")
                 if "id" in msg and _valid_id(mid):
                     if not _emit(_error(
@@ -1359,9 +1414,8 @@ def main():
                         break
                 continue
             inflight = _Inflight()
-            clave = _id_key(msg.get("id")) if "id" in msg else None
-            if clave is not None:
-                registry[clave] = inflight
+            clave = _id_key(msg.get("id"))
+            registry.setdefault(clave, []).append(inflight)
 
             def espera(msg=msg, inflight=inflight, clave=clave):
                 try:
@@ -1373,7 +1427,10 @@ def main():
                                   -32603, f"error interno: {e}",
                                   {"exception_type": type(e).__name__})
                 finally:
-                    if clave is not None:
+                    lista = registry.get(clave, [])
+                    if inflight in lista:
+                        lista.remove(inflight)
+                    if not lista:
                         registry.pop(clave, None)
                 # Cancelada: el cliente ya no espera respuesta.
                 if resp is not None and not inflight.cancelled.is_set():
@@ -1391,8 +1448,9 @@ def main():
                           f"error interno: {e}",
                           {"exception_type": type(e).__name__})
         if resp is not None and not _emit(resp):
-            for inflight in list(registry.values()):
-                inflight.cancel()
+            for lista in list(registry.values()):
+                for inflight in lista:
+                    inflight.cancel()
             break
     for hilo in hilos:
         hilo.join()

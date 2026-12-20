@@ -8,9 +8,11 @@ import importlib.util
 import json
 import os
 import sqlite3
-import tempfile
+import sys
 import unittest
 
+sys.path.insert(0, os.path.dirname(__file__))
+import harness  # noqa: E402
 spec = importlib.util.spec_from_file_location(
     "board_c04",
     os.path.join(os.path.dirname(__file__), "..", "scripts", "board.py"))
@@ -20,7 +22,7 @@ spec.loader.exec_module(board)
 
 class C04Base(unittest.TestCase):
     def setUp(self):
-        self.dir = tempfile.mkdtemp()
+        self.dir = harness.tempdir(self)
         self.db = os.path.join(self.dir, "board.db")
         self.ok("init", "--objective", "x", "--mode", "auditar")
         self.ok("agent", "lider", "--role", "lider")

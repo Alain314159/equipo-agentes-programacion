@@ -291,8 +291,12 @@ class MaterialRastreadoTest(unittest.TestCase):
         os.symlink(os.path.join(self.tmp.name, "outside.txt"),
                    os.path.join(self.repo, "README-link.md"))
         self.git("init", "-q")
+        self.git("config", "user.email", "t@t.t")
+        self.git("config", "user.name", "t")
         self.git("add", "README.md", "package.json", "main.py",
                  "README-link.md")
+        # El material sale de HEAD: staged sin commitear no cuenta.
+        self.git("commit", "-qm", "base")
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -692,6 +696,8 @@ class ErroresTmpTruncadoFallbackTest(unittest.TestCase):
         capturado = {}
 
         def fake_run(cmd, **kw):
+            if "--out" not in cmd:   # git de las puertas previas
+                return self.resp(0)
             capturado["tmp"] = cmd[cmd.index("--out") + 1]
             return self.resp(1, err="error con ghp_" + "A" * 36)
 
@@ -701,6 +707,9 @@ class ErroresTmpTruncadoFallbackTest(unittest.TestCase):
                     gw, "verify_visibility",
                     return_value={"estado": "verificada-publica",
                                   "detalle": "ok"}), \
+                    mock.patch.object(
+                        gw, "_require_head_publico",
+                        side_effect=lambda root, vis, allow: vis), \
                     mock.patch.object(gw.subprocess, "run", fake_run):
                 with self.assertRaises(SystemExit) as ctx:
                     gw.cmd_project_map_team(a)
@@ -1765,7 +1774,6 @@ class CorpusCruzadoRonda3Test(unittest.TestCase):
                     "https://GITHUB.COM/o/r",
                     "https://github.com./o/r",
                     "git@github.com.:o/r",
-                    "github.com./o/r",
                     "git@ssh.github.com:o/r"):
             self.assertEqual(
                 self._MOD.parse_github_remote(url), "o/r", url)
@@ -1776,6 +1784,13 @@ class CorpusCruzadoRonda3Test(unittest.TestCase):
                     "https://github.com.evil.com/o/r",
                     "https://www.github.com.evil.com/o/r",
                     "git@notgithub.com:o/r",
+                    # Ruta local desnuda y esquemas no-GitHub: git no
+                    # los trata como el remoto que gh verificaria.
+                    "github.com/o/r",
+                    "github.com./o/r",
+                    "file://github.com/o/r",
+                    "ftp://github.com/o/r",
+                    "http://github.com/o/r",
                     "https://github.com@evil.com/o/r"):
             self.assertIsNone(
                 self._MOD.parse_github_remote(url), url)

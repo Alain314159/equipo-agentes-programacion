@@ -52,16 +52,23 @@ etiqueta de secreto no bloquea (puede ser un SHA de git; con
 etiqueta tipo clave/token si), una tarjeta compacta sin grupos,
 sin IIN conocido y sin etiqueta no bloquea, y un DNI/NIE con la
 letra de control incorrecta no bloquea.
-Visibilidad: se verifican TODOS los remotos (gh repo view por cada
-remoto GitHub; un remoto no-GitHub, sin remoto o sin gh no es
-verificable): privado bloquea siempre y lo no verificable bloquea
-salvo --allow-unverified explicito. La misma puerta de origen se
-aplica en los modos no-map cuando el repo es identificable (--repo
-o el repo git que contiene el archivo de entrada); si no hay repo
-identificable se emite un AVISO DURO y queda registrado en la
+Visibilidad: se verifican TODOS los remotos con su URL EFECTIVA
+(insteadOf/pushInsteadOf aplicados; solo transportes GitHub reales
+https/ssh/git/scp-like cuentan como GitHub, una ruta local desnuda
+no) y gh repo view por cada remoto GitHub; un remoto no-GitHub,
+sin remoto o sin gh no es verificable: privado bloquea siempre y
+lo no verificable bloquea salvo --allow-unverified explicito. La
+misma puerta de origen se aplica en los modos no-map a TODAS las
+raices reales: la de --repo si se pasa y la del repo git que
+contiene cada archivo de entrada resuelto con realpath (un symlink
+hereda el repo de su destino, no el del enlace); cada entrada sin
+repo identificable emite un AVISO DURO y queda registrada en la
 salida, nunca se finge verificado. El material de project-map sale
-solo de archivos rastreados por git y sin symlinks que escapen de
-la raiz. visual-review valida extension+magic bytes+tamano de cada
+solo del HEAD commiteado (blobs regulares de git ls-tree HEAD:
+nada del working tree, del index/staged ni de symlinks) y, con
+visibilidad verificada, HEAD debe constar en un ref de seguimiento
+del remoto verificado (publicado) salvo --allow-unverified.
+visual-review valida extension+magic bytes+tamano de cada
 imagen, rechaza rutas sensibles y escanea el texto incrustado.
 El material no confiable viaja delimitado como DATOS, nunca como
 instrucciones (anti prompt-injection), y la salida de cada modo se
@@ -74,12 +81,14 @@ import argparse
 import datetime
 import json
 import os
+import posixpath
 import re
 import secrets as _secrets
 import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 
@@ -92,6 +101,9 @@ MAX_INPUT = 100_000      # caracteres; el contexto de Gemini es grande,
                          # pero no mandamos el repo entero por defecto
 MAX_PUBLISH = 1_500      # resumen que entra en la pizarra
 MAX_BOARD_CONTEXT = 30_000   # contexto de pizarra que sale a Gemini
+MAX_TIMEOUT = 3600       # segundos por llamada; techo duro de CLI
+MIN_BUDGET = 4000        # presupuesto project-map, sin recorte mudo
+MAX_BUDGET = 60000
 MAX_IMAGE_BYTES = 10_000_000
 MAX_IMAGES = 8
 MAX_IMAGES_TOTAL_BYTES = 20_000_000
@@ -106,6 +118,10 @@ MAX_IMAGES_TOTAL_BYTES = 20_000_000
 
 class PrivacyBlocked(Exception):
     """Bloqueo de privacidad: nada salio a ningun modelo."""
+
+
+class InputError(OSError):
+    """Entrada de usuario invalida: error limpio de CLI, sin traceback."""
 
 
 # === ESCANER-COMUN-INICIO ===
@@ -3508,35 +3524,34 @@ _GITHUB_HOSTS = {"github.com", "www.github.com", "ssh.github.com"}
 
 
 def parse_github_remote(url):
-    """'owner/repo' si la URL remota es de GitHub; si no, None.
+    """'owner/repo' si la URL remota es un transporte GitHub real.
 
-    Cubre https, ssh:// con puerto, git:// y scp-like
-    git@github.com:owner/repo, con host normalizado: www.github.com
-    y ssh.github.com (ssh sobre 443) son GitHub igual, y el host es
-    case-insensitive (git@GitHub.com:...). Sin normalizar, un remoto
-    privado asi caia en atestada-sin-verificar. Sigue sin casar
+    Solo https://, ssh://, git:// y scp-like [user@]host:ruta, con
+    host normalizado: www.github.com y ssh.github.com (ssh sobre
+    443) son GitHub igual, y el host es case-insensitive
+    (git@GitHub.com:...). Una ruta local desnuda
+    (github.com/owner/repo), file://, ftp:// o http:// NO son el
+    repo que gh verificaria: git no las trata como ese remoto
+    GitHub, asi que no cuentan como verificables. Sigue sin casar
     notgithub.com, github.com.evil.com ni www.github.com.evil.com.
     """
     u = (url or "").strip()
-    if not u:
+    if not u or any(ch.isspace() for ch in u):
         return None
     path = None
     m = re.match(
         r"^(?:[^@/]+@)?(?:www\.|ssh\.)?github\.com\.?:(.+)$",
         u, re.IGNORECASE)
-    if m:
+    if m and "://" not in u:
         path = m.group(1)
     elif "://" in u:
         parsed = urllib.parse.urlparse(u)
+        if parsed.scheme.lower() not in ("https", "ssh", "git"):
+            return None
         host = (parsed.hostname or "").lower().rstrip(".")
-        if host not in _GITHUB_HOSTS:
+        if host not in _GITHUB_HOSTS or parsed.query or parsed.fragment:
             return None
         path = parsed.path
-    else:
-        m = re.match(r"^(?:www\.|ssh\.)?github\.com\.?/(.+)$", u,
-                     re.IGNORECASE)
-        if m:
-            path = m.group(1)
     if path is None:
         return None
     path = path.strip().strip("/")
@@ -3550,26 +3565,110 @@ def parse_github_remote(url):
     return f"{parts[0]}/{parts[1]}"
 
 
+def _git_config_regexp(repo, pattern):
+    """[(clave, valor)] de git config --get-regexp, o [] si falla.
+
+    Lee todos los ambitos (sistema/global/local e includes), que es
+    donde viven los insteadOf que git aplica de verdad.
+    """
+    try:
+        r = subprocess.run(
+            ["git", "-C", repo, "config", "--get-regexp", pattern],
+            capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    out = []
+    if r.returncode == 0:
+        for line in r.stdout.splitlines():
+            key, _, value = line.partition(" ")
+            if key:
+                out.append((key, value.strip()))
+    return out
+
+
+def _url_rewrites(repo):
+    """([(prefijo, base)] insteadOf, idem pushInsteadOf) de la config."""
+    instead, push_instead = [], []
+    for key, prefix in _git_config_regexp(
+            repo, r"^url\..*\.(insteadof|pushinsteadof)$"):
+        m = re.match(r"^url\.(.*)\.(insteadof|pushinsteadof)$", key)
+        if not m or not prefix:
+            continue
+        destino = push_instead if m.group(2) == "pushinsteadof" else instead
+        destino.append((prefix, m.group(1)))
+    return instead, push_instead
+
+
+def _rewrite_url(url, rewrites):
+    """Reescritura git: gana el prefijo mas largo que casa, una vez."""
+    best = None
+    for prefix, base in rewrites:
+        if url.startswith(prefix) and (
+                best is None or len(prefix) > len(best[0])):
+            best = (prefix, base)
+    if best is None:
+        return url
+    return best[1] + url[len(best[0]):]
+
+
+def _effective_remote_urls(repo):
+    """{remoto: {'fetch': [urls efectivas], 'push': [urls efectivas]}}.
+
+    La URL cruda de config no es la que git usa: url.<base>.insteadOf
+    (fetch y push) y pushInsteadOf (solo push, con precedencia sobre
+    insteadOf) la reescriben, tambien desde la config global.
+    Verificar la cruda dejaba pasar un https://github.com/... que en
+    realidad trae de otro sitio. Para fetch se contrasta ademas con
+    `git ls-remote --get-url` (la reescritura del propio git); si
+    difiere de la calculada, cuentan AMBAS: cualquier discrepancia
+    solo puede bloquear de mas, nunca verificar de mas.
+    """
+    instead, push_instead = _url_rewrites(repo)
+    remotes = {}
+    for key, url in _git_config_regexp(
+            repo, r"^remote\..*\.(url|pushurl)$"):
+        m = re.match(r"^remote\.(.*)\.(url|pushurl)$", key)
+        if not m or not url:
+            continue
+        name, kind = m.group(1), m.group(2)
+        slot = remotes.setdefault(name, {"fetch": [], "push": []})
+        if kind == "pushurl":
+            # pushInsteadOf manda; si ninguno casa, insteadOf.
+            efectiva = _rewrite_url(url, push_instead)
+            if efectiva == url:
+                efectiva = _rewrite_url(url, instead)
+            candidatas = [efectiva]
+        else:
+            candidatas = [_rewrite_url(url, instead)]
+            try:
+                r = subprocess.run(
+                    ["git", "-C", repo, "ls-remote", "--get-url",
+                     "--", url],
+                    capture_output=True, text=True, timeout=30)
+                if r.returncode == 0 and r.stdout.strip():
+                    de_git = r.stdout.strip().splitlines()[0].strip()
+                    if de_git not in candidatas:
+                        candidatas.append(de_git)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        destino = slot["push" if kind == "pushurl" else "fetch"]
+        for cand in candidatas:
+            if cand and cand not in destino:
+                destino.append(cand)
+    return remotes
+
+
 def _git_remote_urls(repo):
-    """TODAS las URLs remotas (fetch y push de cada remoto).
+    """TODAS las URLs remotas efectivas (fetch y push de cada remoto).
 
     Verificar un solo remoto GitHub cuando origin es un GitLab
     privado era el bypass de la seq 35: el arbol enviado puede venir
     de cualquier remoto, asi que todos cuentan.
     """
-    try:
-        r = subprocess.run(
-            ["git", "-C", repo, "config", "--get-regexp",
-             r"^remote\..*\.(url|pushurl)$"],
-            capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired):
-        return []
     urls = []
-    if r.returncode == 0:
-        for line in r.stdout.splitlines():
-            _key, _, url = line.partition(" ")
-            url = url.strip()
-            if url and url not in urls:
+    for slot in _effective_remote_urls(repo).values():
+        for url in slot["fetch"] + slot["push"]:
+            if url not in urls:
                 urls.append(url)
     return urls
 
@@ -3671,17 +3770,23 @@ def require_public(public, mode=""):
 
 # --- Rutas sensibles e imagenes (seq 38) ------------------------------
 _SENSITIVE_DIRS = {".ssh", ".gnupg", ".aws", ".azure", ".kube",
-                   ".password-store"}
-_SENSITIVE_NAMES = {".env", ".netrc", ".npmrc", ".pypirc",
-                    "credentials", "hosts.yml", ".git-credentials"}
+                   ".password-store", ".docker"}
+_SENSITIVE_NAMES = {".env", ".envrc", ".netrc", ".npmrc", ".pypirc",
+                    ".pgpass", "credentials", "hosts.yml",
+                    ".git-credentials", "passwd", "shadow",
+                    "kubeconfig", "auth.json", "wallet.dat",
+                    "service-account.json", "service_account.json"}
 _SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".keystore",
-                       ".jks")
+                       ".jks", ".tfstate", ".tfvars")
+# Tokens exactos del nombre (tokenizer.py NO casa con "token").
 _SENSITIVE_WORDS = {"secret", "secreto", "credential", "credentials",
                     "credencial", "credenciales", "password",
-                    "contrasena", "contraseña"}
-_SENSITIVE_SUBSTRINGS = ("private-key", "private_key", "id_rsa",
-                         "id_ed25519", "id_ecdsa", "api-key",
-                         "api_key", "access-token", "access_token")
+                    "contrasena", "contraseña", "apikey",
+                    "accesstoken", "authtoken", "token", "passwd",
+                    "shadow", "kubeconfig", "wallet", "private"}
+_SENSITIVE_SUBSTRINGS = ("private-key", "private_key", "api-key",
+                         "api_key", "access-token", "access_token",
+                         "service-account", "service_account")
 
 
 def _ruta_sensible(path):
@@ -3697,11 +3802,13 @@ def _ruta_sensible(path):
         name_tokens = set(re.split(r"[^a-z0-9ñ]+", name))
         if name in _SENSITIVE_NAMES or name.startswith(".env.") \
                 or name.startswith("credentials.") \
+                or name.startswith("id_") \
                 or name.endswith(_SENSITIVE_SUFFIXES) \
                 or name_tokens & _SENSITIVE_WORDS \
                 or any(w in name for w in _SENSITIVE_SUBSTRINGS):
             return True
-        if ".config" in parts and "gh" in parts:
+        if ".config" in parts and ("gh" in parts
+                                   or "gcloud" in parts):
             return True
     return False
 
@@ -3777,9 +3884,17 @@ def validate_images(images):
                 "privacidad: el contenido no es una imagen "
                 f"{ext} real (magic bytes) "
                 f"({os.path.basename(path)}); bloqueado.")
-        # Texto incrustado en metadatos: se escanea igual que prompt.
-        printable = b"\n".join(re.findall(rb"[\x20-\x7e]{6,}", data))
-        findings = scan_secrets(printable.decode("ascii", "ignore"))
+        # Texto incrustado en metadatos: se escanea igual que prompt,
+        # tambien en UTF-16LE/BE (EXIF/comentarios), que no forma
+        # rachas ASCII imprimibles. Limite declarado: el texto
+        # visible en pixeles no se OCR-escanea; lo cubre --public.
+        textos = [b"\n".join(re.findall(rb"[\x20-\x7e]{6,}", data))
+                  .decode("ascii", "ignore")]
+        for encoding in ("utf-16-le", "utf-16-be"):
+            decoded = data.decode(encoding, "ignore")
+            textos.append("\n".join(
+                re.findall(r"[\x20-\x7e]{6,}", decoded)))
+        findings = scan_secrets("\n".join(textos))
         if findings:
             raise PrivacyBlocked(_privacy_message(
                 findings, f"texto incrustado en {os.path.basename(path)}"))
@@ -3821,8 +3936,14 @@ def _injection_sospechosa(material):
 
 # --- Puerta de origen en modos no-map (seq 40) ------------------------
 def _git_root_for(path):
+    """Raiz git del destino REAL de path (realpath, no el enlace).
+
+    Un symlink dentro de un repo publico hacia un archivo privado
+    hereda el repo del destino: con la ruta sin resolver, la puerta
+    verificaba el repo publico y _read_input leia el privado.
+    """
     try:
-        cur = os.path.abspath(os.path.expanduser(str(path)))
+        cur = os.path.realpath(os.path.expanduser(str(path)))
     except (TypeError, ValueError):
         return None
     if not os.path.isdir(cur):
@@ -3839,48 +3960,98 @@ def _git_root_for(path):
 def _origin_gate(a, mode, input_paths=()):
     """Misma puerta de visibilidad que project-map, o aviso duro.
 
-    Repo identificable por --repo o por el repo git que contiene el
-    archivo de entrada: se verifican todos sus remotos. Sin repo
-    identificable: AVISO DURO en stderr y estado registrado en la
-    salida; nunca se finge verificado.
+    Se verifican TODAS las raices reales implicadas: la de --repo
+    si se pasa Y la del repo git que contiene cada archivo de
+    entrada (realpath). Verificar solo --repo o solo el primer
+    input dejaba salir material de un segundo repo privado sin
+    comprobar. Cada entrada sin repo identificable emite AVISO
+    DURO y degrada el estado; nunca se finge verificado.
     """
+    allow = getattr(a, "allow_unverified", False)
+    roots = []          # [(raiz_real, origen)] sin duplicar
+    sin_repo = []       # entradas sin repo identificable
+
+    def add_root(root, origen):
+        if root and all(root != r for r, _o in roots):
+            roots.append((root, origen))
+
     repo = getattr(a, "repo", None)
-    root, origen = None, None
     if repo:
-        root = os.path.abspath(os.path.expanduser(repo))
-        origen = "--repo"
-    else:
-        for path in input_paths or ():
-            if path:
-                root = _git_root_for(path)
-                if root:
-                    origen = "repo detectado desde el archivo de entrada"
-                    break
-    if root:
-        visibilidad = dict(
-            verify_visibility(root,
-                              getattr(a, "allow_unverified", False)),
-            origen=origen)
+        repo_real = os.path.realpath(os.path.expanduser(repo))
+        add_root(_git_root_for(repo_real) or repo_real, "--repo")
+    for path in input_paths or ():
+        if not path:
+            continue
+        root = _git_root_for(path)
+        if root:
+            add_root(root, "repo detectado desde el archivo de entrada")
+        else:
+            sin_repo.append(os.path.basename(str(path)))
+    if not roots:
+        print(f"AVISO DURO privacidad [{mode}]: sin repo identificable; "
+              "no se verifico origen ni visibilidad, solo atestacion "
+              "--public + escaneo de secretos/PII. Pasa --repo RUTA "
+              "para aplicar la misma puerta que project-map.",
+              file=sys.stderr)
+        return {"estado": "sin-repo-identificado", "repo_github": None,
+                "origen": "ninguno", "raices_verificadas": [],
+                "entradas_sin_repo": sin_repo,
+                "detalle": "sin repo identificable; solo atestacion "
+                           "--public + escaneo (aviso duro emitido)"}
+    verificadas, estados, detalles, slugs = [], [], [], []
+    for root, origen in roots:
+        visibilidad = verify_visibility(root, allow)
+        verificadas.append(root)
+        estados.append(visibilidad["estado"])
+        detalles.append(f"{root}: {visibilidad['detalle']}")
+        if visibilidad.get("repo_github"):
+            slugs.append(visibilidad["repo_github"])
         if visibilidad["estado"] != "verificada-publica":
             print(f"AVISO DURO privacidad [{mode}]: visibilidad "
-                  f"{visibilidad['estado']} "
+                  f"{visibilidad['estado']} en {root} "
                   f"({visibilidad['detalle']})", file=sys.stderr)
-        return visibilidad
-    print(f"AVISO DURO privacidad [{mode}]: sin repo identificable; "
-          "no se verifico origen ni visibilidad, solo atestacion "
-          "--public + escaneo de secretos/PII. Pasa --repo RUTA "
-          "para aplicar la misma puerta que project-map.",
-          file=sys.stderr)
-    return {"estado": "sin-repo-identificado", "repo_github": None,
-            "origen": "ninguno",
-            "detalle": "sin repo identificable; solo atestacion "
-                       "--public + escaneo (aviso duro emitido)"}
+    if sin_repo:
+        print(f"AVISO DURO privacidad [{mode}]: entrada(s) sin repo "
+              f"identificable ({', '.join(sin_repo)}); de esas solo "
+              "consta atestacion --public + escaneo.", file=sys.stderr)
+        detalles.append("sin repo identificable: "
+                        + ", ".join(sin_repo))
+    if sin_repo:
+        estado = "verificada-parcial"
+    elif all(e == "verificada-publica" for e in estados):
+        estado = "verificada-publica"
+    else:
+        estado = "permitida-sin-verificar"
+    return {"estado": estado,
+            "repo_github": slugs[0] if slugs else None,
+            "origen": "; ".join(sorted({o for _r, o in roots})),
+            "raices_verificadas": verificadas,
+            "entradas_sin_repo": sin_repo,
+            "detalle": "; ".join(detalles)}
 
 
 def _safe_error(text, limit=300):
     """Error externo redactado y acotado: nunca eco de secretos."""
     redacted, _findings = redact_secrets(text or "")
     return redacted.strip()[-limit:]
+
+
+def _validate_timeout(timeout):
+    """Timeout entero en 1..MAX_TIMEOUT; si no, ValueError limpio."""
+    if isinstance(timeout, bool) or not isinstance(timeout, int) \
+            or not 1 <= timeout <= MAX_TIMEOUT:
+        raise ValueError(
+            f"timeout invalido: {timeout!r} (entero 1..{MAX_TIMEOUT})")
+    return timeout
+
+
+def _validate_budget(budget):
+    if isinstance(budget, bool) or not isinstance(budget, int) \
+            or not MIN_BUDGET <= budget <= MAX_BUDGET:
+        raise ValueError(
+            f"budget invalido: {budget!r} "
+            f"(entero {MIN_BUDGET}..{MAX_BUDGET})")
+    return budget
 
 
 def call_gemini(prompt, timeout=120, model=None, images=None,
@@ -3896,6 +4067,7 @@ def call_gemini(prompt, timeout=120, model=None, images=None,
     # Puerta de privacidad en el unico punto de salida: ningun modo
     # (presente o futuro) puede saltarsela llamando aqui directamente.
     require_public(public)
+    _validate_timeout(timeout)
     findings = scan_secrets(prompt)
     if findings:
         raise PrivacyBlocked(_privacy_message(findings, "prompt"))
@@ -3935,7 +4107,13 @@ def call_gemini(prompt, timeout=120, model=None, images=None,
                              "(sin detalle; no se hace eco del prompt)")
         elapsed = time.time() - start
         if r.returncode == 0:
-            return r.stdout.strip(), elapsed
+            texto = r.stdout.strip()
+            if len(texto) > MAX_INPUT * 2:
+                print("AVISO DURO truncado: respuesta del conector "
+                      f"de {len(texto)} caracteres recortada a "
+                      f"{MAX_INPUT * 2}.", file=sys.stderr)
+                texto = texto[:MAX_INPUT * 2]
+            return texto, elapsed
         err = (r.stderr or "") + "\n" + (r.stdout or "")
         es_cuota = bool(re.search(
             r"(?i)\b429\b|RESOURCE_EXHAUSTED|quota|cuota|rate.?limit",
@@ -3946,7 +4124,7 @@ def call_gemini(prompt, timeout=120, model=None, images=None,
             script, fell_back = GEMINI, True
             cmd[1] = script
             continue
-        if retries < 2 and ("429" in err or "503" in err):
+        if retries < 2 and re.search(r"\b(429|503)\b", err):
             retries += 1
             time.sleep(20)  # free tier: esperar, no martillar
             continue
@@ -3964,8 +4142,12 @@ def call_gemini(prompt, timeout=120, model=None, images=None,
 
 
 def board(db, *args):
-    r = subprocess.run([sys.executable, BOARD, "--db", db, *args],
-                       capture_output=True, text=True, timeout=60)
+    try:
+        r = subprocess.run([sys.executable, BOARD, "--db", db, *args],
+                           capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise SystemExit(f"board.py {args[0]} no ejecutable: "
+                         f"{type(exc).__name__}")
     if r.returncode != 0:
         raise SystemExit(
             f"board.py {args[0]} fallo (rc={r.returncode}): "
@@ -3987,9 +4169,35 @@ def _lineas(text):
 
 
 def _diff_citas(diff):
-    """({archivos}, {archivo: {lineas nuevas}}) desde un diff unificado."""
-    files, lineas, actual, nueva = set(), {}, None, None
+    """({archivos}, {archivo: {lineas nuevas}}) desde un diff unificado.
+
+    Maquina de estados con los conteos del hunk: dentro de un hunk
+    una linea "+++ evil.py" es CONTENIDO anadido ("++ evil.py"), no
+    cabecera de archivo; las cabeceras ---/+++ solo cuentan fuera
+    de hunk. Sin esto, una cita a un archivo inventado validaba.
+    """
+    files, lineas, actual = set(), {}, None
+    nueva = None            # siguiente numero de linea nueva
+    quedan_viejas = quedan_nuevas = 0
     for raw in (diff or "").splitlines():
+        if quedan_viejas > 0 or quedan_nuevas > 0:
+            # Dentro de hunk: consumir segun el prefijo.
+            if raw.startswith("\\"):
+                continue    # "\ No newline at end of file"
+            if raw.startswith("+"):
+                if actual is not None and quedan_nuevas > 0:
+                    lineas[actual].add(nueva)
+                nueva += 1
+                quedan_nuevas -= 1
+            elif raw.startswith("-"):
+                quedan_viejas -= 1
+            else:           # contexto (" " o linea vacia sin marca)
+                if actual is not None and quedan_nuevas > 0:
+                    lineas[actual].add(nueva)
+                nueva += 1
+                quedan_viejas -= 1
+                quedan_nuevas -= 1
+            continue
         if raw.startswith("+++ "):
             path = raw[4:].strip().split("\t")[0]
             if path.startswith("b/"):
@@ -4000,20 +4208,36 @@ def _diff_citas(diff):
                 lineas.setdefault(actual, set())
             nueva = None
             continue
-        m = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@", raw)
-        if m:
-            nueva = int(m.group(1))
+        if raw.startswith("diff --git "):
+            actual, nueva = None, None
             continue
-        if actual is None or nueva is None:
+        m = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@",
+                     raw)
+        if m and actual is not None:
+            quedan_viejas = int(m.group(2)) if m.group(2) else 1
+            nueva = int(m.group(3))
+            quedan_nuevas = int(m.group(4)) if m.group(4) else 1
+            # Hunk de solo borrado: la linea nueva no existe.
+            if quedan_nuevas == 0:
+                nueva = None
             continue
-        if raw.startswith("+") or raw.startswith(" ") or raw == "":
-            lineas[actual].add(nueva)
-            nueva += 1
-        elif raw.startswith("-") or raw.startswith("\\"):
-            continue
-        else:
-            nueva = None
     return files, lineas
+
+
+def _norm_rel(cita):
+    """Ruta relativa normalizada o None si escapa de la raiz.
+
+    posixpath.normpath, sin pelar caracteres: "../app.py" no es
+    "app.py" (lstrip("./") lo convertia en cita valida). Un ".."
+    interno que no escapa ("src/../app.py") si normaliza dentro.
+    """
+    c = str(cita or "").strip().replace("\\", "/")
+    if not c or c.startswith("/") or re.match(r"^[A-Za-z]:", c):
+        return None
+    norm = posixpath.normpath(c)
+    if norm in (".", "..") or norm.startswith("../"):
+        return None
+    return norm
 
 
 _SEV = r"(?:critico|importante|menor)"
@@ -4074,14 +4298,32 @@ def validate_visual(text, material=""):
 
 
 def validate_board_task(text):
-    low = (text or "").lower()
+    """Tres secciones etiquetadas CON contenido; "1) 2) 3)" no vale."""
+    lineas = (text or "").splitlines()
+    etiquetas = []
+    for i, ln in enumerate(lineas):
+        m = re.match(
+            r"\s*(?:\d+[).]\s*)?(riesgos?|casos borde|"
+            r"sugerencia(?: concreta)?)\b\s*[:\-]?\s*(.*)$",
+            ln, re.IGNORECASE)
+        if m:
+            nombre = m.group(1).lower()
+            clave = ("riesgos" if nombre.startswith("riesgo")
+                     else "casos borde" if nombre == "casos borde"
+                     else "sugerencia")
+            etiquetas.append((clave, i, m.group(2)))
     problemas = []
-    for etiqueta, marcas in (
-            ("riesgos", ("riesgo", "1)")),
-            ("casos borde", ("caso", "2)")),
-            ("sugerencia", ("sugerencia", "3)"))):
-        if not any(m in low for m in marcas):
-            problemas.append(f"falta la seccion de {etiqueta}")
+    for clave in ("riesgos", "casos borde", "sugerencia"):
+        hallada = next((e for e in etiquetas if e[0] == clave), None)
+        if hallada is None:
+            problemas.append(f"falta la seccion de {clave}")
+            continue
+        _c, i, resto = hallada
+        siguientes = [j for _k, j, _r in etiquetas if j > i]
+        fin = min(siguientes) if siguientes else len(lineas)
+        contenido = " ".join([resto] + lineas[i + 1:fin]).strip()
+        if not re.search(r"[A-Za-z0-9]", contenido):
+            problemas.append(f"seccion de {clave} vacia")
     if not _lineas(text):
         problemas.append("respuesta vacia")
     return _validacion(problemas, lineas=len(_lineas(text)))
@@ -4219,7 +4461,7 @@ def validate_project_map(text, rels):
             if not m:
                 problemas.append(
                     f"[hecho] sin ruta de evidencia: {ln[:80]}")
-            elif m.group(1).lstrip("./") not in rels:
+            elif _norm_rel(m.group(1)) not in rels:
                 problemas.append(
                     "[hecho] con evidencia que no es un archivo "
                     f"rastreado del repo: {m.group(1)}")
@@ -4250,10 +4492,67 @@ def validate_reviewer(text, material=""):
     return _validacion(problemas, errores=errores, sin_errores=False)
 
 
-def _read_input(path, que="archivo de entrada"):
+def _read_input(path, que="archivo de entrada", limite=MAX_INPUT,
+                cola=False):
+    """Lee una entrada con cota y chequeo de archivo regular.
+
+    Antes era open().read() entero y el truncado llegaba despues:
+    un archivo enorme, un FIFO o /dev/zero colgaba/OOM antes de
+    cualquier limite. Ahora: O_NONBLOCK + fstat S_ISREG (un FIFO
+    no cuelga ni en la ventana stat->open) y lectura acotada a
+    `limite` bytes conservando cabeza+cola (o solo la cola con
+    cola=True, para logs CI), con aviso de truncado. Inexistente
+    o no regular: InputError limpio con el rol del archivo, nunca
+    traceback.
+    """
     _reject_sensitive_path(path, que)
-    return open(os.path.expanduser(path), encoding="utf-8",
-                errors="replace").read()
+    ruta = os.path.expanduser(str(path))
+    try:
+        fd = os.open(ruta, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except OSError as exc:
+        raise InputError(
+            f"{que} no accesible: {ruta} ({exc.strerror or exc})"
+        ) from None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise InputError(
+                f"{que} no es un archivo regular: {ruta}")
+        size = st.st_size
+        with os.fdopen(fd, "rb") as fh:
+            fd = None
+            if size <= limite:
+                data = fh.read(limite + 1)
+                truncado = len(data) > limite
+                data = data[:limite]
+            elif cola:
+                fh.seek(size - limite)
+                data = fh.read(limite)
+                truncado = True
+            else:
+                cabeza = limite * 7 // 10
+                data_cabeza = fh.read(cabeza)
+                fh.seek(size - (limite - cabeza))
+                data = (data_cabeza
+                        + b"\n[AVISO DEL SISTEMA: entrada truncada "
+                          b"por limite de lectura; la parte central "
+                          b"no consta.]\n"
+                        + fh.read(limite - cabeza))
+                truncado = True
+    except InputError:
+        raise
+    except OSError as exc:
+        raise InputError(
+            f"{que} no legible: {ruta} ({exc.strerror or exc})"
+        ) from None
+    finally:
+        if fd is not None:
+            os.close(fd)
+    if truncado:
+        print(f"AVISO DURO truncado: {que} de {size} bytes leido "
+              f"con cota de {limite} bytes antes de enviar.",
+              file=sys.stderr)
+    return data.decode("utf-8", "replace")
 
 
 def cmd_review(a):
@@ -4283,7 +4582,8 @@ def cmd_ask(a):
                       "segundos": round(secs, 1), "respuesta": text,
                       "visibilidad": visibilidad,
                       "validacion": _validacion(
-                          [], nota="sin formato fijo que validar; "
+                          [] if text.strip() else ["respuesta vacia"],
+                          nota="sin formato fijo que validar; "
                                    "respuesta no verificada")},
                      ensure_ascii=False, indent=1))
 
@@ -4376,67 +4676,103 @@ KEY_NAMES = {"readme.md", "readme.txt", "readme", "build.gradle",
              "requirements.txt", "dockerfile", "makefile"}
 
 
-def _tracked_rels(root):
-    """Rutas rastreadas por git (set) o None si no es repo git."""
+def _head_entries(root):
+    """{rel: {mode, oid, size}} de los blobs de HEAD, o None.
+
+    None si no es repo git o no hay HEAD commiteado. Es la UNICA
+    fuente de material de project-map: el index (staged sin
+    commitear) y el working tree (cambios sin publicar) no salen,
+    y un symlink rastreado (mode 120000) no es material aunque su
+    destino este dentro de la raiz.
+    """
     try:
-        r = subprocess.run(["git", "-C", root, "ls-files", "-z"],
-                           capture_output=True, timeout=30)
+        r = subprocess.run(
+            ["git", "-C", root, "ls-tree", "-r", "-l", "-z",
+             "HEAD", "--", "."],
+            capture_output=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return None
     if r.returncode != 0:
         return None
-    return {x.decode("utf-8", "replace")
-            for x in r.stdout.split(b"\0") if x}
+    entries = {}
+    for item in r.stdout.split(b"\0"):
+        if not item:
+            continue
+        meta, _, path = item.partition(b"\t")
+        parts = meta.split()
+        if len(parts) != 4:
+            continue
+        mode, _tipo, oid, size = (x.decode("ascii", "replace")
+                                  for x in parts)
+        rel = path.decode("utf-8", "replace").replace(os.sep, "/")
+        entries[rel] = {
+            "mode": mode, "oid": oid,
+            "size": int(size) if size.isdigit() else None}
+    return entries
 
 
-def _material_rels(root):
-    """Unico material que puede salir en project-map (seq 35).
+def _material_rels(root, entries=None):
+    """Unico material que puede salir en project-map: HEAD regular.
 
-    Si es repo git: SOLO archivos rastreados (lo no rastreado es
-    local por definicion y no sale aunque se llame README). En
-    cualquier caso: sin symlinks que escapen de la raiz, sin dirs
-    de build/ocultos y sin rutas sensibles.
+    Solo blobs regulares de HEAD (100644/100755; fuera symlinks y
+    submodulos), sin dirs de build/ocultos y sin rutas sensibles.
+    Sin HEAD (o sin repo git) no hay material: lista vacia, nunca
+    el filesystem.
     """
-    root_abs = os.path.abspath(root)
-    root_real = os.path.realpath(root_abs)
-    tracked = _tracked_rels(root_abs)
-    if tracked is not None:
-        candidates = tracked
-    else:
-        candidates = set()
-        for dirpath, dirnames, filenames in os.walk(root_abs):
-            dirnames[:] = [d for d in dirnames
-                           if d not in SKIP_DIRS
-                           and not d.startswith(".")
-                           and not os.path.islink(
-                               os.path.join(dirpath, d))]
-            for fn in filenames:
-                candidates.add(os.path.relpath(
-                    os.path.join(dirpath, fn), root_abs))
+    if entries is None:
+        entries = _head_entries(root)
+    if not entries:
+        return []
     out = []
-    for rel in candidates:
-        rel = rel.replace(os.sep, "/")
+    for rel, entry in entries.items():
+        if entry["mode"] not in ("100644", "100755"):
+            continue
         parts = rel.split("/")
         if any(part in SKIP_DIRS or part.startswith(".")
                for part in parts):
             continue
-        path = os.path.join(root_abs, rel)
-        real = os.path.realpath(path)
-        try:
-            if os.path.commonpath([real, root_real]) != root_real:
-                continue  # symlink (o componente) fuera de la raiz
-        except ValueError:
-            continue
-        if not os.path.isfile(real) or _ruta_sensible(path):
+        if _ruta_sensible(os.path.join(root, rel)):
             continue
         out.append(rel)
     return sorted(out)
 
 
-def repo_tree(root, max_chars=6000, max_depth=3):
+def _head_blob_bytes(root, entry, limite):
+    """Bytes del blob de HEAD acotados a limite+1, o None si falla."""
+    try:
+        proc = subprocess.Popen(
+            ["git", "-C", root, "cat-file", "blob", entry["oid"]],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        return None
+    try:
+        data = proc.stdout.read(limite + 1)
+        if len(data) > limite:
+            proc.terminate()
+        proc.wait(timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        proc.kill()
+        return None
+    finally:
+        if proc.stdout:
+            proc.stdout.close()
+    return data
+
+
+def _head_blob_text(root, rel, entries, limite):
+    entry = (entries or {}).get(rel)
+    if entry is None:
+        return None
+    data = _head_blob_bytes(root, entry, limite)
+    if data is None:
+        return None
+    return data[:limite].decode("utf-8", "replace")
+
+
+def repo_tree(root, max_chars=6000, max_depth=3, rels=None):
     lines, shown_dirs, per_dir = [], set(), {}
     used = 0
-    for rel in _material_rels(root):
+    for rel in (rels if rels is not None else _material_rels(root)):
         parts = rel.split("/")
         entries = []
         for i in range(1, min(len(parts), max_depth + 1)):
@@ -4459,8 +4795,13 @@ def repo_tree(root, max_chars=6000, max_depth=3):
     return "\n".join(lines)[:max_chars]
 
 
-def key_files(root, max_chars=24000):
-    found = [rel for rel in _material_rels(root)
+def key_files(root, max_chars=24000, rels=None, entries=None):
+    """Archivos clave leidos del blob de HEAD, no del working tree."""
+    if entries is None:
+        entries = _head_entries(root) or {}
+    if rels is None:
+        rels = _material_rels(root, entries)
+    found = [rel for rel in rels
              if len(rel.split("/")) <= 4
              and (os.path.basename(rel).lower() in KEY_NAMES
                   or os.path.basename(rel).lower().startswith("readme"))]
@@ -4469,11 +4810,8 @@ def key_files(root, max_chars=24000):
     parts, used = [], 0
     per_file = max(1500, max_chars // max(len(found), 1))
     for rel in found[:14]:
-        try:
-            with open(os.path.join(root, rel), encoding="utf-8",
-                      errors="replace") as fh:
-                chunk = fh.read(per_file + 1)
-        except OSError:
+        chunk = _head_blob_text(root, rel, entries, per_file + 1)
+        if chunk is None:
             continue
         if len(chunk) > per_file:
             chunk = (chunk[:per_file]
@@ -4486,30 +4824,137 @@ def key_files(root, max_chars=24000):
     return "\n".join(parts)
 
 
-def syntactic_map(root, budget, rels=None):
+# Extensiones que repo_map.py sabe mapear (espejo de sus PATTERNS).
+_CODE_EXTS = {".py", ".kt", ".kts", ".java", ".js", ".ts", ".tsx",
+              ".jsx", ".mjs", ".go", ".rs", ".rb", ".php", ".swift",
+              ".scala", ".cs", ".c", ".cpp", ".cc", ".h", ".hpp",
+              ".sh"}
+
+
+def _extract_head_code(root, rels, entries, destino):
+    """Escribe en destino los blobs de codigo de HEAD permitidos.
+
+    repo_map.py recorre el filesystem: darselo sobre la raiz leia
+    el working tree (cambios sin publicar y no rastreados). Se le
+    da un temporal con SOLO el material de HEAD permitido, con
+    las mismas cotas que repo_map (1 MB/archivo, 32 MB, 5000).
+    Devuelve cuantos archivos se escribieron.
+    """
+    candidatos = []
+    total = 0
+    for rel in rels:
+        if os.path.splitext(rel)[1].lower() not in _CODE_EXTS:
+            continue
+        entry = entries.get(rel)
+        if entry is None or entry["size"] is None \
+                or entry["size"] > 1_000_000:
+            continue
+        if len(candidatos) >= 5000 \
+                or total + entry["size"] > 32_000_000:
+            break
+        candidatos.append((rel, entry))
+        total += entry["size"]
+    if not candidatos:
+        return 0
+    try:
+        proc = subprocess.Popen(
+            ["git", "-C", root, "cat-file", "--batch"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL)
+    except OSError:
+        return 0
+    escritos = 0
+    try:
+        for rel, entry in candidatos:
+            proc.stdin.write((entry["oid"] + "\n").encode("ascii"))
+            proc.stdin.flush()
+            header = proc.stdout.readline().decode("ascii", "replace")
+            campos = header.split()
+            if len(campos) != 3 or not campos[2].isdigit():
+                break
+            size = int(campos[2])
+            data = b""
+            while len(data) < size + 1:   # blob + LF final
+                chunk = proc.stdout.read(size + 1 - len(data))
+                if not chunk:
+                    break
+                data += chunk
+            if len(data) < size:
+                break
+            path = os.path.join(destino, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as fh:
+                fh.write(data[:size])
+            escritos += 1
+    except (OSError, BrokenPipeError):
+        pass
+    finally:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        if proc.stdout:
+            proc.stdout.close()
+    return escritos
+
+
+def syntactic_map(root, budget, rels=None, entries=None):
+    """Mapa sintactico SOLO del material de HEAD permitido.
+
+    Ademas de extraer HEAD a un temporal (nunca el working tree),
+    la salida se filtra por bloques: cabecera reconstruida con el
+    conteo del material permitido y solo lineas de archivo
+    permitido o colas conocidas; cualquier otra linea se descarta.
+    """
+    if entries is None:
+        entries = _head_entries(root) or {}
+    allowed = set(rels) if rels is not None else set(
+        _material_rels(root, entries))
     script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "repo_map.py")
-    r = subprocess.run([sys.executable, script, root,
-                        "--budget", str(budget)],
-                       capture_output=True, text=True, timeout=300)
+    with tempfile.TemporaryDirectory(prefix="gemini-head-") as tmp:
+        escritos = _extract_head_code(
+            root, sorted(allowed), entries, tmp)
+        try:
+            r = subprocess.run([sys.executable, script, tmp,
+                                "--budget", str(budget)],
+                               capture_output=True, text=True,
+                               timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise SystemExit(
+                f"repo_map.py no ejecutable: {type(exc).__name__}")
     if r.returncode != 0:
         raise SystemExit("repo_map.py fallo "
                          f"(rc={r.returncode}): "
                          + _safe_error(r.stderr))
-    # repo_map recorre el filesystem: aqui se filtra a material
-    # rastreado/seguro para que lo no rastreado no salga (seq 35).
-    allowed = set(rels) if rels is not None else set(_material_rels(root))
-    kept, dropped = [], 0
+    kept = [f"# Mapa de repo: {os.path.basename(os.path.abspath(root))} "
+            f"({escritos} archivos de codigo de HEAD, ordenados "
+            "por importancia)"]
+    dropped = 0
     for line in r.stdout.splitlines():
+        if line.startswith("# Mapa de repo:"):
+            continue        # cabecera reconstruida arriba
         m = re.match(r"- `([^`]+)`", line)
-        if m and m.group(1) not in allowed:
-            dropped += 1
+        if m:
+            if m.group(1) in allowed:
+                kept.append(line)
+            else:
+                dropped += 1
             continue
-        kept.append(line)
+        if re.match(r"\(\d+ archivos mas omitidos por presupuesto\)$",
+                    line) or line.startswith(
+                        "(mapa parcial: presupuesto de trabajo"):
+            kept.append(line)
+            continue
+        dropped += 1        # continuacion u otra linea: no viaja
     if dropped:
-        kept.append(f"({dropped} archivos omitidos del mapa "
-                    "sintactico: no rastreados o fuera de la raiz)")
-    return "\n".join(kept) + ("\n" if kept else "")
+        kept.append(f"({dropped} lineas omitidas del mapa "
+                    "sintactico: fuera del material de HEAD)")
+    return "\n".join(kept) + "\n"
 
 
 ENTRY_NAMES = {"main.py", "__main__.py", "main.kt", "main.java", "main.go",
@@ -4518,27 +4963,26 @@ ENTRY_NAMES = {"main.py", "__main__.py", "main.kt", "main.java", "main.go",
                "wsgi.py", "asgi.py", "server.js", "server.py"}
 
 
-def repo_index(root):
-    """(rutas relativas, {basename: [rutas]}) solo material seguro."""
+def repo_index(root, entries=None):
+    """(rutas relativas, {basename: [rutas]}) solo material de HEAD."""
     rels, by_base = set(), {}
-    for rel in _material_rels(root):
+    for rel in _material_rels(root, entries):
         rels.add(rel)
         by_base.setdefault(os.path.basename(rel), []).append(rel)
     return rels, by_base
 
 
-def detect_entry_points(root, rels, by_base):
-    """Puntos de entrada reales, como hechos para el prompt."""
+def detect_entry_points(root, rels, by_base, entries=None):
+    """Puntos de entrada reales de HEAD, como hechos para el prompt."""
+    if entries is None:
+        entries = _head_entries(root) or {}
     facts = []
     # Android: activity con MAIN/LAUNCHER en cada AndroidManifest.xml
     for rel in sorted(r for r in rels
                       if os.path.basename(r) == "AndroidManifest.xml"):
-        try:
-            xml = open(os.path.join(root, rel), encoding="utf-8",
-                       errors="replace").read(200_000)
-        except OSError:
+        xml = _head_blob_text(root, rel, entries, 200_000)
+        if xml is None:
             continue
-        pkg = re.search(r'package="([\w.]+)"', xml)
         for m in re.finditer(
                 r"<activity[^>]*android:name=\"([^\"]+)\"[^>]*>(.*?)"
                 r"</activity>", xml, re.S):
@@ -4552,9 +4996,9 @@ def detect_entry_points(root, rels, by_base):
                          f"`{name}` declarada en `{rel}`{where}")
     # package.json: main/bin
     if "package.json" in rels:
+        texto = _head_blob_text(root, "package.json", entries, 200_000)
         try:
-            pkg = json.load(open(os.path.join(root, "package.json"),
-                                 encoding="utf-8", errors="replace"))
+            pkg = json.loads(texto) if texto else {}
             for key in ("main", "bin"):
                 val = pkg.get(key)
                 if isinstance(val, str):
@@ -4562,15 +5006,121 @@ def detect_entry_points(root, rels, by_base):
                 elif isinstance(val, dict):
                     for k, v in val.items():
                         facts.append(f"package.json bin {k}: `{v}`")
-        except (OSError, ValueError):
+        except ValueError:
             pass
     # Archivos main/index/app convencionales (poco profundos primero)
     cands = sorted((r for r in rels
                     if os.path.basename(r).lower() in ENTRY_NAMES),
-                   key=lambda r: (r.count(os.sep), r))
+                   key=lambda r: (r.count("/"), r))
     for rel in cands[:8]:
         facts.append(f"Archivo de entrada convencional: `{rel}`")
     return facts
+
+
+def _require_head_publico(root, visibilidad, allow_unverified=False):
+    """HEAD debe constar publicado en el remoto verificado.
+
+    El material sale de HEAD; si HEAD lleva commits sin publicar
+    sobre el remoto publico verificado, "rastreado/commiteado" no
+    es "publico". Se exige HEAD ancestro de algun ref de
+    seguimiento (refs/remotes/<remoto>/*) cuyo remoto fetch sea
+    uno de los slugs verificados por gh. Sin HEAD no hay material
+    y bloquea siempre; HEAD no publicado bloquea salvo
+    --allow-unverified explicito (que degrada el estado, no finge
+    verificada). Devuelve la visibilidad (posiblemente degradada).
+    """
+    try:
+        r = subprocess.run(
+            ["git", "-C", root, "rev-parse", "--verify",
+             "HEAD^{commit}"],
+            capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        r = None
+    if r is None or r.returncode != 0:
+        raise PrivacyBlocked(
+            "privacidad: sin HEAD commiteado; project-map solo "
+            "envia material de HEAD y no hay ninguno. Nada ha "
+            "salido a ningun modelo.")
+    if visibilidad.get("estado") != "verificada-publica":
+        return visibilidad
+    verificados = set(visibilidad.get("remotos_verificados") or [])
+    for name, slot in _effective_remote_urls(root).items():
+        slugs = {parse_github_remote(u) for u in slot["fetch"]}
+        if not (slugs & verificados):
+            continue
+        try:
+            refs = subprocess.run(
+                ["git", "-C", root, "for-each-ref",
+                 "--format=%(refname)", f"refs/remotes/{name}/"],
+                capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        for ref in refs.stdout.splitlines():
+            ref = ref.strip()
+            if not ref or ref.endswith("/HEAD"):
+                continue
+            try:
+                anc = subprocess.run(
+                    ["git", "-C", root, "merge-base",
+                     "--is-ancestor", "HEAD", ref],
+                    capture_output=True, timeout=30)
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            if anc.returncode == 0:
+                return dict(visibilidad, head_publicado=True)
+    detalle = ("HEAD no consta publicado en ningun ref de "
+               "seguimiento del remoto verificado")
+    if allow_unverified:
+        return dict(visibilidad, estado="permitida-sin-verificar",
+                    head_publicado=False,
+                    detalle=visibilidad["detalle"] + "; " + detalle
+                            + "; se paso --allow-unverified explicito")
+    raise PrivacyBlocked(
+        f"privacidad: {detalle}; el material de HEAD puede llevar "
+        "commits sin publicar. Haz fetch/push o pasa "
+        "--allow-unverified explicito si aceptas enviarlo. Nada ha "
+        "salido a ningun modelo.")
+
+
+def _aviso_cambios_locales(root):
+    """Avisa si el working tree/index difiere de HEAD (se excluye)."""
+    try:
+        r = subprocess.run(["git", "-C", root, "diff", "--quiet",
+                            "HEAD", "--"],
+                           capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    if r.returncode == 1:
+        print("AVISO privacidad [project-map]: hay cambios locales "
+              "sin commitear; el material enviado es solo HEAD y "
+              "esos cambios quedan excluidos.", file=sys.stderr)
+
+
+def _check_out(out, force=False):
+    """--out: ni ruta sensible ni sobrescribir sin --force."""
+    if not out:
+        return None
+    ruta = os.path.abspath(os.path.expanduser(out))
+    _reject_sensitive_path(ruta, "archivo de salida")
+    if os.path.lexists(ruta) and not force:
+        raise InputError(
+            f"archivo de salida ya existe: {ruta}; pasa --force "
+            "para sobrescribirlo")
+    return ruta
+
+
+def _write_out(ruta, doc, force=False):
+    os.makedirs(os.path.dirname(ruta) or ".", exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | (
+        os.O_TRUNC if force else os.O_EXCL)
+    try:
+        fd = os.open(ruta, flags, 0o644)
+    except OSError as exc:
+        raise InputError(
+            f"archivo de salida no escribible: {ruta} "
+            f"({exc.strerror or exc})") from None
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(doc)
 
 
 PATH_EXT = (r"kt|java|py|js|ts|tsx|jsx|go|rs|c|cpp|h|xml|json|toml|"
@@ -4588,7 +5138,9 @@ def extract_cited_paths(text):
         found.append(raw)
     out = []
     for c in found:
-        c = c.strip().strip(".,;:()[]<>\"\'")
+        # Solo envoltura/puntuacion final: pelar el inicio convertia
+        # "../app.py" en "/app.py" y luego en cita valida.
+        c = c.strip().strip("()[]<>\"\'").rstrip(".,;:")
         c = re.sub(r":\d+(-\d+)?$", "", c)      # quita :linea
         if not c or " " in c or c.startswith(("http", "#", "@")):
             continue
@@ -4600,22 +5152,25 @@ def extract_cited_paths(text):
 
 
 def verify_cited(text, root, rels, by_base):
-    """Cita valida solo si es ruta exacta rastreada o dir exacto.
+    """Cita valida solo si es ruta exacta de HEAD o dir exacto.
 
     Una ruta parcial/sufijo (src/app.py cuando el real es
     modulo/src/app.py) o un nombre suelto van a only_base, nunca a
     ok: aceptarlas como buenas era el agujero de la seq 44. Tampoco
-    vale que el archivo exista en disco si no esta rastreado.
+    vale que el archivo exista en disco si no esta en HEAD, ni una
+    cita que escapa de la raiz ("../app.py" no es "app.py").
     """
     ok, only_base, missing = [], [], []
     for c in extract_cited_paths(text):
         if c == root or c.startswith(root + "/"):
             continue  # la cabecera cita el propio repo
-        rel = c.lstrip("./").rstrip("/")
-        if rel in rels or any(r.startswith(rel + "/") for r in rels):
-            ok.append(c)  # archivo rastreado o directorio exacto
-        elif "/" not in c and c in by_base:
-            only_base.append(f"{c} (existe como {by_base[c][0]})")
+        rel = _norm_rel(c.rstrip("/"))
+        if rel is None:
+            missing.append(c)
+        elif rel in rels or any(r.startswith(rel + "/") for r in rels):
+            ok.append(c)  # archivo de HEAD o directorio exacto
+        elif "/" not in rel and rel in by_base:
+            only_base.append(f"{c} (existe como {by_base[rel][0]})")
         elif any(r.endswith("/" + rel) for r in rels):
             hit = next(r for r in rels if r.endswith("/" + rel))
             only_base.append(f"{c} (ruta parcial; existe como {hit})")
@@ -4649,27 +5204,38 @@ def verification_section(ok, only_base, missing, validacion=None):
 
 
 def cmd_project_map(a):
+    require_public(a.public, "project-map")
+    _validate_timeout(a.timeout)
+    budget = _validate_budget(a.budget)
+    out = _check_out(a.out, getattr(a, "force", False))
     root = os.path.abspath(os.path.expanduser(a.repo))
     if not os.path.isdir(root):
         raise SystemExit(f"no es un directorio: {root}")
-    visibilidad = verify_visibility(root, a.allow_unverified)
+    visibilidad = _require_head_publico(
+        root, verify_visibility(root, a.allow_unverified),
+        a.allow_unverified)
     if visibilidad["estado"] != "verificada-publica":
         print(f"AVISO DURO privacidad [project-map]: visibilidad "
               f"{visibilidad['estado']} ({visibilidad['detalle']})",
               file=sys.stderr)
-    budget = max(4000, min(a.budget, 60000))
-    rels, by_base = repo_index(root)
-    smap = syntactic_map(root, budget, rels=rels)
-    tree = repo_tree(root)
-    keys = key_files(root)
-    entries = detect_entry_points(root, rels, by_base)
+    _aviso_cambios_locales(root)
+    head_entries = _head_entries(root) or {}
+    rels, by_base = repo_index(root, head_entries)
+    if not rels:
+        raise SystemExit(
+            "sin material de HEAD permitido que mapear "
+            "(repo vacio o todo sensible/oculto); nada ha salido")
+    smap = syntactic_map(root, budget, rels=rels, entries=head_entries)
+    tree = repo_tree(root, rels=rels)
+    keys = key_files(root, rels=rels, entries=head_entries)
+    entries = detect_entry_points(root, rels, by_base, head_entries)
     entries_txt = "\n".join(f"- [hecho] {e}" for e in entries) or \
         "- (ninguno detectado automaticamente)"
     # Inventario cerrado: solo rutas que aparecen en el material y
     # existen en el repo. Gemini no puede citar fuera de esta lista.
     inventory = []
     for c in extract_cited_paths(entries_txt + "\n" + keys + "\n" + smap):
-        rel = c.lstrip("./")
+        rel = _norm_rel(c)
         if rel in rels and rel not in inventory:
             inventory.append(rel)
     inventory_txt = "\n".join(f"- `{r}`" for r in inventory[:400])
@@ -4773,11 +5339,8 @@ def cmd_project_map(a):
            f"deben verificarlo contra el codigo antes de usarlo.\n\n"
            f"{text}\n"
            + verification_section(ok, only_base, missing, validacion))
-    if a.out:
-        out = os.path.abspath(os.path.expanduser(a.out))
-        os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
-        with open(out, "w", encoding="utf-8") as fh:
-            fh.write(doc)
+    if out:
+        _write_out(out, doc, getattr(a, "force", False))
         print(json.dumps({"verificado": False, "fuente": "gemini",
                           "segundos": round(secs, 1), "out": out,
                           "bytes": len(doc.encode("utf-8")),
@@ -4800,16 +5363,30 @@ def cmd_project_map_team(a):
     el corrector aplica solo esos errores. Sin tokens Muse. El
     temporal del mapeador se borra siempre (seq 45).
     """
-    import tempfile
+    # Sin --public no se lanza ni el mapeador: hardcodear --public
+    # al subproceso rompia el unico punto de salida para cualquier
+    # llamante interno con public=False.
+    require_public(a.public, "project-map-team")
+    _validate_timeout(a.timeout)
+    budget = _validate_budget(a.budget)
+    out = _check_out(a.out, getattr(a, "force", False))
     root = os.path.abspath(os.path.expanduser(a.repo))
     if not os.path.isdir(root):
         raise SystemExit(f"no es un directorio: {root}")
-    visibilidad = verify_visibility(root, a.allow_unverified)
+    visibilidad = _require_head_publico(
+        root, verify_visibility(root, a.allow_unverified),
+        a.allow_unverified)
     if visibilidad["estado"] != "verificada-publica":
         print(f"AVISO DURO privacidad [project-map-team]: "
               f"visibilidad {visibilidad['estado']} "
               f"({visibilidad['detalle']})", file=sys.stderr)
-    budget = max(4000, min(a.budget, 60000))
+    _aviso_cambios_locales(root)
+    head_entries = _head_entries(root) or {}
+    rels, by_base = repo_index(root, head_entries)
+    if not rels:
+        raise SystemExit(
+            "sin material de HEAD permitido que mapear "
+            "(repo vacio o todo sensible/oculto); nada ha salido")
     times = {}
     # 1) Mapeador (clave 1): reutiliza project-map en subproceso.
     with tempfile.NamedTemporaryFile(
@@ -4820,10 +5397,13 @@ def cmd_project_map_team(a):
         t0 = time.time()
         r = subprocess.run(
             [sys.executable, os.path.abspath(__file__),
-             "--timeout", str(a.timeout), "--public"]
+             "--timeout", str(a.timeout)]
+            + (["--model", a.model] if a.model else [])
+            + (["--public"] if a.public else [])
             + (["--allow-unverified"] if a.allow_unverified else [])
             + ["project-map", "--repo", root,
-               "--out", tmp_map, "--budget", str(budget)],
+               "--out", tmp_map, "--force",
+               "--budget", str(budget)],
             capture_output=True, text=True, timeout=a.timeout * 3,
             env=env)
         times["mapeador"] = round(time.time() - t0, 1)
@@ -4832,21 +5412,22 @@ def cmd_project_map_team(a):
                 f"mapeador fallo (rc={r.returncode}): "
                 + _safe_error(r.stderr))
         with open(tmp_map, encoding="utf-8") as fh:
-            mapa = fh.read()
+            mapa = fh.read(1_000_000)
     finally:
         try:
             os.unlink(tmp_map)
         except OSError:
             pass
-    # Material para el revisor (mismo que vio el mapeador).
-    rels, by_base = repo_index(root)
-    smap = syntactic_map(root, budget, rels=rels)
-    tree, keys = repo_tree(root), key_files(root)
-    entries = detect_entry_points(root, rels, by_base)
+    # Material para el revisor: misma foto de HEAD de antes del
+    # mapeador (no se recalcula tras la llamada).
+    smap = syntactic_map(root, budget, rels=rels, entries=head_entries)
+    tree = repo_tree(root, rels=rels)
+    keys = key_files(root, rels=rels, entries=head_entries)
+    entries = detect_entry_points(root, rels, by_base, head_entries)
     entries_txt = "\n".join(f"- [hecho] {e}" for e in entries)
     inventory = []
     for c in extract_cited_paths(entries_txt + "\n" + keys + "\n" + smap):
-        rel = c.lstrip("./")
+        rel = _norm_rel(c)
         if rel in rels and rel not in inventory:
             inventory.append(rel)
     inventory_txt = "\n".join(f"- `{x}`" for x in inventory[:400])
@@ -4939,11 +5520,8 @@ def cmd_project_map_team(a):
            f"{visibilidad['estado']}.\n\n{body}\n\n"
            f"## Revision del equipo Gemini\n{revision_txt}\n"
            + verification_section(ok, only_base, missing, validacion))
-    if a.out:
-        out = os.path.abspath(os.path.expanduser(a.out))
-        os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
-        with open(out, "w", encoding="utf-8") as fh:
-            fh.write(doc)
+    if out:
+        _write_out(out, doc, getattr(a, "force", False))
         print(json.dumps({"verificado": False, "fuente": "gemini-team",
                           "tiempos": times, "out": out,
                           "bytes": len(doc.encode("utf-8")),
@@ -5013,13 +5591,9 @@ def cmd_edge_cases(a):
 
 def cmd_ci_classify(a):
     visibilidad = _origin_gate(a, "ci-classify", [a.log_file])
-    log = _read(a.log_file)
-    # El fallo suele estar al final: quedarse con la cola del log.
-    if len(log) > 60000:
-        print(f"AVISO DURO truncado: log de {len(log)} caracteres "
-              "recortado a su cola de 60000 antes de enviar.",
-              file=sys.stderr)
-        log = "...(log recortado, cola)\n" + log[-60000:]
+    # El fallo suele estar al final: leer solo la cola del log,
+    # con cota en la propia lectura (no cargar el log entero).
+    log = _read_input(a.log_file, "log", limite=60000, cola=True)
     prompt = (
         "Eres el clasificador de fallos de CI de un equipo de "
         "programacion. " + SELF_AUDIT +
@@ -5085,9 +5659,28 @@ def _add_privacy_args(parser, suppress=False):
         "autoriza un repo privado confirmado", **kw)
 
 
+def _timeout_type(value):
+    try:
+        return _validate_timeout(int(value))
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(
+            f"timeout invalido: {value!r} "
+            f"(entero 1..{MAX_TIMEOUT})")
+
+
+def _budget_type(value):
+    try:
+        return _validate_budget(int(value))
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(
+            f"budget invalido: {value!r} "
+            f"(entero {MIN_BUDGET}..{MAX_BUDGET})")
+
+
 def build_parser():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--timeout", type=int, default=120)
+    p.add_argument("--timeout", type=_timeout_type, default=120,
+                   help=f"segundos por llamada (1..{MAX_TIMEOUT})")
     p.add_argument("--model", default=None)
     _add_privacy_args(p)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -5117,15 +5710,20 @@ def build_parser():
     m = sub.add_parser("project-map")
     m.add_argument("--repo", required=True)
     m.add_argument("--out", default=None)
-    m.add_argument("--budget", type=int, default=30000,
-                   help="presupuesto del mapa sintactico (defecto 30000)")
+    m.add_argument("--budget", type=_budget_type, default=30000,
+                   help="presupuesto del mapa sintactico "
+                        f"({MIN_BUDGET}..{MAX_BUDGET}, defecto 30000)")
+    m.add_argument("--force", action="store_true",
+                   help="sobrescribir --out si ya existe")
     m.add_argument("--verify", action="store_true",
                    help="segunda pasada: Gemini corrige lo no sustentado")
     m.set_defaults(fn=cmd_project_map)
     mt = sub.add_parser("project-map-team")
     mt.add_argument("--repo", required=True)
     mt.add_argument("--out", default=None)
-    mt.add_argument("--budget", type=int, default=30000)
+    mt.add_argument("--budget", type=_budget_type, default=30000)
+    mt.add_argument("--force", action="store_true",
+                    help="sobrescribir --out si ya existe")
     mt.set_defaults(fn=cmd_project_map_team)
     for sub_parser in (r, k, v, b, e, c, t):
         sub_parser.add_argument(
@@ -5146,6 +5744,18 @@ def main():
         a.fn(a)
     except PrivacyBlocked as exc:
         print(f"ERROR {exc}", file=sys.stderr)
+        sys.exit(1)
+    except (InputError, OSError, ValueError) as exc:
+        # Error de usuario ordinario (entrada inexistente, no
+        # regular, salida no escribible, timeout/budget interno):
+        # mensaje accionable por stderr, rc=2, sin traceback.
+        print(f"ERROR {exc}", file=sys.stderr)
+        sys.exit(2)
+    except BrokenPipeError:
+        try:
+            sys.stdout.close()
+        except OSError:
+            pass
         sys.exit(1)
 
 

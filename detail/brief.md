@@ -2,8 +2,8 @@
 
 ## Brief, ambiguedad y busqueda negativa
 
-Brief con plantilla fija y orden canonico (estable primero, volatil al
-final, para cache). Rellenar entera; campo vacio = "ninguno", no omitir:
+Brief plantilla fija, estable primero/volatil al final (cache).
+Campo vacio = "ninguno", no omitir:
 
 ```text
 OBJETIVO: <entregable en una frase, comprobable>

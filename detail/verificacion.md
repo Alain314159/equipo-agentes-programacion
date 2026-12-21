@@ -8,7 +8,7 @@
   tests/lint/build, fail-fast; lint fuera del camino critico o
   acotado al diff.
 - Caducidad: versiones, modelos y backtests citados en un proyecto
-  concreto son foto de su fecha; re-comprobar antes de usarlos en
+  concreto son foto de 2026-12-17/20; re-comprobar antes de usarlos en
   otro. Herramientas de un ecosistema (p. ej. UI sin emulador) se
   eligen por proyecto y se registran alli, no en este detail comun;
   no anadir dependencias a PR upstream solo para verificar.

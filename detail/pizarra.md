@@ -2,12 +2,9 @@
 
 ## Pizarra: uso y comandos
 
-Transporte canonico: CLI `board.py` (internos: `scripts/dedup.py`,
-`scripts/memoria.py`, `scripts/kit_ciego.py`, `scripts/evidencia.py`
-los invocan board/enjambre, no el agente a mano); `serve`/`batch` para muchos
-agentes en una maquina; MCP (`board_mcp.py`) para clientes MCP.
-Solo si hay >=2 frentes. Hechos, no pensamientos; severidad
-(critical interrumpe, important cambia trabajo ajeno, resto info).
+Transporte canonico CLI `board.py`; internos dedup.py/memoria.py/
+kit_ciego.py/evidencia.py via board; `serve`/`batch` muchos agentes;
+MCP (`board_mcp.py`) clientes MCP. Solo >=2 frentes.
 `important` sin destino/zona (`--to`/`--topics`/`--files`, incl.
 heredados) degrada a `info` sin ack; `critical` intacto.
 
@@ -23,16 +20,13 @@ release/heartbeat/inbox/context/close) exige `--agent-token` o
 `ENJAMBRE_AGENT_TOKEN`; legado sin hash igual. Rotacion solo lider: `ENJAMBRE_BY_TOKEN=<token-lider> B agent <nombre>
 --role <rol> --rotate-token --by <lider>`; auto-rotacion solo lider
 con su token vigente. Sin token sale en `next-actions` (`agente-sin-token`).
-Residual: mismo uid lee briefs/db; integridad de proceso, no OS.
-Re-registro: `warning`; cambiar a otro exige `--by` lider.
+Residual mismo uid; re-registro `warning`, cambio exige `--by` lider;
 `lease_token`/`token_hash` nunca en salidas.
 
-Publicar al descubrir. Un archivo, un dueno.
-Conflicto semantico no lo caza git: tras cada integracion,
+Publicar al descubrir. Un archivo, un dueno. Tras cada integracion,
 contrato + suite sobre el **arbol fusionado exacto**, **SHA** como
-`test-result`; si cambia, se repite. Integracion serial.
-Planificados/terminados no reciben entregas; namespaces por
-problema, tema comun solo para solapes.
+`test-result`; integracion serial. Planificados/terminados no
+reciben entregas; namespaces por problema.
 
 | Comando | Cuando |
 |---|---|
@@ -50,12 +44,12 @@ problema, tema comun solo para solapes.
 | `publish` (`--namespace`, `--expect-version`, `--supersedes`) | hechos, decisiones, contratos |
 | `dedup-candidates [--status proposed\|vigentes\|todos] [--band todas\|sugerir\|cola]` / `dedup --canonical X --dup Y --by <lider> --reason R` / `undedup --dup Y --by <lider>` | dedup en lote (huella file_canon+symbol+mechanism+ids+tokens, J>=0.30, 0.15-0.30 cola; avisa sin bloquear); fusion solo coordinador: Y `status=duplicate`+`duplicate_of`, X acumula `variants[]`/severidad maxima, reversible; duplicate fuera de verdict/vigentes |
 | `verdict`/`reject` / `answer` | verdict solo finding/claim (confirmed exige `--evidence`, nunca autor); reject solo retirables; answer nunca auto ni a rechazada |
-| `inbox [--digest]` / `ack` / `ack-all [--include-important]` / `wait` | buzon; ack solo important/critical; `ack-all` sin flag solo info, con `--include-important` tambien important/critical |
+| `inbox [--digest]` / `ack` / `ack-all [--include-important]` / `wait` | buzon; ack solo important/critical; `ack-all` no ackea findings important/critical (por seq) |
 | `context [--delta] [--namespace]` | paquete minimo por referencias; delta al reentrar |
 | `reserve <agente> --files <rutas> [--task <id>] [--ttl-min N]` / `release [--task <id>]` (credencial `ENJAMBRE_LEASE_TOKEN=<lease>` o `--by <lider>` con `ENJAMBRE_BY_TOKEN`, por entorno) | dueno unico por zona; liberar reservas de tarea viva exige fencing: lease vigente de esa tarea o `--by` lider ajeno autenticado; por nombre sin eso se rechaza |
 | `heartbeat <agente> [--token <lease>]` / `reclaim [--by <agente>] [--task <id>]` / `next-actions` | alquiler 15 min: heartbeat sin `--token` no renueva, `ok:false` (mira `ok`); reclaim sin `--task`, todas las caducadas |
 | `snapshot [--findings\|--audit\|--research\|--attempts\|--zones\|--campaign\|--security]` / `watch` / `report` / `cost` | estado por vista, `watch` (tras reemplazo `board-replaced`, reemite seq 0), metricas/coste |
-| `finding-a-tarea <seq> [--id X] [--files zona]` / `runs --dir <dir>` | handoff auditar->arreglar enlazado (finding confirmado); registro longitudinal: agrega `runs.jsonl` bajo un directorio, solo lectura |
+| `finding-a-tarea <seq> [--id X] [--files zona]` / `runs --dir <dir>` | handoff enlazado (confirmado); agrega `runs.jsonl`, solo lectura |
 | `backup <ruta> [--force] --by <lider>` / `restore <ruta> --yes --by <lider>` / `integrity` | copia/restauracion validadas (existente `--force`, nunca la propia db; restore `--yes`, 0600), integridad (sale 1 si no ok); con tokens, lider autenticado |
 | `publish delivery/approval/approval-request/incident --meta {...}` | desplegar: ver approval estructurada abajo y `detail/modo-desplegar.md` |
 | `publish measurement/attempt --meta {...}` / `parity-result --meta {...}` / `phase0 --meta {...}` | puertas de modo: formato en su detail |

@@ -214,7 +214,7 @@ class AdvisoryCoste785Test(unittest.TestCase):
         acts = [a for a in enjambre.board(db, "next-actions")
                 ["actions"]
                 if a["action"] == "coste-cobertura-parcial"]
-        self.assertEqual(len(acts), 1)
+        self.assertEqual(len(acts), 0)  # 570 auto-declarado
         enjambre.board(
             db, "close", "--outcome", "success", "--agent", "lider",
             "--agent-token", lider,
@@ -228,7 +228,7 @@ class AdvisoryCoste785Test(unittest.TestCase):
         coste = [a for a in v["advisories"]
                  if a["action"] == "coste-cobertura-parcial"]
         self.assertEqual(len(coste), 1, v["advisories"])
-        self.assertIn("sin coste ni motivo", coste[0]["detail"])
+        self.assertIn("declarado desconocido", coste[0]["detail"])
 
 
 if __name__ == "__main__":

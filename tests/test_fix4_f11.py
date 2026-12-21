@@ -267,7 +267,8 @@ class SchemaDataTest(H):
         # historia legitima, no fantasma.
         path = os.path.join(self.dir, "run-viejo.db")
         shutil.copyfile(bak, path)
-        self.sql("UPDATE events SET run_id='viejo',"
+        self.sql("UPDATE events SET run_id='viejo', hash=NULL,"
+                 " prev_hash=NULL,"
                  " ts='2000-01-01T00:00:00+00:00'", db=path)
         code, result = self.integrity(db=path)
         self.assertEqual(code, 0, result)

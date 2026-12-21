@@ -36,7 +36,7 @@ def _doc(*partes):
 
 
 class ExecDocsTest(unittest.TestCase):
-    """742: opciones de exec y defecto 83968 donde se buscan."""
+    """742: opciones de exec y defecto 81920 donde se buscan."""
 
     def test_opciones_exec_documentadas_son_las_del_codigo(self):
         with open(os.path.join(ROOT, "scripts", "enjambre.py"),
@@ -55,7 +55,7 @@ class ExecDocsTest(unittest.TestCase):
             texto = _doc(*partes)
             for opcion in sorted(opciones):
                 self.assertIn(opcion, texto, (partes, opcion))
-            self.assertIn("83968", texto, partes)
+            self.assertIn("81920", texto, partes)
 
     def test_escribible_dentro_de_raiz_y_residuales_bwrap(self):
         for partes in (("README.md",), ("detail", "brief.md"),

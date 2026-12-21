@@ -60,11 +60,12 @@ de tipos que no tiene. Tipo no declarado en el perfil = error de
 validate (perfil equivocado para esa tarea, no silencio). Sin
 `tipo`, comportamiento anterior (solo base).
 Sin presupuesto en el plan, el defecto solo avisa en brief/registro:
-83968, porque el arranque medido del perfil de seguridad mas caro
-(coordinador) tras g07 (indice de patrones-seguridad en la lectura
-obligatoria de seguridad, plantillas bajo demanda) es 82.203 B
-contando brief+skills+comunes que SKILL manda leer, y el defecto
-anterior (81920) lo dejaba sobre el aviso. El brief manda leer esa
+81920. Re-medido al integrar g07+g09 (indice de patrones en la
+lectura de seguridad + skills exactas por tarea): el arranque mas
+caro (auditor-superficie-privilegiada con tipo oraculos) es
+78.224 B, bajo el defecto con margen; g07 lo habia subido a 83968
+antes del recorte de perfiles de g09 y vuelve a 81920, el mismo
+tope que limites.max_bytes_arranque_agente por defecto. El brief manda leer esa
 lectura con rutas absolutas, ensena inbox --digest/ack-all y el
 ejemplo JSON de meta test-result, cita las zonas con shlex.quote,
 define B como funcion bash con rutas citadas y $B ejecutable literal
@@ -165,13 +166,12 @@ CLAVES_LIMITES_CONTABLES = {
     "max_minutos_pared_agente", "max_minutos_pared_run",
     "max_bytes_arranque_agente", "max_bytes_arranque_total"}
 CLAVES_LIMITES = CLAVES_LIMITES_LEGADO | CLAVES_LIMITES_CONTABLES
-# Aviso de arranque por agente (seq 560/601): medido tras la
-# integracion R3, el perfil de seguridad mas caro (coordinador)
-# arranca en 77.289 B contando brief+skills+SKILL/detail y los
-# comunes que SKILL manda leer (docs e09 + brief e02/e04 lo
-# subieron desde los 69.185 B de e05). 81920 (80 KiB) cubre el
-# maximo medido con margen y el aviso vuelve a significar "esto
-# se salio de lo normal".
+# Aviso de arranque por agente (seq 560/601): re-medido al
+# integrar las fases g01-g10, el arranque mas caro (superficie
+# privilegiada + tipo oraculos, con indice de patrones g07 y
+# skills por tarea g09) es 78.224 B. 81920 (80 KiB) lo cubre con
+# margen y coincide con el defecto de
+# limites.max_bytes_arranque_agente (board.LIMITES_DEFECTO).
 PRESUPUESTO_DEFECTO_BYTES = 81920
 
 

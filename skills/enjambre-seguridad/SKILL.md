@@ -210,7 +210,7 @@ registrado, y sin `permisos` declarados recibe solo-lectura por
 defecto (`write: []`, `exec: no`, `red: false`) con aviso: declarar
 `permisos` es la vía para escribir. Esquema completo del plan
 (`objective/agents/tasks`, `coordinator`, `presupuesto_bytes`
-—explícito es puerta, el defecto 83968 solo avisa—, campos de
+—explícito es puerta, el defecto 81920 solo avisa—, campos de
 tarea) en `detail/brief.md` del repo. `launch` persiste
 perfil/permisos y publica registro con hashes; el brief inyecta perfil,
 skills, método, restricciones y permisos. Límite honesto: validate no

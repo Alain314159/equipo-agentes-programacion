@@ -59,14 +59,12 @@ escriben en `lab/**` e `informe/**`. Alias: `fix|edit|implement|
 implementation|code` = `write`, `verify` = `review`; ausente = `write`.
 **Skills por tarea:** `tareas:{tipo:[skills]}` +
 `tipo` en la tarea = base + solo ese tipo; tipo ajeno: error.
-`launch` persiste agent/kind/reviews/perfil/permisos en la tarea y
-publica el registro (perfil, permisos, `sin_perfil_motivo`, sha256 de
-perfil/manifiesto/skills); el brief inyecta perfil, skills enteras,
-metodo, restricciones y permisos; el rol en pizarra es el perfil. Sin
+`launch` persiste agent/kind/reviews/perfil/permisos y publica el
+registro (sha256 de perfil/manifiesto/skills); el brief inyecta
+perfil, skills, metodo, restricciones y permisos. Sin
 `perfil`/`skills`, como antes (fuera de seguridad). **Limite honesto**:
-validate+registro no impide escribir a un agente con shell y mismo uid;
-prevenirlo exige frontera OS (montaje solo-lectura, uid distinto o
-sandbox). Esa frontera existe donde haya bubblewrap:
+validate+registro no impide escribir con shell y mismo uid;
+prevenirlo exige frontera OS. Esa frontera existe donde haya bubblewrap:
 `python3 scripts/enjambre.py exec --raiz "$PWD" -- <comando>` (o
 `enjambre.comando_solo_lectura(argv, escribibles=[...],
 raiz_permitida=...)` en `scripts/enjambre.py`) devuelve el comando

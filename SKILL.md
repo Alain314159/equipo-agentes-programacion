@@ -5,19 +5,14 @@ description: Enjambre: sistema de programacion por modos (arreglar, crear, audit
 
 # Enjambre — sistema de programacion por modos
 
-Objetivo: Muse mas productivo y rapido, gastando los menos tokens
-posible. Principio rector: **agente solo fuerte por defecto; equipo solo
+Principio rector: **agente solo fuerte por defecto; equipo solo
 donde el trabajo se descompone en frentes independientes** (lectura en
 paralelo siempre; escritura solo en zonas disjuntas con contrato).
-El numero de agentes es **los que hagan falta segun los frentes reales**
-que aparezcan al explorar, nunca un numero fijo ni una plantilla.
-Reportar al usuario cuantos agentes van en cada fase y por que, despues
-de explorar, no antes.
+Agentes: **los que hagan falta segun los frentes reales**, nunca
+numero fijo. Reportar cuantos van en cada fase y por que, tras explorar.
 
-Herramienta: `scripts/board.py` (SQLite, stdlib). `<skill>` = carpeta
-de esta skill; `B` = `python3 <skill>/scripts/board.py --db
-<trabajo>/board.db`; memoria en `<trabajo>/memoria/<proyecto>.md` o
-donde el proyecto la guarde. Crear: `B init --objective ... --mode
+`<skill>` = carpeta de esta skill; `B` = `python3
+<skill>/scripts/board.py --db <trabajo>/board.db`. Crear: `B init --objective ... --mode
 <modo> --level <nivel>`; cerrar: `B close --outcome
 success|failed|dissolved|abandoned --reason ...` (errores
 antes/despues si se contaron). Success exige en codigo: ningun
@@ -141,9 +136,7 @@ orden de precedencia (gana la primera que aplica al entregable):
 | invitacion, referidos, placements, canjes, publicar en terceros | campana | ¿placement + medicion, o solo decision/asset? terminos/blacklist escritos |
 
 Sondas baratas: minutos, no fases — `git status/log`, `rg` acotado,
-mapa de repo, test que ya existe, archivo que la senal nombra,
-busqueda de fuente primaria. Se para en cuanto una discrimina; si
-dos no, aplicar el default y que la primera fase discrimine.
+test existente, fuente primaria. Parar en cuanto una discrimina.
 
 **Default fail-safe ante ambiguedad: nivel estandar, nunca expres.**
 Expres exige las cuatro a la vez: reversible, radio pequeno, causa o
@@ -153,7 +146,7 @@ pueden perder/corromper, seguridad, irreversibilidad, dinero. Modo
 ambiguo entre dos: elegir el de entregable mas cercano y registrar el
 otro como reclasificacion probable; nunca quedarse sin modo.
 
-Escala de proceso por nivel (el modo dice el tipo, el nivel el cuanto):
+Escala por nivel (modo=tipo, nivel=cuanto):
 - **Expres**: 1 agente, sin pizarra, sin opciones ni revision salvo
   riesgo; verificacion automatica y entrega. Minutos, no fases.
 - **Estandar**: fases del modo, pizarra solo si >=2 frentes, revision
@@ -188,22 +181,19 @@ La metrica inicial vs final alimenta el triaje.
   registra intencion (outbox run:task:attempt, hash brief,
   entregable, deadline, epoch); «como vas» = `board.py parte` (<=12 lineas, fuentes; coste desconocido, no cero).
   Sin frentes independientes no hay pizarra.
-- **Memoria de proyecto**: indice corto cargado, larga buscable en
-  Markdown (decisiones/motivo/rechazadas, lecciones) y estado
-  recomputado del repo, nunca guardado como verdad. Si se recupera
-  mirando el repo, no se guarda. Fecha, vigente/sustituida, evidencia;
-  reconciliar al escribir, nunca append-only.
+- **Memoria de proyecto**: indice corto, larga buscable en Markdown
+  (decisiones/motivo/rechazadas, lecciones); estado recomputado del
+  repo, nunca guardado como verdad. Fecha, vigente/sustituida,
+  evidencia; reconciliar al escribir, nunca append-only.
 - **Verificacion automatica antes que revision IA**: compilar/tipos ->
   lint -> tests dirigidos -> tests de contrato -> screenshot si hay UI ->
   CI completo -> solo entonces revision IA por riesgo. Evidencia exacta
   de que corrio y que no; verde de compilacion no prueba dispositivo real.
-- **Segunda mirada con agentes Muse** (orden 2026-12-20:
-  Gemini retirado, todo lo hace Muse; pedirlo en pr_review se
-  rechaza): mapas, casos borde, clasificacion de CI, triaje,
-  revision visual, segunda opinion de diff, con agente
-  ciego/fresco segun el riesgo. Unico externo opcional: GLM en
-  `scripts/pr_review.py` como red de hallazgos (solo, nunca
-  verde; ver `detail/verificacion.md`).
+- **Segunda mirada con agentes Muse** (Gemini retirado
+  2026-12-20; pedirlo en pr_review se rechaza): mapas, casos borde,
+  triaje, revision visual/diff, agente ciego/fresco segun riesgo.
+  Unico externo opcional: GLM en `scripts/pr_review.py` (solo,
+  nunca verde; `detail/verificacion.md`).
 - **Metricas de coste por exito**: pared y tiempo-agente, tokens
   por agente, errores antes/despues, ruido de coordinacion.
   Si el equipo no multiplica segun los datos, ese modo pasa a solo;
@@ -211,12 +201,9 @@ La metrica inicial vs final alimenta el triaje.
 
 ## Carga progresiva: lee solo tu modo
 
-Este fichero es el **nucleo**: enrutado, nucleo comun y reglas duras.
-El protocolo completo no se ha recortado, vive en `detail/`; cargarlo
-entero en cada tarea quemaba decenas de KB (tokens ~bytes/4)
-aunque el modo usara una fraccion. Tras clasificar modo+nivel (arriba), lee **entero
-solo** el detail de tu modo antes de trabajar; no leas los demas modos
-salvo reclasificacion (entonces lee el nuevo y hereda lo hecho):
+Este fichero es el **nucleo**; el protocolo vive en `detail/`.
+Tras clasificar modo+nivel, lee **entero solo** el detail de tu
+modo; los demas solo si reclasificas (hereda lo hecho):
 
 | Modo | Detail a leer tras enrutar |
 |---|---|
@@ -231,11 +218,9 @@ salvo reclasificacion (entonces lee el nuevo y hereda lo hecho):
 | datos/ML | `detail/modo-datos.md` |
 | campana | `detail/modo-campana.md` |
 
-Details comunes si aplican: equipo (>=2 frentes) -> `detail/brief.md`
-y `detail/pizarra.md`; verificar -> `detail/verificacion.md`.
-Expres solo no carga brief ni pizarra. Si un
-detail contradice el nucleo, manda el detail en procedimiento y el
-nucleo en enrutado/reglas.
+Comunes si aplican: equipo -> `detail/brief.md` + `detail/pizarra.md`;
+verificar -> `detail/verificacion.md`. Expres solo no carga brief
+ni pizarra. Detail manda en procedimiento, nucleo en enrutado/reglas.
 
 ## Reglas duras
 

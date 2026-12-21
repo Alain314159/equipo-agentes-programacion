@@ -255,14 +255,16 @@ class ReclamoAtomicoCapy3(Base):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith("ENJAMBRE_")}
         for nombre, token in agentes:
-            procs.append(subprocess.Popen(
+            p = subprocess.Popen(
                 ["/bin/sh", "-c",
                  'while [ ! -f "$0" ]; do sleep 0.01; done;'
                  ' exec "$@"', go, sys.executable, BOARD,
                  "--db", self.db, "claim", task, nombre,
                  "--agent-token", token],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, env=env))
+                text=True, env=env)
+            self.addCleanup(p.kill)
+            procs.append(p)
         time.sleep(0.5)  # todos en la barrera
         t0 = time.monotonic()
         with open(go, "w") as fh:

@@ -325,12 +325,14 @@ class Sequence797Test(H):
             "        print(r.stdout,r.stderr);sys.exit(1)\n")
         procs = []
         for i in range(writers):
-            procs.append(subprocess.Popen(
+            p = subprocess.Popen(
                 [sys.executable, "-c", writer_src, self.db,
                  BOARD_PY, f"w{i:02d}", f"conc-cli-{i:02d}",
                  str(per)],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True))
+                text=True)
+            self.addCleanup(p.kill)
+            procs.append(p)
         batch_procs = []
         for i in range(writers):
             lines = "".join(json.dumps({"argv": [
@@ -343,6 +345,7 @@ class Sequence797Test(H):
                  "batch"], stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 text=True)
+            self.addCleanup(p.kill)
             batch_procs.append((p, lines))
         fallos = []
         for p in procs:

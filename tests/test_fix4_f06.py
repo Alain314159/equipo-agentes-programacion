@@ -20,7 +20,7 @@ import pr_review as pr  # noqa: E402
 
 def git(repo, *args):
     subprocess.run(["git", "-C", repo, *args], check=True,
-                   capture_output=True,
+                   capture_output=True, timeout=60,
                    env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1"})
 
 

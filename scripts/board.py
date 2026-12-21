@@ -351,7 +351,38 @@ FAILURE_EVIDENCE = ("fallaron", "fallo", "fallos", "falla", "fallas",
                     "no ejecutadas", "no se ejecutaron",
                     "no se ejecuto", "pendiente de ejecutar",
                     "falharam", "echoue", "fehlgeschlagen",
-                    "han fallat", "fallat")
+                    "han fallat", "fallat",
+                    # 701: fallo comun que no declaraba (exit code
+                    # y rojo-CI van por regex en la funcion, con
+                    # su negacion/historico; aqui el vocabulario
+                    # de frase, negado/resuelto se limpia antes)
+                    "por probar", "falta probar",
+                    "falta por probar", "never tested",
+                    "no se probo", "no se han probado",
+                    "not yet tested", "yet to test",
+                    "to be tested", "flaky", "intermitente",
+                    "intermittent", "timeout", "timeouts",
+                    "timed out", "colgados", "colgado", "colgada",
+                    "se cuelga", "se colgo", "segfault",
+                    "crasheo", "crashea", "crashed", "crash",
+                    "excepcion no capturada",
+                    "uncaught exception", "uncaught error",
+                    "no verde", "not green", "en amarillo",
+                    "yellow ci", "ci yellow", "ci rojo",
+                    "build rojo", "sin cobertura",
+                    "cobertura cero", "cobertura 0",
+                    "no coverage", "zero coverage",
+                    "no arranco", "no se pudo ejecutar",
+                    "no pudo ejecutarse", "no se pudo correr",
+                    "unable to run", "could not run",
+                    "cannot run", "failed to run",
+                    "did not run", "sin resultados",
+                    "sin resultado", "resultados pendientes",
+                    "esperando resultados", "awaiting results",
+                    "results pending", "pending results",
+                    "no termina de compilar",
+                    "no termina de pasar", "compilation failed",
+                    "compile failed", "build failed")
 BUCKETS = {"hacer-ya", "planificar", "vigilar", "no-hacer"}
 VERDICT_TYPES = {"finding", "claim"}
 # Reject retira evidencia/hallazgos; el resto se corrige con supersedes
@@ -1269,7 +1300,25 @@ _CLEAN_FILLER_PHRASES = (
     ("pendente", "de", "definir"), ("texte", "de", "remplissage"),
     ("remplissage",), ("noch", "zu", "tun"), ("a", "fazer"),
     ("a", "faire"), ("da", "fare"), ("te", "doen"),
-    ("per", "fer"), ("will", "be", "added"))
+    ("per", "fer"), ("will", "be", "added"),
+    # 711: diferimiento comun EN/ES que pasaba la puerta de
+    # texto en finding/done/coverage (pending content, empty
+    # for now, falta el contenido, por concretar...).
+    ("pending", "content"), ("content", "pending"),
+    ("content", "here"), ("empty", "for", "now"),
+    ("nothing", "here"), ("nada", "por", "aqui"),
+    ("pendiente", "de", "cargar"),
+    ("pendientes", "de", "cargar"),
+    ("redacto", "manana"), ("escribo", "manana"),
+    ("writing", "later"),
+    ("writing", "pending"), ("sin", "terminar"),
+    ("falta", "el", "contenido"), ("contenido", "faltante"),
+    ("missing", "content"), ("content", "missing"),
+    ("awaiting", "content"), ("esperando", "el", "contenido"),
+    ("esperando", "contenido"), ("texto", "de", "muestra"),
+    ("pendiente", "definir"), ("definir", "luego"),
+    ("por", "concretar"), ("a", "concretar"),
+    ("concretar", "luego"), ("pendiente", "de", "concretar"))
 
 _CLEAN_GENERICOS = {"aqui", "total", "solo", "esto", "es", "un",
              "una", "texto", "contenido", "pagina",
@@ -1504,6 +1553,11 @@ def _clean_text(v, minimum=2, numeric_placeholder=False):
              "northwest", "southeast", "southwest"),
             ("alfa", "beta", "gama", "delta", "epsilon", "zeta",
              "eta", "theta", "iota", "kappa", "lambda"),
+            # 711: planetas como secuencia de relleno
+            ("mercurio", "venus", "tierra", "marte", "jupiter",
+             "saturno", "urano", "neptuno", "pluton"),
+            ("mercury", "venus", "earth", "mars", "jupiter",
+             "saturn", "uranus", "neptune", "pluto"),
             # griego en su grafia, por su esqueleto confundeable
             ("aaoa", "bnta", "yauua")):
         if len(words) >= 2 and all(w in seq_words for w in words):
@@ -1511,6 +1565,7 @@ def _clean_text(v, minimum=2, numeric_placeholder=False):
     covered = set()
     phrase_covered = set()
     matched_phrases = set()
+    matched_spans = []
     for i, word in enumerate(words):
         for phrase in _CLEAN_FILLER_BY_FIRST.get(word, ()):
             n = len(phrase)
@@ -1525,6 +1580,7 @@ def _clean_text(v, minimum=2, numeric_placeholder=False):
             covered.update(range(i, i + n))
             phrase_covered.update(range(i, i + n))
             matched_phrases.add(phrase)
+            matched_spans.append((i, n, phrase))
     # Token suelto de relleno tambien cubre ('relleno' a secas),
     # pero como adjetivo en texto real no bloquea ('artefacto
     # pendiente', 'zona vacia de usos'): solo si todo el texto es
@@ -1534,6 +1590,8 @@ def _clean_text(v, minimum=2, numeric_placeholder=False):
                          "vacio", "vacia", "pendiente", "pending",
                          "luego", "despues", "proximamente",
                          "provisional", "eventualmente", "later",
+                         # 711: 'esto esta incompleto' sin contenido
+                         "incompleto", "incompleta", "incomplete",
                          "eventually")}
     covered.update(single)
     # 580: afirmar verificacion/cierre rescata las frases debiles
@@ -1551,7 +1609,48 @@ def _clean_text(v, minimum=2, numeric_placeholder=False):
     _debiles = {("en", "curso"), ("en", "proceso"),
                 ("en", "preparacion"), ("en", "elaboracion"),
                 ("mas", "tarde"), ("texto", "provisional"),
-                ("in", "progress"), ("work", "in", "progress")}
+                ("in", "progress"), ("work", "in", "progress"),
+                # 715: estado de espera ya resuelto ('pendiente
+                # de revision del cliente, aprobado ayer') no es
+                # diferimiento si el texto afirma el cierre; sin
+                # afirmacion sigue bloqueando (579).
+                ("pendiente", "de", "revision"),
+                ("a", "la", "espera"), ("en", "espera"),
+                ("por", "confirmar")}
+    # 715: correccion explicita de la frase de diferimiento
+    # ('sin redactar no: redactado y aprobado') la niega: el
+    # 'no' tras la frase y un participio del mismo tallo
+    # (redactar->redactado, escribir->escrito) justo despues.
+    # Sin tallo compartido no rescata ('queda por redactar no
+    # verificado' sigue diferimiento).
+    def _tallo_comun(a, b):
+        n = 0
+        for ca, cb in zip(a, b):
+            if ca != cb:
+                break
+            n += 1
+        return n
+    _corregidos = set()
+    for idx, (i, n, phrase) in enumerate(matched_spans):
+        j = i + n
+        if j >= len(words) or words[j] != "no":
+            continue
+        for w in words[j + 1:j + 4]:
+            if (w in _afirma or w.endswith(
+                    ("ado", "ada", "ados", "adas", "ido", "ida",
+                     "ito", "ita"))) and any(
+                    len(p) >= 6 and _tallo_comun(w, p) >= 4
+                    for p in phrase):
+                _corregidos.add(idx)
+                break
+    if _corregidos:
+        matched_spans = [s for k, s in enumerate(matched_spans)
+                         if k not in _corregidos]
+        matched_phrases = {s[2] for s in matched_spans}
+        phrase_covered = set()
+        for i, n, _phrase in matched_spans:
+            phrase_covered.update(range(i, i + n))
+        covered = phrase_covered | single
     if matched_phrases and matched_phrases <= _debiles and \
             _afirma & set(words):
         phrase_covered = set()
@@ -1722,7 +1821,10 @@ _PUBLIC_SUFFIXES = {"co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk",
                     "replit.app", "repl.co", "shinyapps.io",
                     "posit.app", "gradio.app", "ngrok.io",
                     "ngrok-free.app", "trycloudflare.com",
-                    "loca.lt", "serveo.net", "pagekite.me"}
+                    "loca.lt", "serveo.net", "pagekite.me",
+                    # 703: tenant en sufijo publico antes no listado
+                    "modal.run", "framer.website", "bubbleapps.io",
+                    "softr.app", "glide.page", "adalo.com"}
 
 
 def _parse_ipv4_form(host):
@@ -1872,8 +1974,11 @@ def norm_url(url, strict=False):
     explicito ni userinfo (hasheado, nunca en claro): un warning
     solo lo resuelve la misma URL, no una variante que el
     servidor puede distinguir. Las canonicalizaciones
-    semanticas (id=05=id=5, duplicados, clave fullwidth,
-    article[id], query en fragmento) si fusionan en ambas.
+    semanticas (id=05=id=5.0=id=0x5, duplicados, clave
+    fullwidth, article[id], query en fragmento) si fusionan en
+    ambas; en raiz el parametro matrix ';id=5' es el mismo
+    identificador que '?id=5' (703) y en estricta queda literal
+    en la ruta, como variante distinguible.
     URL invalida -> '' en ambas."""
     if not isinstance(url, str):
         return ""
@@ -1949,9 +2054,17 @@ def norm_url(url, strict=False):
         raw_segments = frag_path.split("/") if not strict else \
             raw_segments + frag_path.split("/")
     segments = []
+    matrix_params = []
     for seg in raw_segments:
-        if not strict:
-            seg = seg.split(";", 1)[0]
+        if not strict and ";" in seg:
+            # 703: parametro matrix ('/p;id=5', '/p;jsessionid=x')
+            # no se pierde ni se guarda crudo: entra en el mismo
+            # filtro default-deny que la query (id sobrevive,
+            # sesion/tracking fuera), asi ';id=5' y '?id=5' son
+            # la misma raiz. '+' en ruta es literal, no espacio.
+            seg, *params = seg.split(";")
+            matrix_params.extend(
+                p.replace("+", "%2B") for p in params if p)
         seg = _unquote_segment(seg, strict=strict)
         if not strict:
             seg = re.sub(r"%([0-9a-f]{2})",
@@ -1993,7 +2106,8 @@ def norm_url(url, strict=False):
     if strict and segments and (parts.path or "").endswith("/"):
         path += "/"  # 576: /paper/ no es /paper en estricta
     kept = []
-    for query in (parts.query, frag_query):
+    for query in (parts.query, frag_query,
+                  "&".join(matrix_params)):
         for pair in re.split(r"[&;]", query):
             if not pair:
                 continue
@@ -2010,8 +2124,35 @@ def norm_url(url, strict=False):
             v = unicodedata.normalize("NFKC", v).strip()
             if v.isdigit():
                 # F4: id=05 = id=5 y digito fullwidth/arabigo.
-                v = str(int("".join(
-                    str(unicodedata.digit(c)) for c in v)))
+                # Sin int() gigante: ceros fuera y la forma
+                # canonica es la cadena sin ceros (idempotente).
+                v = "".join(
+                    str(unicodedata.digit(c)) for c in v
+                ).lstrip("0") or "0"
+            elif ck == "id" or ck.endswith("_id"):
+                # 703: la misma identidad numerica en otra forma
+                # (id=5.0, id=0x5, id=+05) no es otro recurso.
+                # Solo id/*_id: un slug '5.0' o una version no se
+                # tocan. Hex enorme queda en hex canonico sin
+                # ceros (convertirlo seria int sin cota).
+                m = re.fullmatch(r"([+-]?)(\d+)\.0+", v)
+                if m:
+                    digits = m.group(2).lstrip("0") or "0"
+                    v = ("-" if m.group(1) == "-" and digits != "0"
+                         else "") + digits
+                else:
+                    m = re.fullmatch(
+                        r"([+-]?)0[xX]([0-9a-fA-F]+)", v)
+                    if m:
+                        hexd = m.group(2).lower().lstrip("0") \
+                            or "0"
+                        if len(hexd) <= 18:
+                            num = int(hexd, 16)
+                            v = ("-" if m.group(1) == "-"
+                                 and num else "") + str(num)
+                        else:
+                            v = m.group(1).replace("+", "") \
+                                + "0x" + hexd
             if ck in ("name", "title"):
                 # Identifica sin guardar el valor en claro (479);
                 # la forma hasheada se reconoce al re-normalizar.
@@ -2252,6 +2393,19 @@ def validate_pattern(pattern, kind="file"):
         while j < n and p[j] != "]":
             j += 1
         if j >= n:
+            # 702: '[!]', '[^]' y '[]' sin otro ']' son una clase
+            # vacia pretendida, no un literal: con la gramatica
+            # (']' inicial es literal del cuerpo) quedaban como
+            # literales que no casan casi nada y la reserva
+            # coexistia sin proteccion ni aviso. Se rechaza con
+            # la forma valida; '[]a]'/'[!]a]'/'[]]' si cierran
+            # (cuerpo ']a'/']') y un '[' suelto sigue literal.
+            if p[i + 1:i + 3] in ("!]", "^]") or \
+                    p[i + 1:i + 2] == "]":
+                raise SystemExit(
+                    f"patron invalido: {pattern!r} (clase vacia"
+                    " '[!]'/'[^]'/'[]' no casa nada; escribe la"
+                    " clase con contenido, p. ej. '[^a]' o '[]a]')")
             break  # '[' sin cerrar: literal
         body = p[body_start:j]
         if "/" in body and not neg:
@@ -3812,18 +3966,22 @@ def _norun_with_data(db):
 
 def _sequence_problems(db):
     """sqlite_sequence por detras del maximo de una tabla
-    AUTOINCREMENT (666): el proximo insert reutilizaria un id."""
+    AUTOINCREMENT (666): el proximo insert reutilizaria un id.
+
+    Foto atomica (797): seq y MAX se leen en UNA sentencia. En
+    autocommit cada SELECT suelto ve su propio snapshot y un
+    commit ajeno entre leer sqlite_sequence y leer MAX dejaba
+    seq<max aparente: la apertura abortaba como corrupta y la
+    carga concurrente CLI/batch perdia publishes (57/1000 en
+    R4 v11). Una sola sentencia ve un unico snapshot SQLite
+    aunque otros procesos confirmen mientras corre; el caso
+    real persistente (seq manipulada a mano) sigue detectado."""
     tables = _tables(db)
     if "sqlite_sequence" not in tables:
         return []
-    try:
-        seqs = {r[0]: r[1] for r in db.execute(
-            "SELECT name,seq FROM sqlite_sequence")}
-    except sqlite3.Error:
-        return []
     table_sql = {r[0]: r[1] for r in db.execute(
         "SELECT name,sql FROM sqlite_master WHERE type='table'")}
-    out = []
+    parts = []
     for t, pk in (("events", "seq"), ("deliveries", "id"),
                   ("usage", "id"), ("verdicts", "id")):
         if t not in tables or pk not in _cols(db, t):
@@ -3831,10 +3989,21 @@ def _sequence_problems(db):
         if not re.search(r"\bAUTOINCREMENT\b",
                          table_sql.get(t) or "", re.IGNORECASE):
             continue
-        top = db.execute(
-            f"SELECT COALESCE(MAX({pk}),0) FROM {t}").fetchone()[0]
-        if top and seqs.get(t, 0) < top:
-            out.append(f"sequence:{t}:seq={seqs.get(t)}<max={top}")
+        parts.append(
+            f"SELECT '{t}' AS t,"
+            f" (SELECT seq FROM sqlite_sequence WHERE name='{t}')"
+            f" AS seq,"
+            f" (SELECT COALESCE(MAX({pk}),0) FROM {t}) AS top")
+    if not parts:
+        return []
+    try:
+        rows = db.execute(" UNION ALL ".join(parts)).fetchall()
+    except sqlite3.Error:
+        return []
+    out = []
+    for t, seq, top in rows:
+        if top and (seq or 0) < top:
+            out.append(f"sequence:{t}:seq={seq}<max={top}")
     return out
 
 
@@ -5795,18 +5964,34 @@ def cmd_init(db, a):
     if mode == "seguridad" and level == "expres":
         raise SystemExit("seguridad nunca es expres: usa profundo "
                          "(alcance autorizado y verificacion independiente)")
-    # 146: objetivo placeholder explicito no abre run; una
-    # etiqueta corta ('x', 'ok') sigue valiendo por compatibilidad
-    # con pizarras/tests existentes, TODO/TBD no es un objetivo.
+    # 146/719: objetivo placeholder no abre run, tampoco como
+    # frase ('por definir', 'sin objetivo definido', 'TBD
+    # luego', 'pending content here'): antes solo el token
+    # exacto bloqueaba. Una etiqueta corta ('x', 'ok', 'fix',
+    # 'arreglar') sigue valiendo por compatibilidad y un
+    # objetivo real con 'todo' de cuantificador ('todo el
+    # sistema de puertas') no es placeholder.
+    _obj_words = [w for w in re.split(
+        r"[^0-9a-zñ]+", _skeleton(a.objective or "")) if w]
+    _obj_fuertes = {"todo", "tbd", "placeholder", "lorem",
+                    "ipsum", "pending", "pendiente", "pendientes",
+                    "unknown", "desconocido", "desconocida", "wip",
+                    "empty", "blank", "definir", "definido",
+                    "definida", "concretar", "redactar"}
+    _obj_relleno = {"por", "sin", "de", "el", "la", "un", "una",
+                    "luego", "despues", "todavia", "aun", "yet",
+                    "for", "now", "here", "content", "contenido",
+                    "objetivo", "objective", "goal", "to", "do",
+                    "hacer", "details", "follow", "queda",
+                    "coming", "soon", "en", "construccion",
+                    "under", "construction"}
+    _obj_placeholder = bool(_obj_words) and (
+        all(w in _obj_fuertes | _obj_relleno for w in _obj_words)
+        and any(w in _obj_fuertes for w in _obj_words))
     if not a.objective or not a.objective.strip() or \
-            _skeleton(a.objective).strip() in (
-                "todo", "tbd", "to do", "placeholder", "lorem",
-                "ipsum", "pending", "unknown", "desconocido",
-                "desconocida", "wip", "empty", "blank",
-                "por hacer", "details to follow",
-                "queda por redactar", "pendiente de definir",
-                "coming soon", "en construccion",
-                "under construction"):
+            _obj_placeholder or (
+                len(_obj_words) >= 2
+                and not _clean_text(a.objective.strip(), 2)):
         raise SystemExit(
             "init exige --objective real (no vacio ni placeholder"
             " tipo TODO)")
@@ -8285,6 +8470,64 @@ def _evidence_declares_failure(evidence):
     noun = (r"(?:fallos?|fallas?|failures?|errores|error|errors|"
             r"failing|failed|regresiones|regresion|regressions|"
             r"regression)")
+    # 715: historico resuelto no declara ('antes fallaban,
+    # ahora pasan todos', 'antes exit code 1, ahora suite
+    # verde'): la clausula del antes se retira solo si el texto
+    # afirma el exito presente; sin eso el fallo de antes
+    # sigue declarando.
+    if re.search(r"\b(?:ahora|hoy|now|today)\b[^.;!?]{0,40}"
+                 r"\b(?:pasan|pasa|pasaron|paso|verde|green|"
+                 r"passed|pass|passing|sin fallos|exit code 0|"
+                 r"rc 0)\b"
+                 r"|\b(?:suite|ci|build|tests?)\s+(?:verde|green)\b"
+                 r"|\bverificado en verde\b", t):
+        t = re.sub(r"\b(?:antes|ayer|previously)\b[^.,;!?]*",
+                   " ", t)
+    # 700: excepcion/parcial cuantificado declara aunque el
+    # resto afirme exito: 'todos pasan salvo uno/dos/2',
+    # 'sin fallos salvo algunos', 'pasan todos menos dos',
+    # 'all but two passed', 'casi todos pasan', 'most tests
+    # passed', 'la mayoria paso', 'quedan dos por pasar'. Sin
+    # cantidad no ('salvo el omitido por diseno' legitimo) y
+    # la excepcion exige contexto de exito/negacion antes (o
+    # 'el resto/todos pasan' despues), no un 'pero dos avisos'
+    # suelto junto a una suite verde.
+    _qty = (r"(?:uno|una|one|dos|tres|cuatro|cinco|seis|siete|"
+            r"ocho|nueve|diez|two|three|four|five|six|seven|"
+            r"eight|nine|ten|algunos|algunas|pocos|pocas|varios|"
+            r"varias|some|few|several|\d+)")
+    _exc = re.search(r"\b(?:salvo|excepto|except|but|pero|menos)"
+                     r"\s+(?:for\s+)?" + _qty + r"\b", t)
+    if _exc:
+        _before, _after = t[:_exc.start()], t[_exc.end():]
+        if re.search(r"\b(?:sin|no|ningun\w*|none|not|never|"
+                     r"without|cero|zero|0)\b[^.;:!?]*\b" + noun +
+                     r"\b", _before) or re.search(
+                r"\b(?:todos|todas|all|pasan|pasaron|pasa|passed|"
+                r"pass|passing|verde|green)\b", _before) or \
+                re.search(r"\b(?:todos|todas|all|el resto|"
+                          r"the rest)\b[^.;:!?]{0,30}"
+                          r"\b(?:pasan|pasaron|passed|pass)\b|"
+                          r"\b(?:pasan|pasaron|passed|pass)\b"
+                          r"[^.;:!?]{0,30}\b(?:todos|todas|all)\b",
+                          _after):
+            return True
+    if re.search(r"\b(?:salvo|excepto|except|but|menos)\s+"
+                 r"(?:un|una|one)\s+" + noun + r"\b", t):
+        return True
+    if re.search(r"\b(?:casi\s+tod\w+|la\s+mayoria|most|"
+                 r"majority)\b[^.;:!?]{0,40}"
+                 r"\b(?:pasan|pasaron|paso|pasa|passed|pass|"
+                 r"passing|verde|green|bien)\b"
+                 r"|\b(?:passed|pass|pasan|pasaron)\s+"
+                 r"(?:mostly|mayormente)\b"
+                 r"|\b(?:queda|quedan|falta|faltan)\s+" + _qty +
+                 r"\s+(?:tests?|pruebas?)?\s*(?:por|sin)\s+"
+                 r"(?:pasar|probar|ejecutar|correr)\b"
+                 r"|\b" + _qty + r"\s+(?:tests?\s+)?"
+                 r"(?:left|remaining)\s+to\s+"
+                 r"(?:pass|run|test)\b", t):
+        return True
     # Excepcion cuantificada tras negacion (574): 'sin fallos;
     # salvo dos menores' / 'failed: none except two' declara el
     # fallo exceptuado; sin cantidad ('salvo el aviso') no.
@@ -8434,6 +8677,45 @@ def _evidence_declares_failure(evidence):
         c = re.sub(r"\bskipped\s*(?:count\s+|total\s+)?"
                    r"(?:ninguno|ninguna|cero|0|none|zero)\b",
                    " ", c)
+        # 715: fallo ya corregido no declara ('fallos
+        # corregidos y suite verde', 'se corrigieron los
+        # fallos', 'error corregido y verificado en verde',
+        # 'build no esta roto'). 'fallos no corregidos' no se
+        # limpia: el 'no' entre sustantivo y participio rompe
+        # el patron a proposito.
+        _resuelto = (r"(?:corregid\w+|resuelt\w+|arreglad\w+|"
+                     r"solucionad\w+|fixed|resolved)")
+        c = re.sub(r"\b" + noun + r"\s+" + _resuelto + r"\b",
+                   " ", c)
+        c = re.sub(r"\b(?:se\s+)?(?:corrig\w+|resolv\w+|"
+                   r"arregl\w+|solucion\w+|fixed|resolved)\s+"
+                   r"(?:los|las|el|la|the)?\s*" + noun + r"\b",
+                   " ", c)
+        c = re.sub(r"\b(?:no|not|never|nunca|sin)\s+"
+                   r"(?:esta\s+|estan\s+|is\s+|are\s+)?"
+                   r"(?:roto|rota|broken)\b", " ", c)
+        # 701: vocabulario nuevo negado/resuelto tampoco
+        # ('sin timeouts', 'flaky resuelto', 'timeout
+        # corregido', 'ya no es flaky').
+        _nuevo = (r"(?:timeouts?|flaky|intermitentes?|"
+                  r"intermittent|segfaults?|crash\w*|"
+                  r"colgad\w+)")
+        c = re.sub(r"\b(?:sin|no|not|never|nunca|ningun\w*|"
+                   r"cero|zero|0)\s+(?:es\s+|is\s+)?" + _nuevo +
+                   r"\b", " ", c)
+        c = re.sub(r"\b" + _nuevo + r"\s+" + _resuelto + r"\b",
+                   " ", c)
+        c = re.sub(r"\b" + _resuelto + r"\s+(?:el|la|los|las|"
+                   r"the)?\s*" + _nuevo + r"\b", " ", c)
+        # 701: codigo de salida no cero y rojo con sujeto en
+        # cualquier orden ('exit code 1', 'salio con codigo 1',
+        # 'rc=1', 'rojo el CI todavia'). Exit 0 no declara.
+        if re.search(r"\b(?:exit\s+code|codigo\s+de\s+salida|"
+                     r"salio\s+con\s+codigo|return\s+code|rc|"
+                     r"exit)\s*[:=]?\s*[1-9]\d*\b", c) or \
+                re.search(r"\broj[oa]s?\b[^.;:!?]{0,25}"
+                          r"\b(?:ci|suite|tests?|build)\b", c):
+            return True
         if any(re.search(r"\b" + re.escape(w) + r"\b", c)
                for w in FAILURE_EVIDENCE):
             return True

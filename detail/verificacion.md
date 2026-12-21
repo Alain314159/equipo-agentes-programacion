@@ -62,6 +62,17 @@
   Gemini 3 Flash Preview con cuota RPM/TPM que degrada a modelo
   debil (exit 3, nunca "limpio"). NO cumple aun >=8/11: es red
   adicional, no sustituye revision independiente ni Greptile en PR.
+- **Verificador ciego de otra familia (Capy 1)**: un finding con
+  repro declarada se verifica sin notas del buscador y con familia
+  contraria: `enjambre.py kit-ciego finding.json
+  --familia-buscador claude|gemini [--db <db> --autor <agente>]`
+  construye el kit congelado (`scripts/kit_ciego.py`, lista blanca
+  prueba+control, escaneo fail-closed), publica su sha256 en la
+  pizarra y devuelve el prompt ciego solo para el worker de la otra
+  familia. La respuesta se juzga con `enjambre.py
+  kit-ciego-veredicto respuesta.txt`: el veredicto solo cuenta si
+  `CONTROL: COMO-ESPERADO`; si el control tambien dispara, es
+  no-concluyente y no confirma ni refuta.
 - Property-based solo donde hay ley enunciable; mutation acotado a diff
   o nocturno, nunca por commit; cobertura como puerta global nunca.
 - Imports nuevos contrastados con patrones del repo antes de CI.

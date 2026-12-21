@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Integracion R4: kit ciego Capy1 conectado en enjambre.py y
+advisory de coste sin duplicar en verify (residual f04/785)."""
+import json
+import os
+import subprocess
+import sys
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+sys.path.insert(0, os.path.dirname(__file__))
+import enjambre  # noqa: E402
+import harness  # noqa: E402
+
+ROOT = os.path.join(os.path.dirname(__file__), "..")
+CODIGO = ("import sys\n"
+          "data = sys.stdin.read()\n"
+          "print('FALLO' if data.strip() == 'x' else 'ok')\n")
+
+
+def finding():
+    return {
+        "id": "r4-demo",
+        "titulo": "titulo que sesga",
+        "notas": "NOTA-SECRETA-DEL-BUSCADOR",
+        "razonamiento": "creo que la causa es el parser",
+        "autor": "agente-buscador",
+        "repro": {
+            "archivos": [{"ruta": "repro.py", "contenido": CODIGO}],
+            "entrada": "x\n",
+            "comando": ["python3", "repro.py"],
+            "esperado": {"salida_contiene": "FALLO",
+                         "codigo_salida": 0},
+        },
+        "control": {
+            "archivos": [{"ruta": "repro.py", "contenido": CODIGO}],
+            "entrada": "y\n",
+            "comando": ["python3", "repro.py"],
+            "esperado": {"salida_contiene": "ok", "codigo_salida": 0},
+        },
+    }
+
+
+class KitCiegoConectadoTest(unittest.TestCase):
+    def test_familia_contraria_y_prompt_ciego(self):
+        r = enjambre.kit_ciego_para_verificar(finding(), "claude")
+        self.assertEqual(r["familia_verificadora"], "gemini")
+        self.assertEqual(r["sha256"], r["kit"]["sha256"])
+        self.assertIn("notas", r["campos_excluidos"])
+        for sesgo in ("NOTA-SECRETA-DEL-BUSCADOR", "agente-buscador",
+                      "titulo que sesga", "claude"):
+            self.assertNotIn(sesgo, r["prompt"])
+        self.assertIn(r["sha256"], r["prompt"])
+        r2 = enjambre.kit_ciego_para_verificar(finding(), "gemini")
+        self.assertEqual(r2["familia_verificadora"], "claude")
+
+    def test_familia_desconocida_no_se_adivina(self):
+        with self.assertRaises(ValueError):
+            enjambre.kit_ciego_para_verificar(finding(), "gpt")
+
+    def test_db_y_autor_van_juntos(self):
+        with self.assertRaises(ValueError):
+            enjambre.kit_ciego_para_verificar(
+                finding(), "claude", db="/tmp/x.db")
+
+    def test_produccion_exige_escaner_existente(self):
+        kc = enjambre._kit_ciego_modulo()
+        with mock.patch.object(kc, "_escanear",
+                               return_value=([], "respaldo-minimo")):
+            with self.assertRaises(kc.KitContaminado):
+                enjambre.kit_ciego_para_verificar(finding(), "claude")
+
+    def test_publica_sha256_en_pizarra(self):
+        d = harness.tempdir(self)
+        db = os.path.join(d, "b.db")
+        enjambre.board(db, "init", "--objective", "x",
+                       "--mode", "auditar")
+        lider = enjambre.board(
+            db, "agent", "lider", "--role", "lider",
+            "--mint-token")["agent_token"]
+        r = enjambre.kit_ciego_para_verificar(
+            finding(), "claude", db=db, autor="lider",
+            autor_token=lider)
+        self.assertIn("seq", r["publicado"])
+        snap = enjambre.board(db, "snapshot", "--json", "--full")
+        self.assertIn(r["sha256"], json.dumps(snap))
+        self.assertIn("kit-ciego", json.dumps(snap))
+        # El prompt no se publica en la pizarra.
+        self.assertNotIn("verificador independiente",
+                         json.dumps(snap))
+
+    def test_veredicto_solo_con_control_como_esperado(self):
+        ok = enjambre.veredicto_kit_ciego(
+            "PRUEBA: REPRODUCE\nCONTROL: COMO-ESPERADO\n"
+            "EVIDENCIA: salida FALLO\n")
+        self.assertTrue(ok["valido"])
+        self.assertEqual(ok["resultado"], "confirmado")
+        no = enjambre.veredicto_kit_ciego(
+            "PRUEBA: NO-REPRODUCE\nCONTROL: COMO-ESPERADO\n")
+        self.assertTrue(no["valido"])
+        self.assertEqual(no["resultado"], "refutado")
+        for texto in (
+                "PRUEBA: REPRODUCE\nCONTROL: NO-COMO-ESPERADO\n",
+                "PRUEBA: REPRODUCE\nCONTROL: NO-CONCLUYENTE\n",
+                "PRUEBA: NO-CONCLUYENTE\nCONTROL: COMO-ESPERADO\n",
+                "parece que reproduce, confia en mi\n"):
+            v = enjambre.veredicto_kit_ciego(texto)
+            self.assertFalse(v["valido"], texto)
+            self.assertEqual(v["resultado"], "no-concluyente")
+
+    def test_cli_kit_ciego_y_veredicto(self):
+        d = harness.tempdir(self)
+        ruta = os.path.join(d, "finding.json")
+        with open(ruta, "w", encoding="utf-8") as fh:
+            json.dump(finding(), fh)
+        r = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "scripts",
+                                          "enjambre.py"),
+             "kit-ciego", ruta, "--familia-buscador", "claude"],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        self.assertEqual(out["familia_verificadora"], "gemini")
+        self.assertNotIn("NOTA-SECRETA", r.stdout)
+        resp = os.path.join(d, "respuesta.txt")
+        with open(resp, "w", encoding="utf-8") as fh:
+            fh.write("PRUEBA: REPRODUCE\nCONTROL: NO-COMO-ESPERADO\n")
+        r = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "scripts",
+                                          "enjambre.py"),
+             "kit-ciego-veredicto", resp],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertFalse(json.loads(r.stdout)["valido"])
+
+
+class AdvisoryCoste785Test(unittest.TestCase):
+    def test_verify_un_solo_advisory_con_sin_coste_ni_motivo(self):
+        d = harness.tempdir(self)
+        db = os.path.join(d, "b.db")
+        enjambre.board(db, "init", "--objective", "x",
+                       "--mode", "auditar")
+        lider = enjambre.board(
+            db, "agent", "lider", "--role", "lider",
+            "--mint-token")["agent_token"]
+        ana = enjambre.board(
+            db, "agent", "ana", "--role", "impl",
+            "--mint-token")["agent_token"]
+        enjambre.board(db, "task", "t1", "--title", "tarea t1")
+        claim = enjambre.board(db, "claim", "t1", "ana",
+                               "--agent-token", ana)
+        enjambre.board(
+            db, "task-status", "t1", "done", "--by", "ana",
+            "--lease-token", claim["lease_token"],
+            "--agent-token", ana, "--evidence", "informe listo")
+        # next-actions emite el accionable (without>0)...
+        acts = [a for a in enjambre.board(db, "next-actions")
+                ["actions"]
+                if a["action"] == "coste-cobertura-parcial"]
+        self.assertEqual(len(acts), 1)
+        enjambre.board(
+            db, "close", "--outcome", "success", "--agent", "lider",
+            "--agent-token", lider,
+            "--report-resultado", "hecho",
+            "--report-evidencia", "tests",
+            "--report-pendiente", "ninguno",
+            "--report-coverage", "zonas revisadas a fondo",
+            "--input-tokens", "1")
+        # ...y verify no lo duplica con el suyo de cost_coverage.
+        v = enjambre.verify(db)
+        coste = [a for a in v["advisories"]
+                 if a["action"] == "coste-cobertura-parcial"]
+        self.assertEqual(len(coste), 1, v["advisories"])
+        self.assertIn("sin coste ni motivo", coste[0]["detail"])
+
+
+if __name__ == "__main__":
+    unittest.main()

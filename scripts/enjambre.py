@@ -3080,9 +3080,16 @@ def verify(db):
         rep = {}
     success = rep.get("outcome") == "success"
     cov = rep.get("cost_coverage") or {}
-    if cov.get("tasks_without_cost_or_reason") or (
+    # 785 residual: si next-actions ya emite el advisory accionable
+    # (done sin coste ni motivo, con conteos), verify no añade el
+    # suyo: un solo coste-cobertura-parcial, el de next-actions.
+    na_coste = isinstance(na, dict) and any(
+        isinstance(x, dict)
+        and x.get("action") == "coste-cobertura-parcial"
+        for x in na.get("actions") or [])
+    if not na_coste and (cov.get("tasks_without_cost_or_reason") or (
             cov.get("tasks_done")
-            and (cov.get("tasks_pct") or 0) < 100):
+            and (cov.get("tasks_pct") or 0) < 100)):
         # 633: advisory visible aunque todo este declarado o el
         # total de close cubra el run: tasks_pct manda.
         advisories.append({
@@ -3140,6 +3147,102 @@ def verify(db):
                              "detail": rep["unacked_important"]})
     return {"ok": not blockers, "blockers": blockers,
             "advisories": advisories, "report": rep}
+
+
+# --- Kit ciego Capy 1: verificador de otra familia (fix4-f13) ---
+_KIT_CIEGO_MOD = None
+
+
+def _kit_ciego_modulo():
+    """kit_ciego.py hermano, importado en proceso una vez."""
+    global _KIT_CIEGO_MOD
+    if _KIT_CIEGO_MOD is None:
+        spec = importlib.util.spec_from_file_location(
+            "enjambre_kit_ciego", os.path.join(AQUI, "kit_ciego.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _KIT_CIEGO_MOD = mod
+    return _KIT_CIEGO_MOD
+
+
+def kit_ciego_para_verificar(finding, familia_buscador, db=None,
+                             autor=None, autor_token=None):
+    """Kit congelado + prompt ciego para la familia contraria.
+
+    Produccion fail-closed: exigir_escaner_existente=True (la
+    carpeta scripts/ viaja junta; sin _escaner.py no se verifica
+    a ciegas con el respaldo minimo). Con db+autor publica el
+    sha256 del kit en la pizarra (meta, topic kit-ciego) junto a
+    la familia verificadora; el prompt NO se publica: va solo al
+    worker de la otra familia. Familia desconocida: ValueError
+    antes de construir nada (la independencia no se adivina)."""
+    if bool(db) != bool(autor):
+        raise ValueError("kit ciego: db y autor van juntos o ninguno")
+    kc = _kit_ciego_modulo()
+    familia = kc.familia_verificadora(familia_buscador)
+    kit = kc.construir_kit(finding)
+    kc.exigir_kit_limpio(kit, exigir_escaner_existente=True)
+    salida = {
+        "ok": True,
+        "kit": kit,
+        "sha256": kit["sha256"],
+        "familia_verificadora": familia,
+        "campos_excluidos": kc.campos_excluidos(finding),
+        "prompt": kc.prompt_verificador(kit, familia_buscador),
+    }
+    if db:
+        meta = {"kit_ciego_sha256": kit["sha256"],
+                "kit_ciego_id": kit["id"],
+                "familia_verificadora": familia}
+        salida["publicado"] = board(
+            db, "publish", autor, "note",
+            f"kit ciego {kit['id']} congelado para verificador "
+            f"{familia}: sha256 {kit['sha256']}",
+            "--topics", "kit-ciego",
+            "--meta", json.dumps(meta, ensure_ascii=False),
+            env=({"ENJAMBRE_AGENT_TOKEN": autor_token}
+                 if autor_token else None))
+    return salida
+
+
+def veredicto_kit_ciego(respuesta):
+    """Parsea la respuesta del verificador ciego.
+
+    El veredicto solo cuenta si el control se comporta como su
+    esperado (COMO-ESPERADO): control que tambien dispara, o
+    respuesta sin formato, es no-concluyente y no confirma ni
+    refuta el finding."""
+    texto = respuesta if isinstance(respuesta, str) else ""
+    prueba = control = None
+    for linea in texto.splitlines():
+        m = re.match(r"\s*PRUEBA\s*:\s*(REPRODUCE|NO-REPRODUCE|"
+                     r"NO-CONCLUYENTE)\b", linea, re.IGNORECASE)
+        if m:
+            prueba = m.group(1).upper()
+        m = re.match(r"\s*CONTROL\s*:\s*(COMO-ESPERADO|"
+                     r"NO-COMO-ESPERADO|NO-CONCLUYENTE)\b",
+                     linea, re.IGNORECASE)
+        if m:
+            control = m.group(1).upper()
+    if prueba is None or control is None:
+        return {"valido": False, "resultado": "no-concluyente",
+                "prueba": prueba, "control": control,
+                "motivo": "respuesta sin PRUEBA/CONTROL en el "
+                          "formato del prompt ciego"}
+    if control != "COMO-ESPERADO":
+        return {"valido": False, "resultado": "no-concluyente",
+                "prueba": prueba, "control": control,
+                "motivo": "el control no se comporto como su "
+                          "esperado: la prueba no discrimina"}
+    if prueba == "NO-CONCLUYENTE":
+        return {"valido": False, "resultado": "no-concluyente",
+                "prueba": prueba, "control": control,
+                "motivo": "prueba no concluyente con control ok"}
+    return {"valido": True,
+            "resultado": "confirmado" if prueba == "REPRODUCE"
+            else "refutado",
+            "prueba": prueba, "control": control,
+            "motivo": "prueba y control como esperado"}
 
 
 def _cli_exec(args):
@@ -3279,11 +3382,20 @@ if __name__ == "__main__":
         _cli_exec(sys.argv[2:])
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["validate", "launch", "verify",
-                                    "ingest-usage", "exec"])
+                                    "ingest-usage", "exec",
+                                    "kit-ciego",
+                                    "kit-ciego-veredicto"])
     ap.add_argument("plan", nargs="?")
     ap.add_argument("--db")
     ap.add_argument("--out", default="briefs")
     ap.add_argument("--by")
+    ap.add_argument("--familia-buscador",
+                    help="kit-ciego: familia que encontro el finding "
+                         "(claude|gemini); verifica la contraria")
+    ap.add_argument("--autor",
+                    help="kit-ciego: agente que publica el sha256 "
+                         "en la pizarra (con --db; token en "
+                         "ENJAMBRE_AGENT_TOKEN)")
     ap.add_argument("--by-token", default=None,
                     help="token del lider (mejor: ENJAMBRE_BY_TOKEN"
                          " en el entorno, fuera de argv)")
@@ -3294,6 +3406,27 @@ if __name__ == "__main__":
         v = verify(a.db)
         print(json.dumps(v, ensure_ascii=False, indent=1))
         sys.exit(0 if v["ok"] else 1)
+    if a.cmd == "kit-ciego":
+        if not a.plan or not a.familia_buscador:
+            ap.error("kit-ciego exige finding.json y "
+                     "--familia-buscador claude|gemini")
+        try:
+            with open(a.plan, encoding="utf-8") as fh:
+                finding = json.load(fh, object_pairs_hook=_sin_duplicadas)
+            r = kit_ciego_para_verificar(
+                finding, a.familia_buscador, db=a.db, autor=a.autor,
+                autor_token=os.environ.get("ENJAMBRE_AGENT_TOKEN"))
+        except Exception as e:
+            raise SystemExit(f"kit-ciego rechazado: {e}")
+        print(json.dumps(r, ensure_ascii=False, indent=1))
+        sys.exit(0)
+    if a.cmd == "kit-ciego-veredicto":
+        if not a.plan:
+            ap.error("kit-ciego-veredicto exige respuesta.txt")
+        with open(a.plan, encoding="utf-8") as fh:
+            r = veredicto_kit_ciego(fh.read())
+        print(json.dumps(r, ensure_ascii=False, indent=1))
+        sys.exit(0 if r["valido"] else 2)
     if a.cmd == "ingest-usage":
         if not a.db or not a.plan or not a.by:
             ap.error("ingest-usage exige --db, fichero.jsonl y"

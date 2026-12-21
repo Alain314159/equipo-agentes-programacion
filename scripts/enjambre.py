@@ -1630,26 +1630,12 @@ def _board_modulo():
 def board(db, *args, env=None):
     # argparse escribe usage en stderr real al fallar: se captura para
     # que el error salga solo por el SystemExit de aqui.
-    # 615: credenciales por entorno, nunca en argv (visible en
-    # /proc si esto pasa a subproceso); sin env se limpian las
-    # heredadas para no autenticar con el token de otro agente.
-    claves = ("ENJAMBRE_AGENT_TOKEN", "ENJAMBRE_BY_TOKEN",
-              "ENJAMBRE_LEASE_TOKEN")
-    previas = {k: os.environ.get(k) for k in claves}
-    try:
-        for k in claves:
-            os.environ.pop(k, None)
-        if env:
-            os.environ.update(env)
-        with contextlib.redirect_stderr(io.StringIO()):
-            salida, codigo = _board_modulo().run_argv(
-                list(args), default_db=db)
-    finally:
-        for k, v in previas.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+    # 615/739: credenciales presentadas por llamada (cred_env),
+    # nunca en argv ni heredadas del entorno del proceso: sin
+    # env, ninguna credencial autentica la llamada.
+    with contextlib.redirect_stderr(io.StringIO()):
+        salida, codigo = _board_modulo().run_argv(
+            list(args), default_db=db, cred_env=dict(env or {}))
     if codigo:
         # Sin volcar args enteros (title/meta pueden ser grandes): basta
         # el comando y la salida de la pizarra, truncada.
@@ -1925,17 +1911,25 @@ def comando_solo_lectura(argv, escribibles=(), red=False,
     for nombre in ("LANG", "TERM", "TZ"):
         if os.environ.get(nombre):
             cmd += ["--setenv", nombre, os.environ[nombre]]
+    # 744: --setenv pone el VALOR en argv de bwrap (visible en
+    # /proc): ningun nombre de secreto entra, ni heredado ni
+    # en env_extra, en cualquier caso (api_token tambien).
+    def _nombre_secreto(nombre):
+        return bool(re.search(
+            r"TOKEN|SECRET|PASSWORD|PASSWD|APIKEY|CREDENTIAL|"
+            r"PRIVATE|BEARER|SESSION|COOKIE|_KEY($|_)|^KEY($|_)",
+            str(nombre), re.IGNORECASE))
     for nombre in heredar_env or ():
         if not isinstance(nombre, str) or not re.match(
                 r"^[A-Za-z_][A-Za-z0-9_]*$", nombre):
             raise SystemExit(f"solo-lectura OS: heredar_env nombre "
                              f"invalido: {nombre!r}")
-        if re.search(r"TOKEN|SECRET|PASSWORD|PASSWD|_KEY|APIKEY",
-                     nombre):
+        if _nombre_secreto(nombre):
             raise SystemExit(
                 f"solo-lectura OS: heredar_env {nombre} parece un "
                 "secreto; el entorno del sandbox va limpio y un "
-                "secreto no se hereda")
+                "secreto no se hereda (ni por argv --setenv, "
+                "visible en /proc)")
         if nombre in os.environ:
             cmd += ["--setenv", nombre, os.environ[nombre]]
     for nombre, valor in (env_extra or {}).items():
@@ -1943,6 +1937,11 @@ def comando_solo_lectura(argv, escribibles=(), red=False,
                 or not isinstance(valor, str) or "\0" in valor:
             raise SystemExit(f"solo-lectura OS: env_extra invalido: "
                              f"{nombre!r}")
+        if _nombre_secreto(nombre):
+            raise SystemExit(
+                f"solo-lectura OS: env_extra {nombre} parece un "
+                "secreto; --setenv lo pondria en argv de bwrap "
+                "(visible en /proc): el sandbox va sin secretos")
         cmd += ["--setenv", nombre, valor]
     for real in lecturas:
         cmd += ["--ro-bind", real, real]
@@ -2532,7 +2531,10 @@ def launch(p, db, out, plan_dir=None):
             "%Y%m%dT%H%M%S")
         dest = (f"{db_abs}.bak-auto-launch-{stamp}-"
                 f"{secrets.token_hex(3)}")
-        board(db_abs, "backup", dest)
+        # 747: backup en pizarra con tokens firma el
+        # coordinador con su credencial (fuera de argv).
+        board(db_abs, "backup", dest, "--by", coord,
+              env={"ENJAMBRE_BY_TOKEN": agent_tokens[coord]})
         backup_info["backup"] = dest
         import glob as _glob
         autos = sorted(_glob.glob(db_abs + ".bak-auto-*"),

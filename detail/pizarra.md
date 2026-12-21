@@ -21,9 +21,8 @@ sigue igual. Rotacion solo lider —un coordinador no-lider no rota
 ni ingiere—: `ENJAMBRE_BY_TOKEN=<token-lider> agent <nombre>
 --role <rol> --rotate-token --by <lider>` (sin esa credencial,
 con hash, falla); auto-rotacion solo lider con su token vigente.
-Manual sin launch: coordinador con `--mint-token` registra a
-cada agente con `--by <lider>` y `ENJAMBRE_BY_TOKEN` en el
-entorno (acuña y entrega una vez, solo para su prompt); sin
+Manual: coordinador con `--mint-token` registra a cada agente
+con `--by <lider>` y `ENJAMBRE_BY_TOKEN` (entrega una vez); sin
 token sale en `next-actions` (`agente-sin-token`). Residual:
 mismo uid lee briefs/db; integridad de proceso, no frontera OS. Re-registro/promocion quedan avisados
 (`warning`); cambiar a otro exige `--by` lider autenticado. El
@@ -39,7 +38,7 @@ entregas; namespaces por problema, tema comun solo para solapes.
 
 | Comando | Cuando |
 |---|---|
-| `init --mode --level [--force-new]` / `close --outcome` | enrutado y cierre; init no pisa run activo/cerrado, tras close no se muta; auditar sin findings: `close --report-coverage '<zonas>'` con el informe (o `meta.coverage`; check `cobertura_o_findings`); re-cierre solo `close --force --reason '<motivo>' --agent <lider>`; no-success con trabajo vivo exige `--agent <lider>` + `--reason` (anonimo solo sin trabajo vivo) |
+| `init --mode --level [--force-new]` / `close --outcome` | enrutado/cierre; init no pisa run activo/cerrado; auditar sin findings: `close --report-coverage '<zonas>'` con el informe (o `meta.coverage`; check `cobertura_o_findings`); re-cierre solo `close --force --reason '<motivo>' --agent <lider>`; no-success con trabajo vivo exige `--agent <lider>` + `--reason` (anonimo solo sin trabajo vivo) |
 | `ENJAMBRE_BY_TOKEN=<token-lider> agent <nombre> --role <rol> [--mint-token\|--token-hash <sha256>\|--rotate-token --by <lider>]` / `agent-status <nombre> planned\|active\|done [--by <lider>]` | registrar y cambiar estado (done = sin entregas nuevas; reactivar recupera backfill); token e identidad arriba |
 | `task/claim/task-status` | montar trabajo y repartir |
 | `publish lider mode-change --meta {from,to,reason}` | reclasificacion registrada; solo lider/coordinador, `from` = modo/nivel vigente, seguridad nunca expres, las puertas con pendientes de los modos visitados siguen evaluandose al cerrar |
@@ -54,13 +53,13 @@ entregas; namespaces por problema, tema comun solo para solapes.
 | `reserve` / `release [--task <id>]` (credencial `ENJAMBRE_LEASE_TOKEN=<lease>` o `--by <lider>` con `ENJAMBRE_BY_TOKEN`, por entorno) | dueno unico por zona; liberar reservas de tarea viva exige fencing: lease vigente de esa tarea o `--by` lider ajeno autenticado; por nombre sin eso se rechaza |
 | `heartbeat <agente> [--token <lease>]` / `reclaim [--by <agente>] [--task <id>]` / `next-actions` | alquiler (15 min): heartbeat sin `--token` de claim con tarea viva no renueva nada y devuelve `ok:false` con warning (exit 0: mira `ok`, no el exit); `reclaim` sin `--task` recupera todas las caducadas, con `--task` solo esa |
 | `snapshot [--findings\|--audit\|--research\|--attempts\|--zones\|--campaign\|--security]` / `watch` / `report` / `cost` | estado por vista, vigilancia, metricas y coste |
-| `backup <ruta> [--force]` / `restore <ruta> --yes` / `integrity` | copia validada (no respalda corrupta; destino existente `--force`, nunca la propia db), restauracion validada antes de tocar destino (`--yes`) e integridad (sale 1 si no ok) |
+| `backup <ruta> [--force] --by <lider>` / `restore <ruta> --yes --by <lider>` / `integrity` | copia/restauracion validadas antes de tocar destino (existente solo `--force`); con tokens exigen lider autenticado (manda el destino; legado como antes) |
 | `publish delivery/approval/approval-request/incident --meta {...}` | desplegar: ver approval estructurada abajo y `detail/modo-desplegar.md` |
 | `publish measurement/attempt --meta {...}` / `parity-result --meta {...}` / `phase0 --meta {...}` | puertas de optimizar/datos, refactorizar y crear: formato exacto en el detail de cada modo |
 | `cost <tarea\|-> --idempotency-key K [--force]` / `close --input-tokens ...` | `cost` = **incremento** (reintento seguro con `--idempotency-key`, unica por run; sin clave, duplicado exacto en 120 s tampoco cuenta, `--force` para gasto legitimo identico); `close --input-tokens` declara el **total**. Autoria: `--agent <dueno>` (con su token), ingesta `--by <lider>` (`ENJAMBRE_BY_TOKEN` si tiene hash) o `ENJAMBRE_LEASE_TOKEN=<lease>` (vale tras done); ajeno o sin `--agent` con dueno se rechaza, no se atribuye en silencio |
 | `ENJAMBRE_BY_TOKEN=<token-lider> enjambre.py --db <db> --by <lider> ingest-usage uso.jsonl` | usage real del runtime (filas {agent,task,provider,model,input,output,session}, idempotente por session); orden real de argumentos, `--by` lider. `task-status done --cost-unknown-reason '<motivo>'`; `report.cost_coverage` + aviso `coste-cobertura-parcial`; Gemini sin `usageMetadata` -> `usage=null`, no se inventa |
-| `serve --socket` / `--socket` / `batch` | muchos agentes sin arranque por comando |
-| `remember` | leccion a memoria del proyecto |
+| `serve --socket` / `--socket` / `batch` | sin arranque por comando; credencial por peticion, no del entorno servidor |
+| `remember` | leccion a memoria; con tokens autor autenticado, ruta ajena solo lider, 0600 |
 | `scripts/board_mcp.py` (MCP stdio) | paridad casi completa con el CLI (`board_<comando>`); excluidos `serve`/`batch`/`watch` (daemon/streaming, no peticion-respuesta) |
 
 **Approval estructurada, nunca prosa.** `approval`/

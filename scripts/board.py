@@ -18,8 +18,10 @@ anterior. La credencial del actor --by viaja en
 ENJAMBRE_BY_TOKEN (o --by-token): los subprocesos MCP/enjambre
 la pasan por entorno, nunca en argv (615). Crear/promover lider
 habiendo lider, acuñar sobre agente legado, rotar token ajeno e
-init --force-new sobre run activo exigen lider autenticado
-(606/607/608): bootstrap de lider solo en pizarra sin tokens
+init --force-new (run activo o cerrado, 743) y backup/restore
+exigen lider autenticado en pizarra con tokens (606/607/608/
+747; remember exige autor autenticado): bootstrap de lider
+solo en pizarra sin tokens
 (legado sin tokens: primer lider libre, despues --by lider).
 Rotacion: agent <nombre> --role <rol> --rotate-token --by
 <lider> con su token; auto-rotacion de lider exige el vigente.
@@ -952,6 +954,95 @@ _ALIAS_PRE = {"ᶏ": "a", "ʌ": "a", "ꮁ": "l", "Ꮁ": "l", "æ": "ae",
               "ѓ": "g", "Ѓ": "g", "ќ": "k", "Ќ": "k",
               "ґ": "g", "Ґ": "g", "ю": "yu", "Ю": "yu",
               "я": "ya", "Я": "ya"}
+# 738: el resto de glifos multiletra sin descomposicion NFKD.
+# Sin expansion un solo glifo sustituia 2-3 letras y el alias
+# ganaba independencia (ѯenia verificaba a ksenia). Lectura
+# fonetica/ortografica de cada ligadura/digrafo/iotificada;
+# lo que siga fuera de tabla lo cierra el comodin variable de
+# _alias_same (un glifo desconocido puede valer varias letras).
+_ALIAS_PRE.update({
+    # cirilico: iotificadas, ksi/psi, ligaduras en-ghe/te-tse/a-ie
+    "\u0465": "ye", "\u0464": "ye", "\u0469": "ya",
+    "\u0468": "ya", "\u046d": "yu", "\u046c": "yu",
+    "\u046f": "ks", "\u046e": "ks", "\u0471": "ps",
+    "\u0470": "ps", "\u04a5": "ng", "\u04a4": "ng",
+    "\u04b5": "ts", "\u04b4": "ts", "\u04d5": "ae",
+    "\u04d4": "ae", "\ua653": "ye", "\ua652": "ye",
+    "\ua657": "ya", "\ua656": "ya", "\ua65d": "ya",
+    "\ua65c": "ya", "\ua65f": "yn", "\ua65e": "yn",
+    # komi: ligaduras con ve (dwe/dzwe/zhwe/cche/dzze/twe/...)
+    "\ua681": "dv", "\ua680": "dv", "\ua683": "dzv",
+    "\ua682": "dzv", "\ua685": "zhv", "\ua684": "zhv",
+    "\ua687": "ch", "\ua686": "ch", "\ua689": "dz",
+    "\ua688": "dz", "\ua68d": "tv", "\ua68c": "tv",
+    "\ua68f": "tsv", "\ua68e": "tsv", "\ua691": "ts",
+    "\ua690": "ts", "\ua693": "ch", "\ua692": "ch",
+    "\ua695": "hv", "\ua694": "hv", "\ua697": "shv",
+    "\ua696": "shv",
+    # latino: vy, digrafos IPA restantes, iotified e, dz/ts
+    "\ua761": "vy", "\ua760": "vy", "\u02a5": "d\u0291",
+    "\u02a9": "f\u014b", "\u02aa": "ls", "\u02ab": "lz",
+    "\u0238": "db", "\u0239": "qp", "\uab61": "ye",
+    "\uab66": "dz", "\uab67": "ts", "\uab50": "ui",
+    "\uab63": "uo", "\uab62": "oe", "\uab40": "oe",
+    "\uab48": "rr", "\uab4a": "rr",
+    # griego kai (kappa+alpha+iota) y armenio/hebreo ligaduras
+    "\u03d7": "kai", "\u03cf": "kai", "\u0587": "ev",
+    "\u05f0": "vv", "\u05f1": "vy", "\u05f2": "yy",
+    # squared/negative-squared multiletra sin NFKD
+    "\U0001f14a": "hv", "\U0001f14b": "mv",
+    "\U0001f14c": "sd", "\U0001f14d": "ss",
+    "\U0001f14e": "ppv", "\U0001f14f": "wc",
+    "\U0001f16c": "cc", "\U0001f18b": "ic",
+    "\U0001f18c": "pa", "\U0001f18d": "sa",
+    "\U0001f18f": "wc", "\U0001f1a6": "hc",
+    "\U0001f1a7": "hdr", "\U0001f1a8": "hires",
+    "\U0001f1a9": "lossless", "\U0001f1aa": "shv",
+    "\U0001f1ab": "uhd", "\U0001f1ac": "vod",
+})
+# 738: letras combinantes (Mn/Me con LETTER en el nombre
+# Unicode). _fold_accents descarta Mn/Me como diacriticos, asi
+# que una letra combinante inicial desaparecia del esqueleto
+# (U+0363+na registraba y verificaba a ana). Se expanden a su
+# letra antes del esqueleto; la combinante desconocida pasa a
+# comodin en _alias_units, nunca se descarta.
+_ALIAS_COMBINING = {
+    "\u0363": "a", "\u0364": "e", "\u0365": "i",
+    "\u0366": "o", "\u0367": "u", "\u0368": "c",
+    "\u0369": "d", "\u036a": "h", "\u036b": "m",
+    "\u036c": "r", "\u036d": "t", "\u036e": "v",
+    "\u036f": "x", "\u1abf": "w", "\u1ac0": "w",
+    "\u1acc": "g", "\u1acd": "r", "\u1ace": "t",
+    "\u1dca": "r", "\u1dd3": "a", "\u1dd4": "ae",
+    "\u1dd5": "ao", "\u1dd6": "av", "\u1dd7": "c",
+    "\u1dd8": "d", "\u1dd9": "d", "\u1dda": "g",
+    "\u1ddb": "g", "\u1ddc": "k", "\u1ddd": "l",
+    "\u1dde": "l", "\u1ddf": "m", "\u1de0": "n",
+    "\u1de1": "n", "\u1de2": "r", "\u1de3": "r",
+    "\u1de4": "s", "\u1de5": "s", "\u1de6": "z",
+    "\u1de7": "a", "\u1de8": "b", "\u1de9": "b",
+    "\u1dea": "e", "\u1deb": "f", "\u1dec": "l",
+    "\u1ded": "o", "\u1dee": "p", "\u1def": "sh",
+    "\u1df0": "u", "\u1df1": "w", "\u1df2": "a",
+    "\u1df3": "o", "\u1df4": "u",
+    # cirilicas combinantes por lectura fonetica
+    "\u2de0": "b", "\u2de1": "v", "\u2de2": "g",
+    "\u2de3": "d", "\u2de4": "zh", "\u2de5": "z",
+    "\u2de6": "k", "\u2de7": "l", "\u2de8": "m",
+    "\u2de9": "n", "\u2dea": "o", "\u2deb": "p",
+    "\u2dec": "r", "\u2ded": "s", "\u2dee": "t",
+    "\u2def": "h", "\u2df0": "ts", "\u2df1": "ch",
+    "\u2df2": "sh", "\u2df3": "shch", "\u2df4": "f",
+    "\u2df5": "st", "\u2df6": "a", "\u2df7": "e",
+    "\u2df8": "g", "\u2df9": "u", "\u2dfa": "e",
+    "\u2dfb": "yu", "\u2dfc": "ya", "\u2dfd": "a",
+    "\u2dfe": "u", "\u2dff": "yu", "\ua674": "e",
+    "\ua675": "i", "\ua676": "i", "\ua677": "u",
+    "\ua678": "", "\ua679": "y", "\ua67a": "",
+    "\ua67b": "o", "\ua69e": "f", "\ua69f": "ye",
+    "\U0001e08f": "i",
+}
+_ALIAS_WILDCARD = frozenset("abcdefghijklmnopqrstuvwxyz\u00f1")
 # Leet ambiguo por clases: 3 puede ser e o i (l3der y lid3r son
 # lider), 1 es i/l, 6 es b/g, 9 es g/q. La i/l literal tambien
 # es una clase (Iider = lider); la e literal no se pliega con
@@ -981,7 +1072,22 @@ def _alias_units(name):
     digrafos rn/vv/cl no se fusionan aqui: son ambiguos
     (rn=m o r+n, cl=d o c+l en alicla) y los resuelve el DP de
     _alias_same."""
-    raw = "".join(_ALIAS_PRE.get(c, c) for c in str(name or ""))
+    # 738: pre-expansion antes del esqueleto (que descarta
+    # Mn/Me): glifos multiletra a su lectura y letras
+    # combinantes a su letra; combinante-letra desconocida a
+    # comodin (¤, simbolo sin lectura) en vez de desaparecer.
+    partes = []
+    for c in str(name or ""):
+        if c in _ALIAS_PRE:
+            partes.append(_ALIAS_PRE[c])
+        elif c in _ALIAS_COMBINING:
+            partes.append(_ALIAS_COMBINING[c])
+        elif unicodedata.category(c) in ("Mn", "Me") \
+                and "LETTER" in unicodedata.name(c, ""):
+            partes.append("\u00a4")
+        else:
+            partes.append(c)
+    raw = "".join(partes)
     t = _skeleton(raw, keep_enye=True)
     chars = []
     for c in t:
@@ -1020,22 +1126,21 @@ def _alias_units(name):
             # (¤, ™, ⌘, ¡, ¿, «...): comodin, no separador:
             # sustituir una letra por el glifo no acorta el
             # esqueleto ni da independencia (493/610).
-            tokens.append(frozenset(
-                "abcdefghijklmnopqrstuvwxyzñ"))
+            tokens.append(_ALIAS_WILDCARD)
         elif c in "il":
             tokens.append(frozenset("il"))
         elif not c.isascii() and c != "ñ" \
                 and unicodedata.category(c).startswith("L"):
-            # Fail-closed (z41 F2): letra de un script fuera de la
-            # tabla de confundeables = comodin anti-alias. No se
-            # afirma que se lea como una letra concreta; se niega
-            # la independencia frente a un nombre de igual
-            # longitud de esqueleto (y el rol lider si casa con
-            # lider/coordinador). Coste declarado: un nombre en
-            # CJK/otro script no verifica a un autor latino de la
-            # misma longitud; registrarse y actuar si puede.
-            tokens.append(frozenset(
-                "abcdefghijklmnopqrstuvwxyzñ"))
+            # Fail-closed (z41 F2 + 738): letra de un script
+            # fuera de la tabla = comodin anti-alias, y en el
+            # DP puede valer 1-4 letras (digrafo/ligadura/
+            # silaba sin expandir: no se afirma su lectura, se
+            # niega la independencia si puede alinearse; el
+            # rol lider tampoco casa). Coste declarado: un
+            # nombre en CJK/otro script no verifica a un autor
+            # latino alineable; registrarse y actuar si puede,
+            # y la excepcion independence (500) lo exime.
+            tokens.append(_ALIAS_WILDCARD)
         else:
             tokens.append(frozenset(c))
     return chars, tokens
@@ -1051,14 +1156,17 @@ _ALIAS_DIGRAPHS = {("r", "n"): "m", ("v", "v"): "w",
 def _alias_same(a, b):
     """Mismo esqueleto confundeable (anti-alias, fail-closed):
     alineacion DP donde cada lado puede consumir un digrafo
-    rn/vv/cl como una letra o letra a letra (clara=dara y
-    alicla=alicia a la vez)."""
-    # Pre-cota por conteo alnum crudo: ni NFKD expande un alnum
-    # mas de ~3x, asi que ratio >4 no puede alinearse; evita
-    # esqueletizar un nombre legado de 100k contra 'lider'.
-    na = sum(1 for c in str(a or "") if c.isalnum())
-    nb = sum(1 for c in str(b or "") if c.isalnum())
-    if na > 4 * nb + 4 or nb > 4 * na + 4:
+    rn/vv/cl/uu como una letra o letra a letra (clara=dara y
+    alicla=alicia a la vez), y un comodin (glifo sin lectura
+    conocida, 738) puede valer 1-4 letras del otro lado: un
+    digrafo/ligadura/silaba sin expandir no acorta el
+    esqueleto ni gana independencia."""
+    # Pre-cota por longitud cruda: la expansion maxima de un
+    # glifo es ~8 letras (squared lossless); ratio mayor no
+    # puede alinearse y evita esqueletizar un nombre legado de
+    # 100k contra 'lider'.
+    la, lb = len(str(a or "")), len(str(b or ""))
+    if la > 8 * lb + 8 or lb > 8 * la + 8:
         return False
     ca, ta = _alias_units(a)
     cb, tb = _alias_units(b)
@@ -1066,10 +1174,8 @@ def _alias_same(a, b):
         return False
     # Cotas anti-DoS (z09 F2): el registro capa nombre/rol a 64,
     # pero una pizarra legada envenenada no debe colgar publish/
-    # verdict. Un digrafo consume como mucho 2 tokens por 1: con
-    # ratio >2 no hay alineacion posible (is_lead de un nombre de
-    # 100k contra 'lider' sale en O(n), no O(n*m)).
-    if len(ta) > 2 * len(tb) or len(tb) > 2 * len(ta):
+    # verdict. Cada token consume como mucho 4 del otro lado.
+    if len(ta) > 4 * len(tb) or len(tb) > 4 * len(ta):
         return False
     if ta == tb:
         return True
@@ -1085,30 +1191,39 @@ def _alias_same(a, b):
                 return frozenset(letter)
         return None
 
-    # DP por filas (i, i+1, i+2): toda transicion avanza i.
-    rows = [[False] * (len(tb) + 1) for _ in range(3)]
-    rows[0][0] = True
+    # DP completa (nombres <=64 al registrar; legado <=256):
+    # transiciones 1-1, digrafo 2-1/1-2/2-2 y comodin 1-k/k-1
+    # con k<=4 (solo sobre tokens con letra: un comodin no se
+    # lee como numeracion).
+    dp = [[False] * (len(tb) + 1) for _ in range(len(ta) + 1)]
+    dp[0][0] = True
     for i in range(len(ta) + 1):
-        cur, nxt, nxt2 = rows[i % 3], rows[(i + 1) % 3], \
-            rows[(i + 2) % 3]
         da = digraph(ca, i)
         for j in range(len(tb) + 1):
-            if not cur[j]:
+            if not dp[i][j]:
                 continue
             db = digraph(cb, j)
             if i < len(ta) and j < len(tb) and ta[i] & tb[j]:
-                nxt[j + 1] = True
+                dp[i + 1][j + 1] = True
             if da and j < len(tb) and da & tb[j]:
-                nxt2[j + 1] = True
+                dp[i + 2][j + 1] = True
             if db and i < len(ta) and db & ta[i]:
-                nxt[j + 2] = True
+                dp[i + 1][j + 2] = True
             if da and db and da & db:
-                nxt2[j + 2] = True
-        if i == len(ta):
-            return cur[len(tb)]
-        rows[i % 3] = [False] * (len(tb) + 1)
-    return False
-
+                dp[i + 2][j + 2] = True
+            if i < len(ta) and ta[i] == _ALIAS_WILDCARD:
+                for k in range(2, 5):
+                    if j + k <= len(tb) and all(
+                            tb[j + m] & _ALIAS_WILDCARD
+                            for m in range(k)):
+                        dp[i + 1][j + k] = True
+            if j < len(tb) and tb[j] == _ALIAS_WILDCARD:
+                for k in range(2, 5):
+                    if i + k <= len(ta) and all(
+                            ta[i + m] & _ALIAS_WILDCARD
+                            for m in range(k)):
+                        dp[i + k][j + 1] = True
+    return dp[len(ta)][len(tb)]
 
 def _independence_same(a, b):
     """No independiente: mismo esqueleto, o mismo tallo con
@@ -4040,6 +4155,23 @@ def connect(path, allow_create=False, read_only=False,
 
 _OUT_TLS = threading.local()
 
+# 739: credenciales de la peticion en curso (batch/serve/
+# enjambre en proceso). Sin contexto manda el entorno del
+# proceso (CLI de un solo comando: quien lo lanza presenta su
+# credencial exportada); con contexto (dict, aunque sea vacio)
+# SOLO valen las credenciales presentadas en esa peticion: el
+# entorno del proceso servidor/batch no autentica a nadie.
+_CRED_TLS = threading.local()
+_CRED_KEYS = ("ENJAMBRE_AGENT_TOKEN", "ENJAMBRE_BY_TOKEN",
+              "ENJAMBRE_LEASE_TOKEN")
+
+
+def _cred_env_value(nombre):
+    ctx = getattr(_CRED_TLS, "env", None)
+    if ctx is not None:
+        return ctx.get(nombre)
+    return os.environ.get(nombre)
+
 
 def _emit(text=""):
     stream = getattr(_OUT_TLS, "stream", None)
@@ -4299,7 +4431,7 @@ def _check_agent_token(db, name, token=None,
     row = find_agent(db, name) if name else None
     if not row or "token_hash" not in row.keys() or not row["token_hash"]:
         return row
-    provided = token or os.environ.get(env) or ""
+    provided = token or _cred_env_value(env) or ""
     if not provided or not secrets.compare_digest(
             _hash_agent_token(provided), row["token_hash"]):
         flag = "--by-token" if env == "ENJAMBRE_BY_TOKEN" \
@@ -4366,6 +4498,63 @@ def _require_authenticated_leader(db, by, by_token, what,
             f" {row['name']} --role {row['role']} --mint-token"
             f" --by {row['name']} y reintenta con su token")
     _check_by_token(db, row["name"], by_token)
+    return row
+
+
+def _roster_dicts(conn):
+    """Agentes de una conexion cualquiera (destino/origen de
+    restore, tambien legado sin columna token_hash) como dicts."""
+    try:
+        rows = conn.execute("SELECT * FROM agents").fetchall()
+    except Exception:
+        return []
+    out_rows = []
+    for r in rows:
+        try:
+            d = dict(r)
+        except Exception:
+            continue
+        d.setdefault("token_hash", None)
+        out_rows.append(d)
+    return out_rows
+
+
+def _require_leader_en_roster(agentes, by, by_token, what):
+    """747: backup/restore en pizarra con tokens exige lider
+    autenticado de ESE roster (el destino manda si tiene
+    tokens; si no, el origen). Legado sin tokens: sin puerta,
+    como el resto del modelo. Nombrar al lider no basta."""
+    if not any(r.get("token_hash") for r in agentes):
+        return None
+    if not by:
+        raise SystemExit(
+            f"{what} en pizarra con tokens exige --by <lider> "
+            "autenticado (su token en ENJAMBRE_BY_TOKEN o "
+            "--by-token): sin credencial no se copia ni se "
+            "reemplaza la pizarra (la rotacion/revocacion de "
+            "tokens quedaria anulable restaurando un backup)")
+    row = next((r for r in agentes
+                if norm_agent(r.get("name")) == norm_agent(by)),
+               None)
+    if row is None or not is_lead(row) \
+            or row.get("status") == "planned":
+        raise SystemExit(
+            f"{what} solo lo firma lider/coordinador "
+            f"autenticado: {by!r} no lidera en esta pizarra")
+    if not row.get("token_hash"):
+        raise SystemExit(
+            f"{what}: el lider {row['name']} no tiene token en "
+            "una pizarra con tokens; acuña primero su token "
+            f"(agent {row['name']} --role {row.get('role')} "
+            "--mint-token --by el mismo) y reintenta")
+    provided = by_token or _cred_env_value("ENJAMBRE_BY_TOKEN") \
+        or _cred_env_value("ENJAMBRE_AGENT_TOKEN") or ""
+    if not provided or not secrets.compare_digest(
+            _hash_agent_token(provided), row["token_hash"]):
+        raise SystemExit(
+            f"token de agente ausente/invalido para "
+            f"{row['name']}: exporta ENJAMBRE_BY_TOKEN desde "
+            "tu brief (o pasa --by-token)")
     return row
 
 
@@ -5229,58 +5418,140 @@ def _piggyback_heartbeat(db, agent, run_id):
 _ESCANER_PUBLISH = None
 
 
-def _check_publish_sin_secretos(db, campos):
-    """614: la pizarra es memoria compartida; un secreto pegado
-    en summary/detail/evidence (o meta) se filtra a todos los
-    suscriptores y al snapshot. Escaner completo de
-    scripts/_escaner.py (fuente unica), importado perezoso solo
-    al publicar: medido ~0,13 s de import una vez por proceso
-    y ~10 ms de escaneo por campo tipico, asumible en publish
-    y sin coste para el resto de comandos. Ademas, un candidato
-    64hex cuyo sha256 casa con agents.token_hash es el token
-    de un agente aunque vaya pelado (forma de SHA-256). El
-    rechazo nunca imprime el valor."""
-    global _ESCANER_PUBLISH
-    if _ESCANER_PUBLISH is None:
-        try:
-            import _escaner as _mod
-        except ImportError:  # board cargado por ruta sin scripts/
-            import importlib.util as _ilu
-            _spec = _ilu.spec_from_file_location(
-                "_escaner",
-                os.path.join(os.path.dirname(
-                    os.path.abspath(__file__)), "_escaner.py"))
-            _mod = _ilu.module_from_spec(_spec)
-            sys.modules.setdefault("_escaner", _mod)
-            _spec.loader.exec_module(_mod)
-        _ESCANER_PUBLISH = _mod
-    for campo, valor in campos:
-        if not valor:
-            continue
-        hallazgos = _ESCANER_PUBLISH.scan_secrets(valor)
-        if not hallazgos:
-            candidatos = re.findall(
-                r"(?<![0-9A-Za-z])[0-9a-fA-F]{64}"
-                r"(?![0-9A-Za-z])", valor)
-            if candidatos:
-                hashes = {fila[0] for fila in db.execute(
-                    "SELECT token_hash FROM agents "
-                    "WHERE token_hash IS NOT NULL")}
-                if any(hashlib.sha256(
-                        c.encode()).hexdigest() in hashes
-                        for c in candidatos):
-                    hallazgos = [{"tipo": "token-agente",
-                                  "linea": 1}]
-        if hallazgos:
-            detalle = ", ".join(
-                f"{h['tipo']} (linea {h['linea']})"
-                for h in hallazgos[:5])
-            raise SystemExit(
-                f"publish rechazado: posible secreto/PII en "
-                f"{campo}: {detalle}. Redacta el valor "
-                f"(sustituyelo por REDACTED) y reintenta; "
-                f"el valor no se ha publicado ni se imprime")
+def _meta_textos(obj, ruta="meta"):
+    """(campo, texto, generico) de un meta recursivo: claves y
+    valores texto con escaneo generico (748: la clave tambien
+    se publica en snapshot); numeros solo contra token de
+    agente (un numero no es prosa con secreto asignado)."""
+    out = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            out.append((f"{ruta} (clave)", str(k), True))
+            out.extend(_meta_textos(v, f"{ruta}.{k}"))
+    elif isinstance(obj, (list, tuple)):
+        for i, v in enumerate(obj):
+            out.extend(_meta_textos(v, f"{ruta}[{i}]"))
+    elif isinstance(obj, str):
+        out.append((ruta, obj, True))
+    elif isinstance(obj, (int, float)) \
+            and not isinstance(obj, bool):
+        out.append((ruta, repr(obj), False))
+    return out
 
+
+def _flujo_hex(texto):
+    """Solo digitos hex en minuscula: el token pegado a letras
+    (x<token>y), partido por espacios/guiones/comillas o
+    repartido entre campos queda contiguo en el flujo (748)."""
+    return re.sub(r"[^0-9a-f]", "", str(texto or "").lower())
+
+
+def _contiene_credencial(hashes, leases, texto):
+    flujo = _flujo_hex(texto)
+    if leases and any(lease in flujo for lease in leases):
+        return "lease-token"
+    if hashes and len(flujo) >= 64:
+        for i in range(len(flujo) - 63):
+            if hashlib.sha256(
+                    flujo[i:i + 64].encode()).hexdigest() in hashes:
+                return "token-agente"
+    return None
+
+
+def _check_sin_secretos(db, campos, contexto="publish"):
+    """614+748: la pizarra es memoria compartida; un secreto
+    pegado en CUALQUIER campo de escritura (publish, verdict,
+    task, agent, ack, close, remember, init, cost...) se filtra
+    a suscriptores y snapshot. Escaner completo de
+    scripts/_escaner.py (fuente unica), importado perezoso.
+    Ademas el token de un agente (sha256 casa con token_hash)
+    y el lease_token vigente se rechazan aunque vayan pelados,
+    pegados a letras o partidos entre campos: el flujo hex de
+    todos los campos se busca entero. campos: (campo, valor)
+    con escaneo generico o (campo, valor, False) solo-token
+    (rutas/ids). El rechazo nunca imprime el valor."""
+    global _ESCANER_PUBLISH
+    norm = []
+    for item in campos:
+        campo, valor = item[0], item[1]
+        generico = item[2] if len(item) > 2 else True
+        if valor is None:
+            continue
+        valor = str(valor)
+        if valor:
+            norm.append((campo, valor, generico))
+    if not norm:
+        return
+    if any(g for _c, _v, g in norm):
+        if _ESCANER_PUBLISH is None:
+            try:
+                import _escaner as _mod
+            except ImportError:  # board cargado por ruta
+                import importlib.util as _ilu
+                _spec = _ilu.spec_from_file_location(
+                    "_escaner",
+                    os.path.join(os.path.dirname(
+                        os.path.abspath(__file__)), "_escaner.py"))
+                _mod = _ilu.module_from_spec(_spec)
+                sys.modules.setdefault("_escaner", _mod)
+                _spec.loader.exec_module(_mod)
+            _ESCANER_PUBLISH = _mod
+        for campo, valor, generico in norm:
+            if not generico:
+                continue
+            hallazgos = _ESCANER_PUBLISH.scan_secrets(valor)
+            if hallazgos:
+                detalle = ", ".join(
+                    f"{h['tipo']} (linea {h['linea']})"
+                    for h in hallazgos[:5])
+                raise SystemExit(
+                    f"{contexto} rechazado: posible secreto/PII "
+                    f"en {campo}: {detalle}. Redacta el valor "
+                    "(sustituyelo por REDACTED) y reintenta; "
+                    "el valor no se ha guardado ni se imprime")
+    # Credenciales propias: hashes de agentes + leases vivos.
+    try:
+        hashes = {fila[0] for fila in db.execute(
+            "SELECT token_hash FROM agents "
+            "WHERE token_hash IS NOT NULL AND token_hash<>''")}
+    except Exception:
+        hashes = set()
+    try:
+        leases = {str(fila[0]).lower() for fila in db.execute(
+            "SELECT lease_token FROM tasks "
+            "WHERE lease_token IS NOT NULL AND lease_token<>''")}
+    except Exception:
+        leases = set()
+    if not hashes and not leases:
+        return
+    for campo, valor, _g in norm:
+        tipo = _contiene_credencial(hashes, leases, valor)
+        if tipo:
+            raise SystemExit(
+                f"{contexto} rechazado: posible secreto/PII en "
+                f"{campo}: {tipo} (linea 1). Redacta el valor "
+                "(sustituyelo por REDACTED) y reintenta; "
+                "el valor no se ha guardado ni se imprime")
+    if len(norm) > 1:
+        # Partido entre campos/valores de meta: las claves de
+        # meta no forman parte del valor repartido (si entraran
+        # en el flujo, una clave hex entre las dos mitades lo
+        # rompia); la clave misma ya se comprobo por campo.
+        tipo = _contiene_credencial(
+            hashes, leases, "".join(
+                v for c, v, _g in norm
+                if not c.endswith("(clave)")))
+        if tipo:
+            raise SystemExit(
+                f"{contexto} rechazado: posible secreto/PII en "
+                f"el conjunto de campos: {tipo} (linea 1). "
+                "Redacta el valor (sustituyelo por REDACTED) y "
+                "reintenta; el valor no se ha guardado ni se "
+                "imprime")
+
+
+def _check_publish_sin_secretos(db, campos):
+    _check_sin_secretos(db, campos, "publish")
 
 def publish(db, author, type_, summary, severity="info",
             confidence="suspected", detail="", evidence="", topics=None,
@@ -5326,22 +5597,19 @@ def publish(db, author, type_, summary, severity="info",
     _check_clean(summary, "summary")
     _check_clean(detail or "", "detail")
     _check_clean(evidence or "", "evidence")
-    _meta_textos = []
-
-    def _recoger_meta(obj, ruta="meta"):
-        if isinstance(obj, str):
-            _meta_textos.append((ruta, obj))
-        elif isinstance(obj, dict):
-            for _k, _v in obj.items():
-                _recoger_meta(_v, f"{ruta}.{_k}")
-        elif isinstance(obj, (list, tuple)):
-            for _i, _v in enumerate(obj):
-                _recoger_meta(_v, f"{ruta}[{_i}]")
-
-    _recoger_meta(meta or {})
-    _check_publish_sin_secretos(
+    # 748: todos los campos que acaban en la pizarra/snapshot,
+    # no solo summary/detail/evidence/meta-valores: topics,
+    # files, namespace, destinatarios y claves de meta tambien.
+    _check_sin_secretos(
         db, [("summary", summary), ("detail", detail or ""),
-             ("evidence", evidence or "")] + _meta_textos)
+             ("evidence", evidence or ""),
+             ("namespace", namespace or ""),
+             ("task", task_id or "", False),
+             ("author", author, False)]
+        + [("topics", t) for t in (topics or [])]
+        + [("files", f) for f in (files or [])]
+        + [("to", r, False) for r in (recipients or [])]
+        + _meta_textos(meta or {}), "publish")
     if len(topics or []) > MAX_TOPICS_FILES or \
             len(files or []) > MAX_TOPICS_FILES:
         raise SystemExit(
@@ -5810,6 +6078,15 @@ def cmd_init(db, a):
         raise SystemExit(
             "init exige --objective real (no vacio ni placeholder"
             " tipo TODO)")
+    # 748: objetivo/aceptacion/repo/memoria salen en snapshot.
+    _check_sin_secretos(
+        db, [("objective", a.objective),
+             ("acceptance", a.acceptance or ""),
+             ("repo", a.repo or "", False),
+             ("memory", a.memory or "", False),
+             ("reason", getattr(a, "reason", "") or ""),
+             ("agent", getattr(a, "agent", None) or "", False)],
+        "init")
     with write_txn(db):
         existing = current_run(db)
         if existing and not a.force_new:
@@ -5846,27 +6123,34 @@ def cmd_init(db, a):
         history = []
         state_version = 0
         force_agent = None
-        if existing and not existing["finished_at"]:
-            # Force-new sobre run ACTIVO no es escape anonimo:
-            # lider (activo o done) + reason real, registrados.
-            # Sin agentes registrados aun no hay a quien exigir.
-            hay_agentes = db.execute(
-                "SELECT 1 FROM agents LIMIT 1").fetchone()
-            if hay_agentes:
+        if existing:
+            # 608+743: force-new sobre run activo O cerrado no
+            # es escape anonimo: reactivar el roster y secuestrar
+            # el objetivo tras un close firmado exigia la misma
+            # firma que abandonar un run vivo. Lider (activo o
+            # done) + reason real; sin lider registrado firma un
+            # agente registrado (no se bloquea la recuperacion
+            # de una pizarra sin lider). Sin agentes aun no hay
+            # a quien exigir.
+            agentes = db.execute("SELECT * FROM agents").fetchall()
+            if agentes:
+                estado = ("cerrado" if existing["finished_at"]
+                          else "activo")
                 agent_name = getattr(a, "agent", None)
                 reason = (getattr(a, "reason", "") or "").strip()
                 if not agent_name or not _clean_text(reason, 3):
                     raise SystemExit(
-                        "init --force-new sobre run activo exige"
+                        f"init --force-new sobre run {estado} exige"
                         " --agent <lider> y --reason real (no se"
-                        " abandona un run vivo anonimamente); o"
-                        " cierra primero con close")
+                        " reemplaza un run anonimamente)")
                 row = require_agent(db, agent_name, "agente")
-                if not is_lead(row) or row["status"] == "planned":
+                hay_lider = any(is_lead(r) for r in agentes)
+                if row["status"] == "planned" or (
+                        hay_lider and not is_lead(row)):
                     raise SystemExit(
-                        "init --force-new sobre run activo solo lo"
-                        f" firma lider/coordinador: {row['name']}"
-                        f" rol {row['role']!r} estado"
+                        f"init --force-new sobre run {estado} solo"
+                        " lo firma lider/coordinador: "
+                        f"{row['name']} rol {row['role']!r} estado"
                         f" {row['status']}")
                 # 608: nombrar al lider no basta en pizarra con
                 # tokens; exige su credencial (--agent-token o
@@ -5876,9 +6160,9 @@ def cmd_init(db, a):
                     if not ("token_hash" in row.keys()
                             and row["token_hash"]):
                         raise SystemExit(
-                            "init --force-new sobre run activo con"
-                            f" tokens: el lider {row['name']} no"
-                            " tiene token; acuña primero su token"
+                            f"init --force-new sobre run {estado}"
+                            f" con tokens: {row['name']} no tiene"
+                            " token; acuña primero su token"
                             " (agent --mint-token --by el mismo)"
                             " y reintenta con su credencial")
                     _check_agent_token(
@@ -6970,6 +7254,15 @@ def cmd_close(db, a):
             "--cost-usd diminuto se redondearia a 0.0: pasa un coste"
             " real (>=0.000001) o --cost-unknown-reason")
     agent = getattr(a, "agent", None)
+    # 748: reason/informe/cobertura acaban en snapshot/report.
+    _check_sin_secretos(
+        db, [("reason", a.reason or ""),
+             ("report-resultado", rep[0]),
+             ("report-evidencia", rep[1]),
+             ("report-pendiente", rep[2]),
+             ("report-coverage", report_coverage),
+             ("cost-unknown-reason", cost_reason),
+             ("provider", provider)], "close")
     with write_txn(db):
         run = require_run(db)
         if not run["mode"]:
@@ -7293,10 +7586,30 @@ def cmd_remember(db, a):
     require_open_run(db, "remember")
     run = current_run(db)
     author = None
+    # 747: en pizarra con tokens remember exige autor
+    # autenticado (sin --by era escritura anonima a un fichero
+    # arbitrario via MCP); legado sin tokens como antes.
+    if _board_has_tokens(db) and not getattr(a, "by", None):
+        raise SystemExit(
+            "remember en pizarra con tokens exige --by <agente> "
+            "autenticado (su token en ENJAMBRE_AGENT_TOKEN o "
+            "--agent-token)")
     if getattr(a, "by", None):
-        author = require_active_agent(db, a.by, "autor remember")["name"]
+        _row = require_active_agent(db, a.by, "autor remember")
+        author = _row["name"]
         _check_agent_token(db, author,
                            getattr(a, "agent_token", None))
+        # Ruta fuera de la memoria del run (sin memory_path):
+        # solo lider; un agente autenticado anota en la memoria
+        # del run, no appende a cualquier fichero.
+        if _board_has_tokens(db) and not (
+                run and run["memory_path"]) \
+                and not is_lead(_row):
+            raise SystemExit(
+                "remember --path sin memory_path del run solo "
+                "lo firma lider/coordinador autenticado; el "
+                "resto anota en la memoria del run "
+                "(init --memory)")
     run_path = run["memory_path"] if run else None
     path = a.path or run_path
     if not path:
@@ -7318,6 +7631,11 @@ def cmd_remember(db, a):
         raise SystemExit(
             f"remember max {MAX_REMEMBER_CHARS} caracteres por entrada")
     _check_clean(text, "remember")
+    # 748: el texto de memoria se comparte igual que publish.
+    _check_sin_secretos(db, [("remember", text),
+                             ("path", path, False),
+                             ("by", author or "", False)],
+                        "remember")
     path = os.path.expanduser(path)
     parent = os.path.dirname(os.path.abspath(path))
     if not os.path.isdir(parent):
@@ -7327,13 +7645,17 @@ def cmd_remember(db, a):
             + (f" ({author})" if author else "") + f" {text}\n")
     try:
         fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT
-                     | getattr(os, "O_NOFOLLOW", 0), 0o644)
+                     | getattr(os, "O_NOFOLLOW", 0), 0o600)
     except OSError as e:
         raise SystemExit(f"remember no puede escribir en {path}: {e}")
     try:
         st = os.fstat(fd)
         if not _stat.S_ISREG(st.st_mode):
             raise SystemExit(f"remember --path no es fichero regular: {path}")
+        # 747: la memoria nace/queda 0600 (antes 0660/0640 segun
+        # umask: legible por grupo con lo anotado por agentes).
+        with contextlib.suppress(OSError):
+            os.fchmod(fd, 0o600)
         if st.st_size + len(line.encode()) > MAX_MEMORY_BYTES:
             raise SystemExit(
                 f"memoria llena: max {MAX_MEMORY_BYTES} bytes; "
@@ -7497,6 +7819,16 @@ def cmd_agent(db, a):
             f"suscripciones por agente max {MAX_AGENT_SUBS}")
     validate_patterns(norm_topics(csv(a.topics)), "topic")
     validate_patterns(norm_files(csv(a.files)), "file")
+    # 748: nombre/rol/suscripciones salen en snapshot; un
+    # nombre igual al token de un agente (64hex que casa con
+    # su hash) se rechaza como credencial disfrazada de
+    # etiqueta. Un 64hex que no casa con ningun token sigue
+    # siendo un nombre legitimo (cota de longitud).
+    _check_sin_secretos(
+        db, [("name", a.name, False), ("role", a.role)]
+        + [("topics", t) for t in norm_topics(csv(a.topics))]
+        + [("files", f) for f in norm_files(csv(a.files))],
+        "agent")
     warnings = []
     minted = None
     token_hash = (getattr(a, "token_hash", None) or "").strip() or None
@@ -7885,6 +8217,16 @@ def cmd_task(db, a):
     if getattr(a, "by", None):
         _by = require_active_agent(db, a.by, "agente")["name"]
         _check_agent_token(db, _by, getattr(a, "agent_token", None))
+    # 748: titulo/detail/meta/files de la tarea son memoria
+    # compartida (snapshot); mismo escaneo que publish.
+    _check_sin_secretos(
+        db, [("id", a.id, False), ("title", a.title),
+             ("detail", a.detail or ""),
+             ("namespace", getattr(a, "namespace", None) or ""),
+             ("parent", a.parent or "", False)]
+        + [("depends", d, False) for d in depends]
+        + [("files", f) for f in files]
+        + _meta_textos(meta), "task")
     with write_txn(db):
         existing = db.execute("SELECT * FROM tasks WHERE id=?",
                               (a.id,)).fetchone()
@@ -8446,6 +8788,13 @@ def cmd_task_status(db, a):
     run = require_open_run(db, "task-status")
     if a.status not in TASK_STATUSES:
         raise SystemExit(f"estado invalido: {a.status}")
+    # 748: evidence/result/coste-desconocido quedan en la tarea.
+    _check_sin_secretos(
+        db, [("evidence", getattr(a, "evidence", "") or ""),
+             ("result", getattr(a, "result", "") or ""),
+             ("cost-unknown-reason",
+              getattr(a, "cost_unknown_reason", "") or "")],
+        "task-status")
     with write_txn(db):
         run_now = require_open_run(db, "task-status")
         if run_now["run_id"] != run["run_id"]:
@@ -8620,6 +8969,11 @@ def apply_verdict(db, seq, by, status, final_severity, reason,
     by_row = require_active_agent(db, by, "verificador")
     by = by_row["name"]
     _check_agent_token(db, by, agent_token)
+    # 748: reason/evidence del verdict acaban en meta/snapshot
+    # igual que un publish; mismo escaneo.
+    _check_sin_secretos(db, [("reason", reason),
+                             ("evidence", evidence or "")],
+                        "verdict")
     with write_txn(db):
         # TOCTOU: identidad/run se revalidan dentro del lock; la
         # fila leida antes puede haber sido degradada/desactivada
@@ -9051,6 +9405,11 @@ def cmd_reserve(db, a):
         raise SystemExit(
             f"reserve con demasiados patrones: {len(patterns)}"
             f" (max {MAX_RESERVE_PATTERNS} por llamada)")
+    # 748: los patrones de reserva salen en snapshot.
+    _check_sin_secretos(
+        db, [("agent", a.agent, False),
+             ("task", getattr(a, "task", None) or "", False)]
+        + [("files", f) for f in patterns], "reserve")
     ttl = a.ttl_min if a.ttl_min is not None else RESERVATION_TTL_MINUTES
     if not _finite_number(ttl) or ttl < 1 or ttl > 24 * 60:
         raise SystemExit(
@@ -11064,6 +11423,14 @@ def cmd_cost(db, a):
             f" {MAX_COST_WORD_CHARS} caracteres, sin prefijo '__'"
             " (reservado a la pizarra)")
     force = bool(getattr(a, "force", False))
+    # 748: provider/model/phase/clave quedan en report.
+    _check_sin_secretos(
+        db, [("provider", provider), ("model", model or ""),
+             ("phase", phase_norm or ""),
+             ("idempotency-key", key or ""),
+             ("agent", getattr(a, "agent", "") or "", False),
+             ("by", getattr(a, "by", None) or "", False),
+             ("task", a.task, False)], "cost")
     task_id = None if a.task in ("-", "none") else a.task
     duplicate = False
     warning = None
@@ -11856,6 +12223,16 @@ def _backup_to(db, dest, force=False):
 
 
 def cmd_backup(db, a):
+    # 747: copiar la pizarra (hashes/leases incluidos) y mas
+    # con --force sobre un fichero arbitrario exige lider
+    # autenticado en pizarra con tokens; legado como antes.
+    _check_sin_secretos(db, [("path", a.path, False),
+                             ("by", getattr(a, "by", None) or "",
+                              False)], "backup")
+    _require_leader_en_roster(
+        _roster_dicts(db), getattr(a, "by", None),
+        getattr(a, "by_token", None)
+        or getattr(a, "agent_token", None), "backup")
     out(_backup_to(db, a.path, a.force))
 
 
@@ -12086,6 +12463,36 @@ def cmd_restore(db, a):
                     raise SystemExit(
                         "backup sin fila run pero con datos: no se"
                         " restaura huerfanando el run borrado")
+                # 747: puerta de identidad sobre el roster que
+                # manda (destino con tokens > origen con
+                # tokens), comprobada sobre las conexiones ya
+                # abiertas que se van a instalar: restaurar un
+                # backup viejo no revive tokens rotados sin
+                # firma del lider vigente, y una pizarra
+                # artesanal con lider auto-acuñado no pisa una
+                # pizarra con tokens.
+                _src_roster = _roster_dicts(sdb)
+                _dst_roster = (_roster_dicts(info["probe"])
+                               if info["probe"] is not None
+                               else [])
+                _manda = (_dst_roster if any(
+                    r.get("token_hash") for r in _dst_roster)
+                    else _src_roster)
+                _require_leader_en_roster(
+                    _manda, getattr(a, "by", None),
+                    getattr(a, "by_token", None)
+                    or getattr(a, "agent_token", None),
+                    "restore")
+                _hashes = {r["token_hash"] for r in
+                           _src_roster + _dst_roster
+                           if r.get("token_hash")}
+                if _hashes and _contiene_credencial(
+                        _hashes, set(),
+                        f"{src} {getattr(a, 'by', '') or ''}"):
+                    raise SystemExit(
+                        "restore rechazado: posible secreto/PII "
+                        "en path/by: token-agente (linea 1); el "
+                        "valor no se imprime")
                 data_problems = _data_problems(sdb)
                 if data_problems:
                     # 665-668: huerfanos/duplicados/datos corruptos
@@ -12475,10 +12882,16 @@ def _build_parser_uncached():
 
     s = sub.add_parser("backup"); s.add_argument("path")
     s.add_argument("--force", action="store_true")
+    s.add_argument("--by", default=None)
+    s.add_argument("--by-token", default=None)
+    s.add_argument("--agent-token", default=None)
     s.set_defaults(fn=cmd_backup)
 
     s = sub.add_parser("restore"); s.add_argument("path")
     s.add_argument("--yes", action="store_true")
+    s.add_argument("--by", default=None)
+    s.add_argument("--by-token", default=None)
+    s.add_argument("--agent-token", default=None)
     s.set_defaults(fn=cmd_restore)
 
     s = sub.add_parser("integrity"); s.set_defaults(fn=cmd_integrity)
@@ -12550,11 +12963,40 @@ def _validate_nested(argv, where):
         raise ValueError(f"{where}: comando no permitido: {argv[0]}")
 
 
-def run_argv(argv, default_db=None):
+def _nested_cred_env(req, where):
+    """739: credenciales presentadas en ESTA peticion batch/
+    serve ({"argv": [...], "env": {ENJAMBRE_*: token}}). Sin
+    env en la peticion, ninguna: el entorno del proceso
+    servidor/batch (que puede traer el token del lider
+    exportado en su shell) no autentica a quien se conecta.
+    Solo las tres claves de credencial, valores texto acotados."""
+    if not isinstance(req, dict) or "env" not in req:
+        return {}
+    env = req["env"]
+    if not isinstance(env, dict):
+        raise ValueError(f"{where}: env debe ser un objeto")
+    out_env = {}
+    for k, v in env.items():
+        if k not in _CRED_KEYS:
+            raise ValueError(
+                f"{where}: env solo admite credenciales "
+                f"{list(_CRED_KEYS)}, no {k!r}")
+        if not isinstance(v, str) or len(v) > 512:
+            raise ValueError(
+                f"{where}: env.{k} debe ser texto <=512")
+        if v:
+            out_env[k] = v
+    return out_env
+
+
+def run_argv(argv, default_db=None, cred_env=None):
     """Ejecuta un comando capturando su salida en un buffer POR HILO
     (sin redirect_stdout global: serve concurrente no cruza
     respuestas). Sin reintento del comando entero: un BUSY tras
-    escribir duplicaria; el reintento vive en write_txn/BEGIN."""
+    escribir duplicaria; el reintento vive en write_txn/BEGIN.
+    cred_env (739): dict de credenciales de esta peticion; si
+    viene (aunque vacio) sustituye al entorno del proceso para
+    ENJAMBRE_*_TOKEN. None = CLI directo, manda el entorno."""
     argv = [str(x) for x in argv]
     if default_db:
         if _argv_db_override(argv):
@@ -12563,17 +13005,21 @@ def run_argv(argv, default_db=None):
         argv = ["--db", default_db] + argv
     buf = io.StringIO()
     _OUT_TLS.stream = buf
+    prev_cred = getattr(_CRED_TLS, "env", None)
+    if cred_env is not None:
+        _CRED_TLS.env = {k: v for k, v in dict(cred_env).items()
+                         if k in _CRED_KEYS and v}
     try:
         a = _parse_args(argv)
         # 615: credenciales por entorno si no vienen en argv
         # (MCP/enjambre las pasan asi; el CLI sigue aceptando
         # --lease-token/--token para uso manual).
         if getattr(a, "lease_token", None) is None and \
-                os.environ.get("ENJAMBRE_LEASE_TOKEN"):
-            a.lease_token = os.environ["ENJAMBRE_LEASE_TOKEN"]
+                _cred_env_value("ENJAMBRE_LEASE_TOKEN"):
+            a.lease_token = _cred_env_value("ENJAMBRE_LEASE_TOKEN")
         if a.cmd == "heartbeat" and getattr(a, "token", None) is None \
-                and os.environ.get("ENJAMBRE_LEASE_TOKEN"):
-            a.token = os.environ["ENJAMBRE_LEASE_TOKEN"]
+                and _cred_env_value("ENJAMBRE_LEASE_TOKEN"):
+            a.token = _cred_env_value("ENJAMBRE_LEASE_TOKEN")
         if a.cmd == "restore":
             # Restore no abre el destino con connect estricto: su
             # trabajo es justamente reemplazar un destino ausente/
@@ -12608,6 +13054,7 @@ def run_argv(argv, default_db=None):
         return buf.getvalue(), 1
     finally:
         _OUT_TLS.stream = None
+        _CRED_TLS.env = prev_cred
 
 
 def _batch_emit(resp):
@@ -12663,7 +13110,9 @@ def cmd_batch(db, a):
             req = json.loads(line)
             argv = req["argv"] if isinstance(req, dict) else req
             _validate_nested(argv, "batch")
-            text, code = run_argv(argv, default_db=path)
+            text, code = run_argv(
+                argv, default_db=path,
+                cred_env=_nested_cred_env(req, "batch"))
         except Exception as e:
             text, code = str(e), 1
         if code != 0:
@@ -12776,6 +13225,7 @@ def cmd_serve(db, a):
                     req = json.loads(line)
                     argv = req["argv"] if isinstance(req, dict) else req
                     _validate_nested(argv, "daemon")
+                    cred_env = _nested_cred_env(req, "daemon")
                     if not write_lock.acquire(
                             timeout=SERVE_QUEUE_TIMEOUT):
                         resp = {"ok": False, "code": 1,
@@ -12784,8 +13234,9 @@ def cmd_serve(db, a):
                                           " reintenta"}
                     else:
                         try:
-                            text, code = run_argv(argv,
-                                                  default_db=path)
+                            text, code = run_argv(
+                                argv, default_db=path,
+                                cred_env=cred_env)
                         finally:
                             write_lock.release()
                         resp = {"ok": code == 0, "code": code,
@@ -12894,7 +13345,15 @@ def socket_client(sock_path, argv):
             # cola del servidor (que responde NO ejecutada) y, si
             # aun asi vence, decir resultado desconocido.
             sk.settimeout(SOCKET_CLIENT_TIMEOUT)
-            sk.sendall((json.dumps({"argv": argv}) + "\n").encode())
+            # 739: el cliente presenta SUS credenciales
+            # exportadas en la peticion (socket 0600, no argv);
+            # el servidor no hereda las de su propio proceso.
+            cred = {k: os.environ[k] for k in _CRED_KEYS
+                    if os.environ.get(k)}
+            peticion = {"argv": argv}
+            if cred:
+                peticion["env"] = cred
+            sk.sendall((json.dumps(peticion) + "\n").encode())
             sent = True
             data = b""
             while not data.endswith(b"\n"):

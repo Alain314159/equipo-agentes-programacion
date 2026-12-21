@@ -61,7 +61,10 @@ hagan falta según los frentes reales, nunca un número fijo.
   `ENJAMBRE_BY_TOKEN=<token-lider> agent <nombre> --role <rol>
   --rotate-token --by <lider>` (sin esa credencial en el entorno,
   si el líder tiene hash, falla; un coordinador no-líder no rota ni ingiere usage).
-  Residual: con shell y el mismo uid se pueden leer briefs ajenos o
+  En pizarra con tokens, `backup`/`restore` e `init --force-new`
+  (run activo o cerrado) exigen líder autenticado, `remember`
+  exige autor autenticado y ningún campo de escritura acepta
+  secretos ni el token/lease de un agente. Residual: con shell y el mismo uid se pueden leer briefs ajenos o
   la db; es integridad de proceso frente a agentes que usan la CLI,
   no frontera del sistema operativo (detalle en
   `detail/pizarra.md`).
@@ -193,6 +196,9 @@ de agentes, el coste es arrancar
 Python por comando: usa el proceso residente (`board.py --db <db> serve
 --socket <ruta>` y cliente `board.py --socket <ruta> <comando>`, sin
 `--db`: la db es la servida y el daemon lo rechaza) o `batch`.
+La credencial viaja por petición (el cliente socket presenta la
+exportada en su entorno); el entorno del proceso servidor no
+autentica a quien se conecta.
 
 Coste, cierre y puertas que no se ven en el demo: el agente no conoce
 sus tokens y no los inventa —cierra su tarea con

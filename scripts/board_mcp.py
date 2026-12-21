@@ -492,15 +492,19 @@ TOOLS = [
                     "backup (puerta de integridad previa, temporal "
                     "atomico, sha256 en la salida). Sin path crea "
                     "<db>.bak-<fecha-hora UTC>; no sobrescribe salvo "
-                    "overwrite=true (alias force).",
+                    "overwrite=true (alias force). En pizarra con "
+                    "tokens exige by=<lider> y by_token (747).",
      "inputSchema": _schema({"path": _NONEMPTY, "overwrite": _BOOL,
-                               "force": _BOOL})},
+                               "force": _BOOL, "by": _NONEMPTY})},
     {"name": "board_restore",
      "description": "Restaura la pizarra desde un backup validado "
-                    "(integridad/version/tablas); exige yes=true.",
+                    "(integridad/version/tablas); exige yes=true. "
+                    "En pizarra con tokens exige by=<lider> y "
+                    "by_token (747).",
      "inputSchema": _schema(
          {"path": _REQ_STR,
-          "yes": {"type": "boolean", "const": True}},
+          "yes": {"type": "boolean", "const": True},
+          "by": _NONEMPTY},
          ["path", "yes"])},
     {"name": "board_integrity",
      "description": "Comprueba integridad de la pizarra "
@@ -538,7 +542,9 @@ TOKEN_TOOLS = {"board_agent", "board_agent_status", "board_publish",
                "board_reclaim", "board_remember",
                # 608/612: init --force-new y wait tambien exigen
                # la credencial del lider/agente si tiene hash
-               "board_init", "board_wait"}
+               "board_init", "board_wait",
+               # 747: backup/restore firman como lider
+               "board_backup", "board_restore"}
 for _t in TOOLS:
     if _t["name"] in TOKEN_TOOLS:
         _t["inputSchema"]["properties"]["agent_token"] = _NONEMPTY
@@ -550,6 +556,8 @@ for _t in TOOLS:
             {"mint_token": _BOOL, "rotate_token": _BOOL,
              "token_hash": _NONEMPTY, "by_token": _NONEMPTY})
     if _t["name"] == "board_agent_status":
+        _t["inputSchema"]["properties"]["by_token"] = _NONEMPTY
+    if _t["name"] in ("board_backup", "board_restore"):
         _t["inputSchema"]["properties"]["by_token"] = _NONEMPTY
     if _t["name"] == "board_cost":
         _t["inputSchema"]["properties"].update(
@@ -1074,14 +1082,14 @@ def run_board(db, tool, argv, timeout=60, inflight=None, env=None):
         structured = {"text": text}
     return _tool_result(text, structured=structured)
 
-def board_backup(db, tool, args, inflight=None):
+def board_backup(db, tool, args, inflight=None, env=None):
     """Delega en el CLI backup (integridad previa, temporal atomico,
     sha256). Aqui solo se resuelve el destino por defecto y se rechaza
     que el destino sea la propia pizarra O uno de sus sidecars vivos
     (-wal/-shm/-journal/.board-marker.json), tambien via
     symlink/hardlink: sobrescribir el WAL perderia transacciones sin
     checkpoint igual que sobrescribir la db."""
-    _check_args(tool, args, ("path", "overwrite", "force"))
+    _check_args(tool, args, ("path", "overwrite", "force", "by"))
     overwrite = _opt_bool(tool, args, "overwrite") \
         or _opt_bool(tool, args, "force")
     dest = _opt_str(tool, args, "path", nonempty=True)
@@ -1101,8 +1109,9 @@ def board_backup(db, tool, args, inflight=None):
     argv = ["backup"]
     if overwrite:
         argv.append("--force")
+    _add(argv, "--by", _opt_str(tool, args, "by", nonempty=True))
     _pos(argv, dest)
-    result = run_board(db, tool, argv, inflight=inflight)
+    result = run_board(db, tool, argv, inflight=inflight, env=env)
     structured = result.get("structuredContent")
     if not result["isError"] and isinstance(structured, dict):
         structured["path"] = dest  # alias del 'backup' del CLI
@@ -1135,7 +1144,7 @@ def call_tool(db, name, args, inflight=None):
     if t in TOKEN_TOOLS:
         _cred("agent_token", "ENJAMBRE_AGENT_TOKEN")
     if t in ("board_agent", "board_agent_status", "board_cost",
-             "board_release"):
+             "board_release", "board_backup", "board_restore"):
         _cred("by_token", "ENJAMBRE_BY_TOKEN")
     if t in ("board_task", "board_claim", "board_task_status",
              "board_release", "board_cost"):
@@ -1170,7 +1179,7 @@ def call_tool(db, name, args, inflight=None):
                 args = {k: v for k, v in args.items() if k != _k}
                 extra_argv.append(f"{_flag}={_v}")
     if t == "board_backup":
-        return board_backup(db, t, args, inflight=inflight)
+        return board_backup(db, t, args, inflight=inflight, env=env)
     if t == "board_init":
         _check_args(t, args, ("objective", "repo", "acceptance", "memory",
                               "mode", "level", "force_new", "agent",
@@ -1406,11 +1415,13 @@ def call_tool(db, name, args, inflight=None):
         _check_args(t, args, ())
         argv = ["report"]
     elif t == "board_restore":
-        _check_args(t, args, ("path", "yes"))
+        _check_args(t, args, ("path", "yes", "by"))
         if not _opt_bool(t, args, "yes"):
             raise InvalidParams(f"{t}: 'yes' debe ser true",
                                 {"tool": t, "argument": "yes"})
-        argv = _pos(["restore", "--yes"], _req_str(t, args, "path"))
+        argv = ["restore", "--yes"]
+        _add(argv, "--by", _opt_str(t, args, "by", nonempty=True))
+        argv = _pos(argv, _req_str(t, args, "path"))
     elif t == "board_integrity":
         _check_args(t, args, ())
         argv = ["integrity"]

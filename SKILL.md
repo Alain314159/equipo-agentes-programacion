@@ -68,8 +68,8 @@ su token), `--by <lider>` o `ENJAMBRE_LEASE_TOKEN=<lease>`
 JSONL = coste desconocido declarado). Rotacion solo lider:
 `ENJAMBRE_BY_TOKEN=<token-lider> B agent <nombre> --role <rol>
 --rotate-token --by <lider>`. Crear/promover lider habiendo
-lider, acuñar sobre legado e `init --force-new` con run activo
-exigen lider autenticado; bootstrap solo sin tokens. Colision
+lider, acuñar sobre legado, `init --force-new` (activo/cerrado) y
+`backup`/`restore`: lider autenticado; bootstrap sin tokens. Colision
 anti-alias legitima: approval `independence:<norm_a>:<norm_b>`
 del lider. Manual sin launch: coordinador con `--mint-token`
 registra a cada agente con `--by <lider>` (acuña su token, una
@@ -78,7 +78,7 @@ sola vez en esa salida); sin token avisa y sale en
 renuevan heartbeat/lease; agente nuevo no hereda important ya
 ack-eados.
 Tras `close` no se muta la pizarra: run nuevo solo con
-`init --force-new` explicito; re-cierre solo `close --force
+`init --force-new --agent <lider> --reason R`; re-cierre solo `close --force
 --reason '<motivo>' --agent <lider>`, con historial y sin
 duplicar coste; `close` no-success con trabajo vivo tambien exige
 `--agent <lider>` + `--reason`. Sin informe ni cierre, el

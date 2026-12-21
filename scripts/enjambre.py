@@ -123,6 +123,13 @@ BOARD = os.path.join(AQUI, "board.py")
 PERFILES_DEFECTO = os.path.dirname(AQUI)  # raíz del repo: manifiesto+perfiles/
 MODOS = {"arreglar", "crear", "auditar", "refactorizar", "optimizar",
          "investigar", "desplegar", "seguridad", "datos", "campana"}
+# 415/566: la etiqueta de SKILL.md es datos/ML; el modo canonico es
+# datos. El alias se acepta en plan y en tarea, nunca se persiste.
+MODOS_ALIAS = {"datos/ML": "datos", "datos-ml": "datos"}
+
+
+def _mode_canonico(mode):
+    return MODOS_ALIAS.get(mode, mode)
 NIVELES = {"expres", "estandar", "profundo"}
 KIND_ALIAS = {"fix": "write", "edit": "write", "implement": "write",
               "implementation": "write", "code": "write", "verify": "review"}
@@ -153,7 +160,7 @@ CLAVES_AGENTE = {"name", "role", "perfil", "skills", "permisos",
 CLAVES_TAREA = {"id", "agent", "kind", "title", "files", "depends",
                 "reviews", "dentro", "fuera", "contrato", "evidencia",
                 "parada", "meta", "coste_estimado_usd",
-                "tiempo_estimado_s", "tipo"}
+                "tiempo_estimado_s", "tipo", "mode"}
 # Topes duros del plan (leccion Capy 2: limite por codigo antes de
 # despachar, no por prompt). `limites` es todo-o-nada: si viene,
 # exige los tres topes y cada tarea declara coste/tiempo estimados;
@@ -515,6 +522,30 @@ def zonas_solapan(a, b):
     n = min(len(pa), len(pb))
     if pa[:n] != pb[:n]:
         return False
+    # 517: glob en el 2o segmento (lab/*/z{i}/f{j}.py) compartia
+    # prefijo lab y el producto NFA explotaba por pares. Sin ** el
+    # numero de segmentos es fijo: segmento literal distinto en la
+    # misma posicion, o literal que no casa el glob de su posicion,
+    # descarta sin NFA.
+    if "**" not in a and "**" not in b:
+        sa, sb = a.split("/"), b.split("/")
+        if len(sa) != len(sb):
+            # Zona directorio literal prefijo de la otra: solapa.
+            corta, larga = (sa, sb) if len(sa) < len(sb) else (sb, sa)
+            if not any(c in s for s in corta for c in "*?[") \
+                    and larga[:len(corta)] == corta:
+                return True
+            return _producto(a, "zona", b, "zona", "solapan")
+        import fnmatch as _fn
+        for x, y in zip(sa, sb):
+            gx = any(c in x for c in "*?[")
+            gy = any(c in y for c in "*?[")
+            if not gx and not gy and x != y:
+                return False
+            if gx and not gy and not _fn.fnmatchcase(y, x):
+                return False
+            if gy and not gx and not _fn.fnmatchcase(x, y):
+                return False
     return _producto(a, "zona", b, "zona", "solapan")
 
 
@@ -1446,16 +1477,18 @@ def _rutas_lectura(mode, es_coordinador=False, equipo=True):
     equipo, no solo al coordinador). El presupuesto cuenta
     exactamente esta lista: ni menos (subcuenta 560/740) ni lectura
     que nadie mando."""
-    rutas = [os.path.join(PERFILES_DEFECTO, "SKILL.md"),
-             os.path.join(PERFILES_DEFECTO, "detail",
-                          f"modo-{mode}.md"),
+    modos = [mode] if isinstance(mode, str) else list(mode)
+    modos = [_mode_canonico(m) for m in modos]
+    rutas = [os.path.join(PERFILES_DEFECTO, "SKILL.md")] + [
+        os.path.join(PERFILES_DEFECTO, "detail", f"modo-{m}.md")
+        for m in dict.fromkeys(modos)] + [
              os.path.join(PERFILES_DEFECTO, "detail", "pizarra.md"),
              os.path.join(PERFILES_DEFECTO, "detail",
                           "verificacion.md")]
     if equipo:
         rutas.append(os.path.join(PERFILES_DEFECTO, "detail",
                                   "brief.md"))
-    if mode == "seguridad":
+    if "seguridad" in modos:
         # g07: indice de la memoria de patrones confirmados; solo el
         # indice entra en el arranque (bytes contados aqui), las
         # plantillas se leen bajo demanda segun senales (bytes
@@ -1492,8 +1525,12 @@ def _estimado_arranque(p, a_, info, coord):
     nombre = a_["name"]
     brief = _brief(p, a_, info, _DB_CANONICA, coord,
                    agent_token="0" * 64)
+    modos_agente = [_mode_canonico(p.get("mode", "crear"))] + [
+        _mode_canonico(t["mode"]) for t in p.get("tasks") or []
+        if isinstance(t, dict) and t.get("agent") == nombre
+        and t.get("mode")]
     return len(brief.encode("utf-8")) + info["bytes_skills"] \
-        + _bytes_lectura(p.get("mode", "crear"),
+        + _bytes_lectura(modos_agente,
                          es_coordinador=(nombre == coord),
                          equipo=len(p.get("agents") or []) >= 2)
 
@@ -1532,7 +1569,7 @@ def _validate(p, plan_dir=None):
     elif _rompe_linea(objetivo):
         errs.append("objective de una linea (sin controles ni separadores "
                     "unicode U+2028/U+2029/U+0085: inyecta el brief)")
-    mode = p.get("mode", "crear")
+    mode = _mode_canonico(p.get("mode", "crear"))
     if mode not in MODOS:
         errs.append(f"mode invalido: {mode!r}")
     level = p.get("level", "estandar")
@@ -1737,6 +1774,33 @@ def _validate(p, plan_dir=None):
             for t in tasks):
         errs.append("crear exige tarea kind=phase0 (sin phase0 la pizarra "
                     "bloquea claim)")
+    # 526: el coordinador cierra; si su board viene declarado y no
+    # es coordinar, el brief le manda un close que su permiso niega.
+    coord_nombre = p.get("coordinator") or (nombres[0] if nombres
+                                            else None)
+    if coord_nombre in infos and infos[coord_nombre].get("permisos"):
+        agente_coord = next((a_ for a_ in agents
+                             if isinstance(a_, dict)
+                             and a_.get("name") == coord_nombre), {})
+        # Solo declaracion explicita en el plan (526 literal): un
+        # perfil de manifiesto como coordinador es eleccion del
+        # plan y su board publish no se le impone aqui.
+        board_decl = (isinstance(agente_coord.get("permisos"), dict)
+                      and "board" in agente_coord["permisos"])
+        if board_decl and BOARD_ORDEN.get(
+                infos[coord_nombre]["permisos"].get("board"), 1) \
+                < BOARD_ORDEN["coordinar"]:
+            errs.append(
+                f"coordinador {coord_nombre}: permisos.board="
+                f"{infos[coord_nombre]['permisos'].get('board')} "
+                "declarado y el brief le manda close; exige "
+                "board=coordinar")
+    # 563: auditar profundo sin tarea review deja el verificador a
+    # improvisacion del coordinador.
+    if mode == "auditar" and level == "profundo" \
+            and "review" not in kinds:
+        errs.append("auditar profundo exige tarea kind=review "
+                    "(verificador independiente de los findings)")
     if mode == "seguridad":
         if "scope" not in kinds:
             errs.append("seguridad exige tarea kind=scope (alcance autorizado "
@@ -1750,6 +1814,10 @@ def _validate(p, plan_dir=None):
         if not isinstance(t, dict):
             errs.append("tarea debe ser objeto"); continue
         _claves_desconocidas(t, CLAVES_TAREA, f"tarea {t.get('id')!r}", errs)
+        if "mode" in t and _mode_canonico(t.get("mode")) not in MODOS:
+            errs.append(f"tarea {t.get('id')!r}: mode invalido "
+                        f"{t.get('mode')!r} (subfrente de otro modo: "
+                        "mode opcional por tarea)")
         tid = t.get("id")
         if not _es_str(tid) or not NOMBRE_RE.match(tid) or ".." in tid \
                 or len(tid) > 64:
@@ -2655,8 +2723,7 @@ def _brief(p, a_, info, db_abs, coord, agent_token=None):
     if a_.get("sin_perfil_motivo"):
         bloque += (f"\nAVISO: agente sin perfil en modo {p.get('mode')} "
                    f"(motivo registrado: {a_['sin_perfil_motivo']}).\n")
-    supuestos = ("sin perfil ni skills: comportamiento anterior"
-                 if not info["perfil"] and not info["skills"] else "ninguno")
+    supuestos = "ninguno"
     limites_txt = ""
     if isinstance(p.get("limites"), dict) and \
             CLAVES_LIMITES_LEGADO & set(p["limites"]):
@@ -2681,7 +2748,9 @@ def _brief(p, a_, info, db_abs, coord, agent_token=None):
     except SystemExit:
         pass  # validate ya rechazo el plan; brief no inventa
     es_coord = a_["name"] == coord
-    lectura = _rutas_lectura(p.get("mode", "crear"),
+    lectura = _rutas_lectura(
+        [_mode_canonico(p.get("mode", "crear"))] + [
+            _mode_canonico(t["mode"]) for t in mine if t.get("mode")],
                              es_coordinador=es_coord,
                              equipo=len(p.get("agents") or []) >= 2)
     cierre = (
@@ -2714,7 +2783,27 @@ def _brief(p, a_, info, db_abs, coord, agent_token=None):
         f" --rotate-token --by {coord} (con ENJAMBRE_BY_TOKEN="
         "<token-coord> en el entorno, nunca en argv).\n"
         if agent_token else "")
-    txt = (f"# Brief {a_['name']}\n" + token_line +
+    estable = (
+        "# Protocolo comun Enjambre (identico para todo agente del "
+        "plan; tu brief concreto va despues)\n"
+        "PUBLICAR: al descubrir lo que afecte a otros, no al terminar.\n"
+        "BUZON OBLIGATORIO: al empezar y antes de entregar, "
+        "`$B inbox --digest <tu-nombre>` y ack de cada "
+        "important/critical (no-afecta|ajusto|bloqueado) por seq; "
+        "ack-all --include-important solo si todo es no-afecta y "
+        "ninguna entrega es de un finding. Sin ack el cierre success "
+        "queda bloqueado en codigo.\n"
+        "LIVENESS: reclama al empezar; publish, ack, inbox y verdict "
+        "renuevan tu heartbeat y el lease de tu tarea viva (15 min) "
+        "sin comando extra. Si trabajas sin publicar mas de ~10 min, "
+        "heartbeat con tu lease por entorno, nunca en argv; si el "
+        "lease caduca no resucita con heartbeat: recupera con claim "
+        "de tu tarea o reclaim del coordinador y guarda el "
+        "lease_token nuevo.\n"
+        "COSTE: no inventes tokens; sin usage cierra con "
+        "--cost-unknown-reason 'runtime no entrega usage'.\n"
+        + limites_txt)
+    txt = (estable + f"# Brief {a_['name']}\n" + token_line +
            f"OBJETIVO: {p['objective']}\n"
            f"MODO/NIVEL: {p.get('mode', 'crear')}/{p.get('level', 'estandar')} "
            "porque lo fija el plan del lanzador; reclasificar si el frente "
@@ -2726,27 +2815,12 @@ def _brief(p, a_, info, db_abs, coord, agent_token=None):
            f"{shlex.quote(BOARD)}; "
            f"aceptacion: {p.get('acceptance') or 'ninguna'}\n"
            f"{seg}{bloque}\n"
-           "PUBLICAR: al descubrir lo que afecte a otros, no al terminar.\n"
-           f"BUZON OBLIGATORIO: al empezar y antes de entregar, "
-           f"`$B inbox --digest {a_['name']}` (resumen; sin --digest "
-           "solo si necesitas el detalle) y ack de cada "
-           "important/critical (no-afecta|ajusto|bloqueado): si todo "
-           f"es no-afecta, un solo `$B ack-all {a_['name']} no-afecta "
-           "--include-important`; si hay mezcla, ack por seq "
-           f"`$B ack {a_['name']} <seq> <impacto>` de los que ajustan "
-           "o bloquean y ack-all para el resto. Sin ack el cierre "
-           "success queda bloqueado en codigo.\n"
            f"SUPUESTOS: {supuestos}\n"
-           f"{limites_txt}"
-           "LIVENESS: reclama al empezar; publish y ack/ack-all "
-           "renuevan tu heartbeat y el lease de tu tarea viva "
-           "(15 min) sin comando extra. Si trabajas sin publicar "
-           "mas de ~10 min, `ENJAMBRE_LEASE_TOKEN=<lease> $B "
-           "heartbeat <tu-nombre>` (credencial por entorno, "
-           "nunca en argv); si el lease caduca no resucita con "
-           "heartbeat: recupera con `$B claim <tarea> <tu-nombre>` "
-           "(o el coordinador `$B reclaim --task <tarea> --by "
-           "<agente>`) y guarda el lease_token nuevo.\n"
+           f"BUZON: `$B inbox --digest {a_['name']}` al empezar y "
+           "antes de entregar; ack por seq (`$B ack "
+           f"{a_['name']} <seq> <impacto>`), o si todo es no-afecta "
+           f"`$B ack-all {a_['name']} no-afecta "
+           "--include-important` (no ackea findings).\n"
            # seq 735: B como funcion, no B="...": citar dentro de
            # comillas dobles se partia con espacios y ejecutaba
            # $(...) de una ruta especial al pegar la linea. La
@@ -2803,8 +2877,10 @@ def _brief(p, a_, info, db_abs, coord, agent_token=None):
         zona_csv = shlex.quote(",".join(files)) if files else "ninguna"
         if kind in KINDS_LEEN:
             restriccion = (f"RESTRICCIONES: zona de lectura {zona}; en "
-                           "esa zona no se escribe (alcance de lectura); "
-                           "escritura solo en permisos.write")
+                           "esa zona no se escribe (alcance de lectura)"
+                           + ("; escritura solo en permisos.write"
+                              if info["permisos"] else
+                              "; fuera de esa zona no se escribe"))
         else:
             restriccion = (f"RESTRICCIONES: zona de escritura {zona}; "
                            "fuera de esa zona no se escribe")
@@ -2828,7 +2904,9 @@ def _brief(p, a_, info, db_abs, coord, agent_token=None):
                 f"CONTRATO: {t['contrato']}\n"
                 f"{restriccion}\n"
                 f"EVIDENCIA EXIGIDA: {t['evidencia']}\n"
-                f"PARADA/ESCALADO: {t['parada']} (escalar a {coord})\n")
+                f"PARADA/ESCALADO: {t['parada']}"
+                + ("" if a_["name"] == coord else
+                   f" (escalar a {coord})") + "\n")
     return txt
 
 

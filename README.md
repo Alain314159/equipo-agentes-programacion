@@ -414,7 +414,7 @@ reserva atómica de la pizarra, con defecto seguro por nivel si faltan),
 obligatorio y opcionales `role`, `perfil`, `skills`, `permisos`,
 `sin_perfil_motivo`. Cada tarea: `id`, `agent` y los textos
 `dentro`/`fuera`/`contrato`/`evidencia`/`parada` obligatorios, y
-opcionales `kind` (defecto `write`; alias `fix|edit|implement|code` =
+opcionales `kind` (defecto `write`; alias `fix|edit|implement|implementation|code` =
 `write`, `verify` = `review`), `title`, `files`, `depends`, `reviews`
 (exigido en `kind: review`) y `meta`. Claves desconocidas se rechazan.
 Crear exige tarea `kind: phase0`; seguridad, tareas `kind: scope` y
@@ -550,25 +550,12 @@ $B next-actions          # placement-warning = parada dura de ese canal
 
 ## Reglas que hacen que funcione
 
-1. Equipo solo si hay al menos dos frentes independientes; lo secuencial
-   acoplado lo hace un agente solo.
-2. Paralelizar la lectura; escribir solo en zonas disjuntas con contrato.
-3. Ante ambigüedad, nivel estándar, nunca exprés; el mal-enrutado se
-   registra con su evidencia.
-4. Publicar cada descubrimiento al momento; confirmar cada aviso
-   importante.
-5. Verificación automática antes que revisión con IA; el revisor
-   independiente juzga lo que las máquinas no pueden, y nadie se
-   autoverifica.
-6. Integrar en serie con puerta de tests sobre el árbol fusionado y su
-   SHA registrado.
-7. Cierre con métricas y comparación honesta contra trabajar solo.
-8. En campaña: disclosure junto al código y registro maestro siempre;
-   primer warning para ese canal; nada de autorreferido, cuentas falsas,
-   spam ni DM frío; se miden canjes por ola, no enlaces.
-9. En investigación: protocolo pre-registrado en profundo, citas solo
-   recuperadas y verificadas en existencia y soporte, y se cuentan
-   raíces de independencia, no enlaces.
+Las reglas duras viven en `SKILL.md` (seccion «Reglas duras») y el
+procedimiento de cada modo en `detail/`; este README no las copia
+para que no haya dos fuentes que deriven. Resumen: equipo solo con
+frentes independientes, escritura en zonas disjuntas, verificacion
+automatica antes que revision IA, integracion serial con puerta
+sobre el arbol fusionado y cierre con metricas honestas.
 
 ## Estado (honesto)
 

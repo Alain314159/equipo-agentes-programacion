@@ -138,7 +138,7 @@ orden de precedencia (gana la primera que aplica al entregable):
 Sondas baratas: minutos, no fases — `git status/log`, `rg` acotado,
 test existente, fuente primaria. Parar en cuanto una discrimina.
 
-**Default fail-safe ante ambiguedad: nivel estandar, nunca expres.**
+**Default fail-safe ante ambiguedad: nivel estandar, nunca expres.** Campana nunca es expres: siempre pizarra (detail/modo-campana.md).
 Expres exige las cuatro a la vez: reversible, radio pequeno, causa o
 diseno conocidos y verificacion determinista disponible; si alguna es
 dudosa, no es expres. Profundo si hay alguna: produccion, datos que se
@@ -214,7 +214,7 @@ modo; los demas solo si reclasificas (hereda lo hecho):
 | optimizar | `detail/modo-optimizar.md` |
 | investigar | `detail/modo-investigar.md` |
 | desplegar | `detail/modo-desplegar.md` |
-| seguridad | `detail/modo-seguridad.md` (perfiles: extracto `skills/enjambre-seguridad/SKILL.md`) |
+| seguridad | `detail/modo-seguridad.md` (extracto opcional `skills/enjambre-seguridad/`, no cargado en perfiles; manda este detail) |
 | datos/ML | `detail/modo-datos.md` |
 | campana | `detail/modo-campana.md` |
 

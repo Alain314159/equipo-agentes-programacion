@@ -10,6 +10,10 @@ fuera de alcance se reporta y no se persigue. Nada de sistemas ajenos
 sin programa/permiso escrito: laboratorio local propio siempre que el
 objetivo sea codigo abierto o copia autorizada.
 
+0. **Priorizar programas por probabilidad de cobro** antes de gastar
+   horas: `scripts/priorizacion_cobro.py entrada.json` (historial de
+   pago, tiempo de respuesta y tabla real con procedencia; lo
+   desconocido se declara, filtros duros de cobro del operador).
 1. **Alcance antes de tocar nada** (puerta en codigo): evento
    `security-scope` con `target, version, authorization, lab,
    out_of_scope, disclosure_contact, stop_rules`. Sin el, publicar un

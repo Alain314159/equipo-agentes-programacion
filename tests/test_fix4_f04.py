@@ -215,14 +215,14 @@ class Coste785(Base):
         self._done("t1", "ana", self.ana)
         self._done("t2", "beto", self.beto,
                    reason="runtime no entrega usage")
+        # 570: sin coste ni motivo se registra desconocido auto;
+        # ambas declaradas, sin advisory de cobertura parcial
         adv = [a for a in self.ok("next-actions")["actions"]
                if a["action"] == "coste-cobertura-parcial"]
-        self.assertEqual(len(adv), 1)
-        self.assertEqual(adv[0]["tasks_without_cost_or_reason"], 1)
-        self.assertEqual(adv[0]["tasks_cost_unknown_declared"], 1)
-        self.assertIn("1 tarea(s) done sin coste ni motivo",
-                      adv[0]["detail"])
-        self.assertIn("declaradas desconocidas: 1", adv[0]["detail"])
+        self.assertEqual(len(adv), 0)
+        cov = self.ok("report")["cost_coverage"]
+        self.assertEqual(cov["tasks_without_cost_or_reason"], 0)
+        self.assertEqual(cov["tasks_cost_unknown_declared"], 2)
 
 
 class Herencia786(Base):

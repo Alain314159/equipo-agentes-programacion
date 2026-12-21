@@ -6,7 +6,8 @@ Producto: informe priorizado de hallazgos **verificados**, no codigo.
 Riesgo principal: inventar. No se implementa nada auditando; lo aprobado
 pasa a arreglar/crear/refactorizar.
 
-1. **Inventario determinista antes que IA** (gratis): SBOM (syft),
+1. **Inventario determinista antes que IA** (gratis): mapa del repo
+   (`scripts/repo_map.py <ruta>`, orienta frentes), SBOM (syft),
    OSV-Scanner para CVE (priorizar por explotacion real KEV/EPSS y
    alcanzabilidad, no solo CVSS), endoflife.date para vigencia (aviso a
    180 dias), outdated por ecosistema, Semgrep/CodeQL, Gitleaks, Trivy

@@ -59,6 +59,10 @@ arreglar/crear/refactorizar profundo con done solapadas.
 Nivel profundo por defecto; expres rechazado en código. Sin autorización
 clara no se empieza; fuera de alcance se reporta, no se persigue.
 Laboratorio local propio; nada de sistemas ajenos sin programa/permiso.
+Antes de gastar horas, priorizar programas por probabilidad de cobro
+(`scripts/priorizacion_cobro.py`, filtros duros del operador) y leer
+`patrones-seguridad/INDICE.md` (solo plantillas cuyas señales casen;
+una plantilla no confirma nada).
 
 1. **Alcance antes de tocar nada** (puerta en código): evento
    `security-scope` con `target, version, authorization, lab,
@@ -75,7 +79,7 @@ Laboratorio local propio; nada de sistemas ajenos sin programa/permiso.
    con `command, environment, impact, result=reproduced, safe_poc=true`
    (prueba acotada, sin daño ni exfiltración real),
    reproducida por **otro agente** distinto del autor. Confirmado sin PoC
-   independiente = sin cierre. Regla de Alain: sin prueba real no se divulga.
+   independiente = sin cierre. Regla del operador: sin prueba real no se divulga.
 5. **Variantes**: tras confirmar, buscar la clase entera antes de divulgar.
 6. **Divulgación** (puerta): evento `disclosure` con `channel, status`
    en draft|sent|acknowledged|cve-assigned|published|no-finding;
@@ -98,8 +102,11 @@ Severidad por impacto demostrado con prerrequisitos reales.
 - **Bruto**: `publish <autor> finding "<título>" --meta
   '{"location":"ruta:línea","scenario":"...","evidence":"...",
   "fix":"...","check":"..."}'` (nace proposed).
-- **Canónico**: deduplicar por causa raíz; duplicados se retiran con
-  `reject --reason "duplicado de #<seq>"`; meta numérica 0-10
+- **Canónico**: deduplicar por causa raíz en lote (`dedup-candidates`
+  sugiere, nunca fusiona solo); solo el coordinador fusiona con
+  `dedup --canonical X --dup Y --by <lider> --reason "..."` (Y queda
+  `status=duplicate`, reversible con `undedup`; nunca `reject` para
+  duplicados, contamina la precisión); meta numérica 0-10
   `impact/risk/exposure/effort` (si viene; `"impact":"media"` se
   rechaza) y `bucket` en `hacer-ya|planificar|vigilar|no-hacer`.
 - **Veredicto**: verificador independiente (nunca el autor, la pizarra lo

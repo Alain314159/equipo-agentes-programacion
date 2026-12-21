@@ -4,15 +4,14 @@
 
 - Mapa de repo antes de explorar: `scripts/repo_map.py <ruta>`
   (PageRank sintactico, presupuesto duro). Orienta, no prueba.
-- CI verificacion: cache Gradle + jobs paralelos tests/lint/build,
-  fail-fast; lint fuera del camino critico o acotado al diff.
-- Caducidad: versiones, modelos y backtests de este detail son
-  foto de 2026-12-17/20; re-comprobar antes de usarlos (Robolectric/
-  SDK y el backtest pueden haber cambiado).
-- Robolectric 4.18.1 en rama verify del fork, SDK fijado 36: UI Android
-  sin emulador ni telefono. Roborazzi para screenshots (estable sobre
-  Robolectric, AGP 9); Paparazzi descartado (solo alpha). No anadir
-  dependencias a PR upstream solo para verificar.
+- CI verificacion: cache de dependencias + jobs paralelos
+  tests/lint/build, fail-fast; lint fuera del camino critico o
+  acotado al diff.
+- Caducidad: versiones, modelos y backtests citados en un proyecto
+  concreto son foto de su fecha; re-comprobar antes de usarlos en
+  otro. Herramientas de un ecosistema (p. ej. UI sin emulador) se
+  eligen por proyecto y se registran alli, no en este detail comun;
+  no anadir dependencias a PR upstream solo para verificar.
 - **Privacidad y `--public`**: `--public` es una atestacion del llamador
   de que el codigo puede salir a servicios externos (Z.ai), no un
   interruptor de conveniencia, y donde se puede comprobar no basta sola:
@@ -48,7 +47,7 @@
   atestacion y la salida lo dice sin fingir verificado. Privado =
   revision externa prohibida, solo revisor independiente propio.
   Ningun PR nuevo sin pasar este pipeline y corregir/refutar sus
-  P1/P2 (orden de Alain 2026-12-17). Residuales: `--out` existente
+  P1/P2 (orden del operador, 2026-12-17). Residuales: `--out` existente
   sin `--force` falla temprano, antes de llamar a modelos, en
   `pr_review.py`. Escaner (`_escaner.py`, fuente unica):
   mnemonic sin wordlist BIP39 embebida (forma + paradas; lista de

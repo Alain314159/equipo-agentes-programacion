@@ -125,8 +125,9 @@ class CoberturaTest(Base):
                 "--idempotency-key", "t2-lider")
         cov = self.ok("report")["cost_coverage"]
         self.assertEqual(cov["tasks_with_usage"], 1)
-        self.assertEqual(cov["tasks_cost_unknown_declared"], 0)
-        self.assertEqual(cov["tasks_covered_or_declared"], 1)
+        # 570: t1 sin motivo queda declarado automatico distinguible
+        self.assertEqual(cov["tasks_cost_unknown_declared"], 1)
+        self.assertEqual(cov["tasks_covered_or_declared"], 2)
         self.assertLessEqual(
             cov["tasks_with_usage"]
             + cov["tasks_cost_unknown_declared"], cov["tasks_done"])
@@ -159,7 +160,7 @@ class CoberturaTest(Base):
                       [a["action"] for a in v["advisories"]])
         acts = [a["action"]
                 for a in self.ok("next-actions")["actions"]]
-        self.assertIn("coste-cobertura-parcial", acts)
+        self.assertNotIn("coste-cobertura-parcial", acts)  # 570 auto-declarado
 
 
 class LivenessTest(Base):
@@ -256,11 +257,12 @@ class BackfillTokenTest(Base):
                 "--agent-token", beto)
         out = self.ok("agent", "tardio", "--role", "impl",
                       "--topics", "ui")
-        # critical (salvo) + important sin ack; el ack-eado no
-        self.assertEqual(out["backfilled"], 2)
+        # 577 residual: critical ack-eado tampoco se hereda;
+        # solo el important sin ack
+        self.assertEqual(out["backfilled"], 1)
         inbox = self.ok("inbox", "tardio")
         self.assertEqual([i["event_seq"] for i in inbox],
-                         [crit["seq"], libre["seq"]])
+                         [libre["seq"]])
 
     def test_571_registro_manual_por_lider_acuna(self):
         r = self.ok("agent", "nuevo", "--role", "impl",

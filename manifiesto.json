@@ -196,7 +196,7 @@
     },
     "divulgacion-cve": {
       "archivo": "perfiles/divulgacion-cve.md",
-      "descripcion": "Prepara la divulgación responsable y el borrador CVE; no envía nada sin el sí de Alain.",
+      "descripcion": "Prepara la divulgación responsable y el borrador CVE; no envía nada sin el sí del operador.",
       "frentes": [
         "divulgacion",
         "reporte-cve"

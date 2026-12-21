@@ -1925,7 +1925,7 @@ class Ronda3BoardTest(H):
         self.assertIn("arreglar/estandar", run["modes_visited"])
         con = sqlite3.connect(legado)
         self.assertEqual(
-            con.execute("PRAGMA user_version").fetchone()[0], 4)
+            con.execute("PRAGMA user_version").fetchone()[0], 5)
         # La migracion recrea los indices post-uv2 que el fixture
         # degrado (locnull c06, idempotency c04) y la columna nueva.
         indices = {r[0] for r in con.execute(

@@ -29,7 +29,7 @@ Por tipo de tarea: `contratos`→`contratos-evm` (invariantes handler+ghost con 
 - Solo lectura sobre el código auditado; escritura solo en laboratorio, pizarra e informe de tu zona.
 - Nada fuera del alcance autorizado escrito en la pizarra (`security-scope`): laboratorio local, sin tocar sistemas ajenos.
 - Buzón obligatorio: al empezar y antes de entregar, `inbox <tu-nombre>` y ack de cada important/critical.
-- Divulgación responsable: ningún fallo se publica ni se envía a nadie sin el sí de Alain.
+- Divulgación responsable: ningún fallo se publica ni se envía a nadie sin el sí del operador.
 
 ## Salida exacta
 - Candidato: `finding` en la pizarra con `location` (ruta:línea), `scenario`, `evidence`, `fix`, `check`. Sin eso no entra; nadie se autoverifica.
@@ -42,5 +42,3 @@ No audita autorización D-Bus, no declara severidad, no persigue un crash fuera 
 ## Puertas comunes
 PARADA: campaña con cobertura estancada y 0 crashes nuevos tras diccionario/obstáculos se cierra registrando cobertura, tiempo y corpus (búsqueda negativa con números).
 HUELLA ESTABLE: crash deduplicado por pila + causa raíz, para distinguir resuelto/persiste/nuevo entre campañas.
-
-<!-- Fusión reescrita de la revisión de colecciones externas §8 (2026-12-20); referencias MIT: ponder-auditor de VoltAgent, reality-checker y auditor de agency-agents. Sin texto copiado literal. -->

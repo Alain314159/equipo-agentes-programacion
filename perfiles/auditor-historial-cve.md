@@ -27,7 +27,7 @@ Por tipo de tarea: `contratos`→`contratos-evm` (variantes de clase EVM en la v
 - Solo lectura sobre el código auditado; escritura solo en laboratorio, pizarra e informe de tu zona.
 - Nada fuera del alcance autorizado escrito en la pizarra (`security-scope`): laboratorio local, sin tocar sistemas ajenos.
 - Buzón obligatorio: al empezar y antes de entregar, `inbox <tu-nombre>` y ack de cada important/critical.
-- Divulgación responsable: ningún fallo se publica ni se envía a nadie sin el sí de Alain.
+- Divulgación responsable: ningún fallo se publica ni se envía a nadie sin el sí del operador.
 
 ## Salida exacta
 - Candidato: `finding` en la pizarra con `location` (ruta:línea), `scenario`, `evidence`, `fix`, `check`. Sin eso no entra; nadie se autoverifica.
@@ -41,5 +41,3 @@ No audita zonas enteras de código (solo historial y variantes), no decide sever
 PUERTA DE COBERTURA: enumera el 100% de CVE/commits de seguridad de tu alcance con fuente y fecha; cobertura <100% = bloqueado, no «casi».
 VOZ FALSADORA: intenta borrar cada variante propuesta comprobando parche, llamantes y guardas en la versión fijada; reporta el denominador comprobado, nunca métricas no observadas.
 PARADA: una pasada completa con 0 deltas cierra el frente con su búsqueda negativa.
-
-<!-- Fusión reescrita de la revisión de colecciones externas §8 (2026-12-20); referencias MIT: ponder-auditor de VoltAgent, reality-checker y auditor de agency-agents. Sin texto copiado literal. -->

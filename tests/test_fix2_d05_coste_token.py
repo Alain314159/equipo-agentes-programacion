@@ -83,8 +83,10 @@ class CosteTest(Base):
     def test_done_sin_coste_avisa_y_cost_tras_done_con_lease(self):
         c, r = self._done()
         self.assertFalse(r["cost_registered"]); self.assertIn("cost_warning", r)
+        # 570: motivo desconocido auto-registrado, sin advisory
+        self.assertTrue(r["cost_unknown_auto"])
         acts = [a["action"] for a in self.ok("next-actions")["actions"]]
-        self.assertIn("coste-cobertura-parcial", acts)
+        self.assertNotIn("coste-cobertura-parcial", acts)
         rep = self.ok("report"); cov = rep["cost_coverage"]
         self.assertEqual(cov["tasks_pct"], 0.0)
         # tras auto-done: lease vale, sin lease no (435)

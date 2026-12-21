@@ -27,7 +27,7 @@ Descartado: `agent-debugger` (prosa genérica de depuración, sin método de lab
 - Solo lectura sobre el código auditado; escritura solo en laboratorio, pizarra e informe de tu zona.
 - Nada fuera del alcance autorizado escrito en la pizarra (`security-scope`): laboratorio local, sin tocar sistemas ajenos.
 - Buzón obligatorio: al empezar y antes de entregar, `inbox <tu-nombre>` y ack de cada important/critical.
-- Divulgación responsable: ningún fallo se publica ni se envía a nadie sin el sí de Alain.
+- Divulgación responsable: ningún fallo se publica ni se envía a nadie sin el sí del operador.
 
 ## Salida exacta
 - Evento `poc` en la pizarra + artefactos en laboratorio + retorno corto: reproducido sí/no, impacto probado, comandos.
@@ -36,5 +36,3 @@ No busca fallos nuevos, no escribe exploit completo ni bypass para uso fuera del
 
 ## Puertas comunes
 Parte de NO DEMOSTRADO: tu reproducción es la prueba; si no reproduce, el hallazgo baja a incierto aunque el autor insista. Huella estable del hallazgo (archivo:línea + causa raíz) en el evento `poc`.
-
-<!-- Fusión reescrita de la revisión de colecciones externas §8 (2026-12-20); referencias MIT: ponder-auditor de VoltAgent, reality-checker y auditor de agency-agents. Sin texto copiado literal. -->

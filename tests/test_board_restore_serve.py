@@ -272,7 +272,7 @@ class LegadoIntegrityTest(H):
                          {"tasks": ["owner"]})
         self.ok("snapshot", "--json", db=leg)  # migra de verdad
         self.assertEqual(
-            self.sql("PRAGMA user_version", db=leg)[0][0], 4)
+            self.sql("PRAGMA user_version", db=leg)[0][0], 5)
 
     def test_uv2_huecos_listados_no_borrados(self):
         self.init()

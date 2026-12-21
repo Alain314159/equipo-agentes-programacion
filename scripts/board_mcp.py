@@ -684,6 +684,18 @@ TOOLS = [
      "description": "Comprueba integridad de la pizarra "
                     "(integrity_check, claves foraneas, conteos).",
      "inputSchema": _schema({})},
+    {"name": "board_finding_a_tarea",
+     "description": "Handoff auditar->arreglar: crea tarea enlazada "
+                    "desde un finding confirmado (meta finding_seq).",
+     "inputSchema": _schema(
+         {"seq": {"type": "integer", "minimum": 1},
+          "id": _NONEMPTY, "title": _NONEMPTY, "files": _NONEMPTY,
+          "by": _NONEMPTY},
+         ["seq"])},
+    {"name": "board_runs",
+     "description": "Registro longitudinal: agrega runs.jsonl bajo "
+                    "un directorio, solo lectura.",
+     "inputSchema": _schema({"dir": _NONEMPTY})},
     {"name": "board_close",
      "description": "Cierra el run. Success exige ack de important/"
                     "critical y coste registrado o cost_unknown_reason. "
@@ -715,6 +727,7 @@ TOKEN_TOOLS = {"board_agent", "board_agent_status", "board_publish",
                "board_cost", "board_close", "board_task",
                "board_reclaim", "board_remember",
                "board_claim_next", "board_dispatch_intent",
+               "board_finding_a_tarea",
                "board_reserva_intento", "board_artifact",
                # 608/612: init --force-new y wait tambien exigen
                # la credencial del lider/agente si tiene hash
@@ -779,6 +792,8 @@ _TOOL_TITLES = {
     "board_backup": "Copia de la pizarra",
     "board_restore": "Restaurar pizarra",
     "board_integrity": "Integridad", "board_close": "Cerrar run",
+    "board_finding_a_tarea": "Finding a tarea",
+    "board_runs": "Registro de runs",
     "board_dispatch_plan": "Plan de despacho",
     "board_claim_next": "Reclamar siguiente de la clase",
     "board_recover": "Recuperacion (dry-run)",
@@ -787,7 +802,7 @@ _READ_ONLY_TOOLS = {"board_snapshot", "board_next_actions",
                     "board_memoria_buscar", "board_dedup_candidates",
                     "board_dispatch_plan", "board_recover",
                     "board_parte", "board_limites", "board_ready",
-                    "board_report", "board_integrity"}
+                    "board_report", "board_integrity", "board_runs"}
 _DESTRUCTIVE_TOOLS = {"board_init", "board_close", "board_backup",
                       "board_restore"}
 _IDEMPOTENT_TOOLS = _READ_ONLY_TOOLS | {"board_ack", "board_ack_all",
@@ -1827,6 +1842,20 @@ def call_tool(db, name, args, inflight=None):
     elif t == "board_integrity":
         _check_args(t, args, ())
         argv = ["integrity"]
+    elif t == "board_finding_a_tarea":
+        _check_args(t, args, ("seq", "id", "title", "files", "by"))
+        argv = ["finding-a-tarea"]
+        _add(argv, "--id", _opt_str(t, args, "id", nonempty=True))
+        _add(argv, "--title",
+             _opt_str(t, args, "title", nonempty=True))
+        _add(argv, "--files",
+             _opt_str(t, args, "files", nonempty=True))
+        _add(argv, "--by", _opt_str(t, args, "by", nonempty=True))
+        argv = _pos(argv, str(_req_int(t, args, "seq", 1)))
+    elif t == "board_runs":
+        _check_args(t, args, ("dir",))
+        argv = ["runs"]
+        _add(argv, "--dir", _opt_str(t, args, "dir", nonempty=True))
     elif t == "board_close":
         _check_args(t, args, ("outcome", "reason", "force",
                               "cost_unknown_reason", "errors_before",

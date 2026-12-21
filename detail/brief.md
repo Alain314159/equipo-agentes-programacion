@@ -148,7 +148,9 @@ perfil).
 
 Tarea: obligatorios `id` (seguro, <=64, unico), `agent` (del plan) y
 los cinco textos de una linea (<=8192) `dentro`, `fuera`, `contrato`,
-`evidencia`, `parada`. Opcionales: `kind` (matriz arriba; defecto
+`evidencia`, `parada`. Opcionales: `mode` (subfrente de otro modo: su detail entra en la
+lectura obligatoria del agente, union con el del plan; alias
+`datos/ML` = `datos` en plan y tarea), `kind` (matriz arriba; defecto
 `write`), `title` (una linea, <=4096), `files` (lista de rutas
 relativas a la zona, <=64; `write` exige zona), `depends` (lista de
 ids existentes, sin ciclos ni auto-dependencia; zonas de escritura

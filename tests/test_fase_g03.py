@@ -303,7 +303,7 @@ class DatosV4Test(Base):
              "idx_artifacts_task", "idx_artifacts_sha"}
             <= indices, indices)
         self.assertEqual(
-            self.sql("PRAGMA user_version")[0][0], 4)
+            self.sql("PRAGMA user_version")[0][0], 5)
         self.assertTrue(self.B("integrity")["ok"])
 
     def test_migracion_v3_backup_previo_y_compatible(self):
@@ -346,7 +346,7 @@ class DatosV4Test(Base):
         con.close()
         con = sqlite3.connect(copia)
         self.assertEqual(
-            con.execute("PRAGMA user_version").fetchone()[0], 4)
+            con.execute("PRAGMA user_version").fetchone()[0], 5)
         self.assertEqual(
             con.execute("SELECT task_id,depends_on"
                         " FROM task_deps").fetchall(),

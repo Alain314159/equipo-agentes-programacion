@@ -67,7 +67,7 @@ import unicodedata
 import uuid
 from datetime import datetime, timedelta, timezone
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5  # v5: cadena hash eventos (424)
 LEASE_MINUTES = 15
 RESERVATION_TTL_MINUTES = 60
 
@@ -160,7 +160,8 @@ CREATE TABLE IF NOT EXISTS events(
   status TEXT NOT NULL DEFAULT 'proposed',
   reply_to INTEGER REFERENCES events(seq),
   namespace TEXT, rejected_by TEXT, reject_reason TEXT,
-  meta TEXT NOT NULL DEFAULT '{}', run_id TEXT, location_norm TEXT);
+  meta TEXT NOT NULL DEFAULT '{}', run_id TEXT, location_norm TEXT,
+  hash TEXT, prev_hash TEXT);
 CREATE TABLE IF NOT EXISTS deliveries(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   event_seq INTEGER NOT NULL REFERENCES events(seq),
@@ -699,6 +700,7 @@ MIGRATION_COLUMNS = [
     ("events", "reject_reason", "TEXT"),
     ("events", "meta", "TEXT NOT NULL DEFAULT '{}'"),
     ("events", "run_id", "TEXT"),
+    ("events", "hash", "TEXT"), ("events", "prev_hash", "TEXT"),
     ("tasks", "namespace", "TEXT"),
     ("tasks", "lease_expires_at", "TEXT"),
     ("tasks", "input_tokens", "INTEGER NOT NULL DEFAULT 0"),
@@ -1683,7 +1685,8 @@ def _alias_units(name):
 # vv=w; F5: uu=w, la w historica es doble u), ambiguos con su
 # lectura letra a letra.
 _ALIAS_DIGRAPHS = {("r", "n"): "m", ("v", "v"): "w",
-                   ("c", "l"): "d", ("u", "u"): "w"}
+                   ("c", "l"): "d", ("u", "u"): "w",
+                   ("i", "j"): "y", ("i", "i"): "u"}
 
 
 def _alias_same(a, b):
@@ -1770,7 +1773,17 @@ def _independence_same(a, b):
         return re.sub(r"\d+$", "", t), bool(re.search(r"\d+$", t))
     sa, da = stem(a)
     sb, db = stem(b)
-    return bool(sa and sb and (da or db) and _alias_same(sa, sb))
+    if sa and sb and (da or db) and _alias_same(sa, sb):
+        return True
+    # 480: genero de rol no es independencia (lista cerrada de
+    # roles del sistema, no regla general -o/-a: mario/maria y
+    # lina/lena siguen siendo agentes distintos).
+    roles = {frozenset(x) for x in (
+        ("coordinador", "coordinadora"),
+        ("verificador", "verificadora"), ("jefe", "jefa"),
+        ("auditor", "auditora"), ("revisor", "revisora"),
+        ("autor", "autora"), ("lider", "lidera"))}
+    return frozenset((sa, sb)) in roles and sa != sb
 
 
 def _in_chain(name, chain_names):
@@ -3797,8 +3810,11 @@ def _backfill_deliveries(db, only_agent=None,
         if e["seq"] in superseded:
             continue
         historical = historical_unresolved and e["seq"] <= floor
-        if historical and e["severity"] != "critical":
-            if e["severity"] != "important" or db.execute(
+        if historical:
+            # 577 residual: critical historico ya ack-eado tampoco
+            # es deuda del agente nuevo.
+            if e["severity"] not in ("important", "critical") \
+                    or db.execute(
                     "SELECT 1 FROM deliveries WHERE event_seq=?"
                     " AND ack_at IS NOT NULL AND COALESCE"
                     "(ack_impact,'') NOT IN"
@@ -4077,6 +4093,13 @@ def _legacy_migratable_gaps(db, version):
             ("tasks", "cost_unknown_reason")}
         return (set(miss_t) <= V4_TABLES and not bad_cols), \
             miss_t, miss_c
+    if version == 4:
+        # v4 genuina: solo faltan hash/prev_hash de la cadena
+        # (424, v5); cualquier otro hueco es manipulacion.
+        bad_cols = {(t, c) for t, cols in miss_c.items()
+                    for c in cols} - {("events", "hash"),
+                                      ("events", "prev_hash")}
+        return (not miss_t and not bad_cols), miss_t, miss_c
     if version == SCHEMA_VERSION:
         # Columna/tabla aditiva posterior a uv actual
         # (idempotency_key, F0 family/assigned_at/epoch/outbox):
@@ -6487,6 +6510,64 @@ def _validate_mode_change(db, run, author, meta):
         raise SystemExit("mode-change sin cambio de modo/nivel")
 
 
+# severity/confidence/status/meta mutan legitimo (dedup/verdict/
+# normalizacion): fuera de la cadena, declarado.
+_CHAIN_FIELDS = ("seq", "ts", "author", "type",
+                 "summary", "detail", "evidence",
+                 "topics", "files", "supersedes",
+                 "reply_to", "namespace", "run_id")
+
+
+def _event_chain_hash(row, prev_hash):
+    """424: hash de los campos inmutables del evento encadenado
+    al anterior. status/meta mutan legitimo (verdict/dedup) y
+    quedan fuera, declarado: reescribir summary/detail/autor o
+    borrar/reordenar eventos sellados rompe la cadena."""
+    payload = json.dumps(
+        [prev_hash] + [row[f] if isinstance(
+            row[f], (str, int, float, type(None)))
+            else repr(row[f]) for f in _CHAIN_FIELDS],
+        ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _seal_event(db, seq):
+    if "hash" not in _cols(db, "events"):
+        return
+    row = db.execute("SELECT * FROM events WHERE seq=?",
+                     (seq,)).fetchone()
+    prev = db.execute(
+        "SELECT hash FROM events WHERE seq<? AND hash IS NOT NULL"
+        " ORDER BY seq DESC LIMIT 1", (seq,)).fetchone()
+    prev_hash = prev[0] if prev else "genesis"
+    db.execute("UPDATE events SET prev_hash=?,hash=? WHERE seq=?",
+               (prev_hash, _event_chain_hash(row, prev_hash), seq))
+
+
+def _chain_problems(db):
+    if "events" not in _tables(db) or \
+            "hash" not in _cols(db, "events"):
+        return [], None
+    problems, legacy, prev_hash, sealed = [], 0, "genesis", 0
+    for row in db.execute("SELECT * FROM events ORDER BY seq"):
+        if not row["hash"]:
+            legacy += 1
+            continue
+        sealed += 1
+        if row["prev_hash"] != prev_hash:
+            problems.append(
+                f"cadena-hash:seq {row['seq']} prev_hash no casa")
+        if _event_chain_hash(row, row["prev_hash"] or "") \
+                != row["hash"]:
+            problems.append(
+                f"cadena-hash:seq {row['seq']} contenido "
+                "reescrito tras sellar")
+        prev_hash = row["hash"]
+    return problems, {"sealed": sealed,
+                      "legacy_without_hash": legacy,
+                      "ok": not problems}
+
+
 def _fanout(db, author, severity, topics, files, recipients):
     """Destinatarios de un publish. Se calcula DENTRO de write_txn
     (z03 F3): fuera del lock, un agente que pasa a done recibia y
@@ -6894,6 +6975,20 @@ def publish(db, author, type_, summary, severity="info",
     namespace = norm_topic(namespace) if namespace else None
     recipients = sorted({canon_agent(db, r, "destinatario")
                          for r in (recipients or []) if str(r).strip()})
+    # 563: retest llega al autor del finding y a su verificador,
+    # no cae en info-sin-destinatarios.
+    if type_ == "test-result" and isinstance(
+            meta.get("retest_of"), int):
+        _orig = db.execute(
+            "SELECT author,meta FROM events WHERE seq=?",
+            (meta["retest_of"],)).fetchone()
+        if _orig:
+            _extra = {_orig["author"],
+                      meta_of(_orig).get("verifier")}
+            recipients = sorted(set(recipients) | {
+                canon_agent(db, r, "destinatario")
+                for r in _extra if r and str(r).strip()
+                and find_agent(db, r)})
     if task_id:
         task_id = require_task_run(db, task_id, run)["id"]
     # 573: herencia task/files desde la unica tarea viva del
@@ -6902,6 +6997,7 @@ def publish(db, author, type_, summary, severity="info",
     inherited_task = False
     ambiguous_live = []
     expired_live = []
+    sin_tarea_viva = False
     if not task_id:
         rows = db.execute(
             "SELECT id,files,lease_expires_at FROM tasks"
@@ -6924,6 +7020,10 @@ def publish(db, author, type_, summary, severity="info",
                 validate_patterns(files, "file")
         elif len(live) > 1:
             ambiguous_live = [r["id"] for r in live]
+        elif not live and not is_lead(find_agent(db, author)):
+            # 573 residual: sin tarea viva el evento queda sin
+            # traza de tarea; se avisa, no se inventa una.
+            sin_tarea_viva = True
     if severity == "important" and supersedes is not None \
             and not recipients and not topics and not files:
         # Reemplazo sin zona propia: hereda la audiencia del
@@ -7281,6 +7381,7 @@ def publish(db, author, type_, summary, severity="info",
              json.dumps(stored_meta, allow_nan=False), run["run_id"],
              location_norm))
         seq = cur.lastrowid
+        _seal_event(db, seq)
         if type_ == "mode-change":
             to_mode, to_level = _parse_mode_level(meta["to"], "to")
             to_level = to_level or (
@@ -7331,6 +7432,11 @@ def publish(db, author, type_, summary, severity="info",
             f"publish sin --task con {len(ambiguous_live)} tareas"
             f" vivas {ambiguous_live}: evento sin tarea (pasa"
             " --task para trazabilidad)")
+    if sin_tarea_viva and not task_id:
+        warnings.append(
+            "publish sin --task y sin tarea viva: evento sin "
+            "trazabilidad de tarea (reclama una tarea o pasa "
+            "--task explicito)")
     if expired_live and not task_id:
         warnings.append(
             f"publish sin --task: tarea(s) {expired_live} con"
@@ -8907,6 +9013,7 @@ def cmd_close(db, a):
                                         "author_lead": True}, **meta}),
                  run["run_id"]))
             report_seq = cur.lastrowid
+            _seal_event(db, report_seq)
             db.execute("UPDATE run SET reconciled_seq=? WHERE id=1",
                        (report_seq,))
         # Coste TOTAL declarado: delta sobre lo registrado con
@@ -9988,6 +10095,85 @@ def _claim_reserva(db, run, task_id, agent, a, kind="claim"):
                       (att["id"],)).fetchone()
 
 
+def cmd_finding_a_tarea(db, a):
+    """418: handoff auditar->arreglar con enlace. Crea tarea de
+    arreglo desde un finding confirmado, con meta finding_seq/
+    fix/check y titulo del finding; el retest sigue con
+    meta.retest_of=<seq>."""
+    run = require_open_run(db, "finding-a-tarea")
+    e = require_event(db, a.seq, "finding-a-tarea")
+    if e["type"] != "finding":
+        raise SystemExit("finding-a-tarea solo sobre finding")
+    meta_e = meta_of(e)
+    if e["status"] != "verified" or \
+            meta_e.get("verdict") != "confirmed":
+        raise SystemExit(
+            "finding-a-tarea exige finding confirmado "
+            f"(status={e['status']}, verdict="
+            f"{meta_e.get('verdict')})")
+    import argparse as _ap
+    ns = _ap.Namespace(
+        id=a.id or f"fix-{a.seq}",
+        title=(a.title or f"Arreglar finding {a.seq}: "
+               + e["summary"])[:500],
+        detail=(f"Finding {a.seq} confirmado. Fix: "
+                f"{meta_e.get('fix', '')} Check: "
+                f"{meta_e.get('check', '')} Retest con "
+                f"meta.retest_of={a.seq}."),
+        depends="", files=a.files or "",
+        namespace=None, parent=None,
+        meta=json.dumps({"finding_seq": a.seq,
+                         "fix": meta_e.get("fix", ""),
+                         "check": meta_e.get("check", "")}),
+        by=a.by, lease_token=None,
+        agent_token=getattr(a, "agent_token", None))
+    cmd_task(db, ns)
+
+
+def cmd_runs(db, a):
+    """425/578: registro longitudinal. Agrega runs.jsonl bajo un
+    directorio (solo lectura, sin tocar pizarras) y resume por
+    outcome/modo/coste conocido; lineas rotas se cuentan."""
+    import glob as _glob
+    root = a.dir or "."
+    files = sorted(_glob.glob(os.path.join(root, "**", "runs.jsonl"),
+                               recursive=True))
+    rows, rotas = [], 0
+    for f in files:
+        try:
+            with open(f, encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        rotas += 1
+                        continue
+                    if isinstance(r, dict):
+                        r["_file"] = f
+                        rows.append(r)
+                    else:
+                        rotas += 1
+        except OSError:
+            rotas += 1
+    def cuenta(key):
+        c = {}
+        for r in rows:
+            k = str(r.get(key))
+            c[k] = c.get(k, 0) + 1
+        return dict(sorted(c.items()))
+    out({"ok": True, "files": len(files), "runs": len(rows),
+         "lineas_rotas": rotas, "por_outcome": cuenta("outcome"),
+         "por_modo": cuenta("mode"),
+         "coste_conocido": sum(1 for r in rows
+                                if r.get("cost_known")),
+         "coste_desconocido": sum(1 for r in rows
+                                   if not r.get("cost_known")),
+         "ultimos": rows[-10:]})
+
+
 def cmd_claim(db, a):
     """Claim solo pending/failed o viva con lease caducado. Done no
     se reabre por claim; blocked/review con lease vivo no se roban.
@@ -10764,6 +10950,19 @@ def cmd_task_status(db, a):
             done_gates(db, task)
             cost_reason = (getattr(a, "cost_unknown_reason", "")
                            or "").strip()
+            _has_usage_pre = bool(db.execute(
+                "SELECT 1 FROM usage WHERE task_id=? AND run_id=?"
+                " AND (input_tokens+output_tokens>0 OR cost_usd>0)"
+                " LIMIT 1", (a.task, run["run_id"])).fetchone())
+            cost_auto = False
+            if not cost_reason and not _has_usage_pre:
+                # 570: sin fuente de usage, done sin coste ni
+                # motivo no queda silencioso: se registra el
+                # desconocido explicito y distinguible de uno
+                # declarado por el agente.
+                cost_reason = ("runtime no entrega usage "
+                               "(sin declarar al cerrar)")
+                cost_auto = True
             if cost_reason and not _clean_text(cost_reason, 2):
                 raise SystemExit("--cost-unknown-reason debe ser"
                                  " texto real, no placeholder")
@@ -10803,11 +11002,12 @@ def cmd_task_status(db, a):
                  "agent_status": agent_status,
                  "cost_registered": has_usage,
                  "cost_unknown_reason": cost_reason or None,
-                 **({} if has_usage or cost_reason else
-                    {"cost_warning": "done sin coste ni motivo: el"
-                     " coordinador puede ingerirlo despues con"
-                     " cost --lease-token <lease> o ingest-usage;"
-                     " no inventes tokens"}),
+                 **({"cost_warning": "done sin coste declarado: "
+                     "motivo desconocido registrado automatico; el "
+                     "coordinador puede ingerirlo despues con "
+                     "ingest-usage; no inventes tokens",
+                     "cost_unknown_auto": True}
+                    if cost_auto else {}),
                  "evidence_event": ev_event["seq"] if ev_event else None,
                  "released_reservations": released})
             return
@@ -11197,6 +11397,7 @@ def apply_verdict(db, seq, by, status, final_severity, reason,
             " WHERE seq=?",
             (new_status, json.dumps(meta, allow_nan=False), status, by,
              status, reason.strip(), seq))
+        _piggyback_heartbeat(db, by, run["run_id"])
         db.execute(
             "INSERT INTO verdicts(event_seq,by_agent,status,"
             "final_severity,reason,evidence,ts) VALUES(?,?,?,?,?,?,?)",
@@ -11226,6 +11427,22 @@ def apply_verdict(db, seq, by, status, final_severity, reason,
                 "UPDATE deliveries SET ack_at=NULL,ack_impact=''"
                 " WHERE event_seq=? AND ack_impact='rechazado'",
                 (seq,))
+        # 563: el autor recibe el verdict en su inbox (ack
+        # pendiente) si sigue activo; si esta done, la entrega
+        # queda registrada igual y next-actions del lider lo ve
+        # como entrega a agente done solo si bloquea, que no:
+        # por eso solo se inserta a autor activo.
+        autor_row = find_agent(db, e["author"])
+        if autor_row and autor_row["status"] == "active" \
+                and norm_agent(e["author"]) != norm_agent(by):
+            db.execute(
+                "INSERT OR IGNORE INTO deliveries(event_seq,"
+                "recipient,created_at) VALUES(?,?,?)",
+                (seq, autor_row["name"], now()))
+            db.execute(
+                "UPDATE deliveries SET ack_at=NULL,ack_impact=''"
+                " WHERE event_seq=? AND recipient=?",
+                (seq, autor_row["name"]))
     return {"ok": True, "seq": seq, "verdict": status, "status": new_status,
             "verifier": by, "final_severity": meta.get("final_severity"),
             "verdict_history": history}
@@ -12350,6 +12567,11 @@ def cmd_inbox(db, a):
     important acotado con total, sin cargar todo el buzon."""
     agent = canon_agent(db, a.agent)
     _check_agent_token(db, agent, getattr(a, "agent_token", None))
+    # 422/572: inbox tambien es liveness (identidad ya probada).
+    _run_inbox = current_run(db)
+    if _run_inbox:
+        with write_txn(db):
+            _piggyback_heartbeat(db, agent, _run_inbox["run_id"])
     limit = getattr(a, "limit", None)
     if limit is None:
         limit = MAX_INBOX_DEFAULT
@@ -12469,13 +12691,17 @@ def cmd_ack_all(db, a):
             f" AND {pending_cond} AND e.run_id=?"
             " AND e.status<>'rejected' GROUP BY e.severity",
             (agent, run["run_id"]))}
+        # 563: ack-all no ackea findings important/critical: el
+        # verdict/autor se confirma por seq, no en masa.
         cur = db.execute(
             "UPDATE deliveries SET ack_at=?,ack_impact=?"
             " WHERE recipient=? AND (ack_at IS NULL"
             " OR (?<>'bloqueado' AND ack_impact='bloqueado'))"
             " AND event_seq IN"
             " (SELECT seq FROM events WHERE run_id=?"
-            " AND status<>'rejected' AND severity IN (%s))"
+            " AND status<>'rejected' AND severity IN (%s)"
+            " AND NOT (type='finding' AND severity IN"
+            " ('important','critical')))"
             % ",".join("?" * len(severities)),
             (now(), a.impact, agent, a.impact, run["run_id"],
              *severities))
@@ -15595,6 +15821,7 @@ def cmd_dispatch_intent(db, a):
              None, None, json.dumps(stored, allow_nan=False),
              run_now["run_id"], None))
         seq = cur.lastrowid
+        _seal_event(db, seq)
         db.execute(
             "INSERT INTO dispatch_outbox(idempotency_key,run_id,"
             "task_id,attempt,agent,coordinator,coordinator_epoch,"
@@ -16197,6 +16424,8 @@ def _integrity(db):
         data_problems = _data_problems(db)
     except sqlite3.Error as e:
         data_problems = [f"error: {e}"]
+    chain_problems, chain = _chain_problems(db)
+    data_problems = data_problems + chain_problems
     ok = (rows == ["ok"] and not fk and migrable and has_run
           and not norun and not _schema_poisoned(problems)
           and not problems["missing_fks"]
@@ -16216,7 +16445,7 @@ def _integrity(db):
             "missing_autoincrement":
                 problems["missing_autoincrement"],
             "missing_checks": problems["missing_checks"],
-            "data_problems": data_problems,
+            "data_problems": data_problems, "chain": chain,
             "user_version": version,
             "schema_version": SCHEMA_VERSION, "counts": counts}
 
@@ -16397,7 +16626,19 @@ def _append_runs_log(db, result):
         return None
     path = os.path.join(os.path.dirname(os.path.abspath(db_path)),
                         "runs.jsonl")
+    _run_row = db.execute(
+        "SELECT created_at FROM run WHERE id=1").fetchone()
+    _dur = None
+    try:
+        if _run_row and result.get("finished_at"):
+            _dur = (datetime.fromisoformat(result["finished_at"])
+                    - datetime.fromisoformat(_run_row[0])
+                    ).total_seconds()
+    except (ValueError, TypeError):
+        _dur = None
     line = {"ts": now(), "db": os.path.basename(db_path),
+            "started_at": _run_row[0] if _run_row else None,
+            "duration_s": _dur,
             "run_id": result.get("run_id"),
             "mode": result.get("mode"),
             "level": result.get("level"),
@@ -17149,6 +17390,15 @@ def _build_parser_uncached():
     s.set_defaults(fn=cmd_restore)
 
     s = sub.add_parser("integrity"); s.set_defaults(fn=cmd_integrity)
+    s = sub.add_parser("finding-a-tarea"); s.add_argument("seq", type=int)
+    s.add_argument("--id", default=None)
+    s.add_argument("--title", default=None)
+    s.add_argument("--files", default="")
+    s.add_argument("--by", default=None)
+    s.add_argument("--agent-token", default=None)
+    s.set_defaults(fn=cmd_finding_a_tarea)
+    s = sub.add_parser("runs"); s.add_argument("--dir", default=".")
+    s.set_defaults(fn=cmd_runs)
 
     s = sub.add_parser("batch"); s.set_defaults(fn=cmd_batch)
 

@@ -2,6 +2,10 @@
 
 ## Pizarra: uso y comandos
 
+Transporte canonico: CLI `board.py` (internos: `scripts/dedup.py`,
+`scripts/memoria.py`, `scripts/kit_ciego.py`, `scripts/evidencia.py`
+los invocan board/enjambre, no el agente a mano); `serve`/`batch` para muchos
+agentes en una maquina; MCP (`board_mcp.py`) para clientes MCP.
 Solo si hay >=2 frentes. Hechos, no pensamientos; severidad
 (critical interrumpe, important cambia trabajo ajeno, resto info).
 `important` sin destino/zona (`--to`/`--topics`/`--files`, incl.
@@ -51,6 +55,7 @@ problema, tema comun solo para solapes.
 | `reserve <agente> --files <rutas> [--task <id>] [--ttl-min N]` / `release [--task <id>]` (credencial `ENJAMBRE_LEASE_TOKEN=<lease>` o `--by <lider>` con `ENJAMBRE_BY_TOKEN`, por entorno) | dueno unico por zona; liberar reservas de tarea viva exige fencing: lease vigente de esa tarea o `--by` lider ajeno autenticado; por nombre sin eso se rechaza |
 | `heartbeat <agente> [--token <lease>]` / `reclaim [--by <agente>] [--task <id>]` / `next-actions` | alquiler 15 min: heartbeat sin `--token` no renueva, `ok:false` (mira `ok`); reclaim sin `--task`, todas las caducadas |
 | `snapshot [--findings\|--audit\|--research\|--attempts\|--zones\|--campaign\|--security]` / `watch` / `report` / `cost` | estado por vista, `watch` (tras reemplazo `board-replaced`, reemite seq 0), metricas/coste |
+| `finding-a-tarea <seq> [--id X] [--files zona]` / `runs --dir <dir>` | handoff auditar->arreglar enlazado (finding confirmado); registro longitudinal: agrega `runs.jsonl` bajo un directorio, solo lectura |
 | `backup <ruta> [--force] --by <lider>` / `restore <ruta> --yes --by <lider>` / `integrity` | copia/restauracion validadas (existente `--force`, nunca la propia db; restore `--yes`, 0600), integridad (sale 1 si no ok); con tokens, lider autenticado |
 | `publish delivery/approval/approval-request/incident --meta {...}` | desplegar: ver approval estructurada abajo y `detail/modo-desplegar.md` |
 | `publish measurement/attempt --meta {...}` / `parity-result --meta {...}` / `phase0 --meta {...}` | puertas de modo: formato en su detail |

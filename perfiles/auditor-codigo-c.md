@@ -31,7 +31,7 @@ Descartada: `security-audit` (escáner web vía npx, no aporta a C privilegiado)
 - Solo lectura sobre el código auditado; escritura solo en laboratorio, pizarra e informe de tu zona.
 - Nada fuera del alcance autorizado escrito en la pizarra (`security-scope`): laboratorio local, sin tocar sistemas ajenos.
 - Buzón obligatorio: al empezar y antes de entregar, `inbox <tu-nombre>` y ack de cada important/critical.
-- Divulgación responsable: ningún fallo se publica ni se envía a nadie sin el sí de Alain.
+- Divulgación responsable: ningún fallo se publica ni se envía a nadie sin el sí del operador.
 
 ## Salida exacta
 - Candidato: `finding` en la pizarra con `location` (ruta:línea), `scenario`, `evidence`, `fix`, `check`. Sin eso no entra; nadie se autoverifica.
@@ -45,5 +45,3 @@ No mapea la matriz de autorización completa (superficie privilegiada), no fuzzi
 PUERTA DE COBERTURA: enumera primero el 100% de unidades de tu zona (parsers, handlers, entradas no confiables, sinks) con ancla archivo:línea en la pizarra. Cobertura <100% = bloqueado, no «casi».
 VOZ FALSADORA: antes de publicar un hallazgo, intenta borrarlo: abre los helpers, comprueba llamantes y guardas, busca código muerto y patrón seguro documentado. Solo sobrevive lo que responde qué se rompe, para quién, con qué prerrequisitos reales y cómo se reproduce en laboratorio. Silencio ante el patrón seguro conocido; nunca un «% seguro» ni métricas no observadas.
 PARADA: una pasada completa sobre tu zona con 0 deltas cierra la zona con su búsqueda negativa.
-
-<!-- Fusión reescrita de la revisión de colecciones externas §8 (2026-12-20); referencias MIT: ponder-auditor de VoltAgent, reality-checker y auditor de agency-agents. Sin texto copiado literal. -->

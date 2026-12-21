@@ -428,6 +428,32 @@ TOOLS = [
          "seq": _SEQ, "by": _REQ_STR, "reason": _NONEMPTY,
          "evidence": _STR},
          ["seq", "by"])},
+    {"name": "board_dedup_candidates",
+     "description": "Pares candidatos a duplicado en lote (banda "
+                    "sugerir J>=0.30 / cola 0.15-0.30); solo sugiere, "
+                    "nunca fusiona. status=proposed por defecto: "
+                    "antes de asignar verificadores.",
+     "inputSchema": _schema({
+         "status": _enum({"proposed", "vigentes", "todos"}),
+         "band": _enum({"todas", "sugerir", "cola"}),
+         "limit": {"type": "integer", "minimum": 1,
+                   "maximum": 2000},
+         "repo": _NONEMPTY})},
+    {"name": "board_dedup",
+     "description": "Fusiona un finding duplicado en su canonico "
+                    "(solo coordinador/lider autenticado): dup pasa "
+                    "a status duplicate, el canonico acumula "
+                    "variants[]. Reversible con board_undedup.",
+     "inputSchema": _schema({
+         "canonical": _SEQ, "dup": _SEQ, "by": _REQ_STR,
+         "reason": _REQ_STR, "by_token": _NONEMPTY},
+         ["canonical", "dup", "by", "reason"])},
+    {"name": "board_undedup",
+     "description": "Deshace una fusion dedup (solo coordinador): "
+                    "el duplicado vuelve a su estado previo.",
+     "inputSchema": _schema({
+         "dup": _SEQ, "by": _REQ_STR, "by_token": _NONEMPTY},
+         ["dup", "by"])},
     {"name": "board_answer",
      "description": "Responde una pregunta (evento question) al autor.",
      "inputSchema": _schema({"seq": _SEQ, "author": _REQ_STR, "text": _REQ_STR},
@@ -600,6 +626,9 @@ _TOOL_TITLES = {
     "board_task_status": "Estado de tarea",
     "board_reserve": "Reservar zona", "board_release": "Liberar zona",
     "board_verdict": "Veredicto", "board_reject": "Rechazar hallazgo",
+    "board_dedup_candidates": "Candidatos duplicado",
+    "board_dedup": "Fusionar duplicado",
+    "board_undedup": "Deshacer fusion",
     "board_answer": "Responder pregunta",
     "board_heartbeat": "Latido", "board_reclaim": "Recuperar caducadas",
     "board_context": "Contexto", "board_snapshot": "Estado pizarra",
@@ -611,7 +640,8 @@ _TOOL_TITLES = {
     "board_integrity": "Integridad", "board_close": "Cerrar run",
 }
 _READ_ONLY_TOOLS = {"board_snapshot", "board_next_actions",
-                    "board_report", "board_integrity"}
+                    "board_report", "board_integrity",
+                    "board_dedup_candidates"}
 _DESTRUCTIVE_TOOLS = {"board_init", "board_close", "board_backup",
                       "board_restore"}
 _IDEMPOTENT_TOOLS = _READ_ONLY_TOOLS | {"board_ack", "board_ack_all",
@@ -1199,7 +1229,7 @@ def call_tool(db, name, args, inflight=None):
         _cred("agent_token", "ENJAMBRE_AGENT_TOKEN")
     if t in ("board_agent", "board_agent_status", "board_cost",
              "board_release", "board_backup", "board_restore",
-             "board_claim"):
+             "board_claim", "board_dedup", "board_undedup"):
         _cred("by_token", "ENJAMBRE_BY_TOKEN")
     if t in ("board_task", "board_claim", "board_task_status",
              "board_release", "board_cost"):
@@ -1396,6 +1426,27 @@ def call_tool(db, name, args, inflight=None):
         _add(argv, "--reason", _opt_str(t, args, "reason", nonempty=True))
         _add(argv, "--evidence", _opt_str(t, args, "evidence"))
         _pos(argv, _req_int(t, args, "seq", 1))
+    elif t == "board_dedup_candidates":
+        _check_args(t, args, ("status", "band", "limit", "repo"))
+        argv = ["dedup-candidates"]
+        _add(argv, "--status", _opt_enum(
+            t, args, "status", {"proposed", "vigentes", "todos"}))
+        _add(argv, "--band", _opt_enum(
+            t, args, "band", {"todas", "sugerir", "cola"}))
+        _add(argv, "--limit", _opt_int(t, args, "limit", 1, 2000))
+        _add(argv, "--repo", _opt_str(t, args, "repo", nonempty=True))
+    elif t == "board_dedup":
+        _check_args(t, args, ("canonical", "dup", "by", "reason"))
+        argv = ["dedup"]
+        _add(argv, "--canonical", _req_int(t, args, "canonical", 1))
+        _add(argv, "--dup", _req_int(t, args, "dup", 1))
+        _add(argv, "--by", _req_str(t, args, "by"))
+        _add(argv, "--reason", _req_str(t, args, "reason"))
+    elif t == "board_undedup":
+        _check_args(t, args, ("dup", "by"))
+        argv = ["undedup"]
+        _add(argv, "--dup", _req_int(t, args, "dup", 1))
+        _add(argv, "--by", _req_str(t, args, "by"))
     elif t == "board_answer":
         _check_args(t, args, ("seq", "author", "text"))
         argv = _pos(["answer"], _req_int(t, args, "seq", 1),

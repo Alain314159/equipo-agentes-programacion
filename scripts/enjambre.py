@@ -27,13 +27,21 @@ en ella) y el plan solo puede estrechar los permisos (contencion de
 patrones glob real, por NFA: estrechar nunca amplia). fs y write son
 coherentes: solo-lectura/lab solo escriben en lab/** e informe/**.
 Claves desconocidas de plan/agente/tarea/manifiesto se rechazan (un typo
-no desactiva una puerta). Presupuesto de arranque: `presupuesto_bytes`
+no desactiva una puerta). Topes duros (leccion Capy 2): `limites`
+{max_agentes, max_coste_usd, max_tiempo_s} del plan, todo-o-nada, se
+comprueba en codigo en validate y otra vez en launch antes de
+despachar (agentes reales, suma de coste_estimado_usd de las tareas,
+tiempo_estimado_s por trabajo; ausente/mal tipado = rechazo, nunca
+limite infinito). Presupuesto de arranque: `presupuesto_bytes`
 del plan (por agente, brief+skills+todo lo que el brief manda leer:
 SKILL.md, detail del modo, detail/pizarra.md y detail/verificacion.md,
 y detail/brief.md al coordinador de equipo; tokens ~bytes/4) es
 puerta en validate y en launch sobre el MISMO estimado canonico
-(brief con ruta de db canonica y token de longitud real: la ruta real
-de la db no mueve la frontera validate-ok/launch-err, seq 599/560).
+(brief con ruta de db canonica larga y token de longitud real: la
+ruta real de la db no mueve la frontera validate-ok/launch-err y el
+estimado cubre el brief real salvo db de >201 caracteres, cuyo
+exceso suma launch, seq 599/560/740; detail/brief.md se cuenta a
+todo el equipo, no solo al coordinador, seq 740).
 Sin presupuesto en el plan, el defecto solo avisa en brief/registro:
 81920, porque el arranque medido del perfil de seguridad mas caro
 (coordinador) tras la integracion R3 (docs e09 + brief e02/e04)
@@ -42,7 +50,9 @@ y el defecto anterior (32768, luego 73728) dejaba los perfiles de
 seguridad sobre el aviso (seq 560/601). El brief manda leer esa
 lectura con rutas absolutas, ensena inbox --digest/ack-all y el
 ejemplo JSON de meta test-result, cita las zonas con shlex.quote,
-usa B="..." y $B ejecutable literal en bash (seq 598), la clave de
+define B como funcion bash con rutas citadas y $B ejecutable literal
+(seq 598/735: B="..." se partia y ejecutaba $(...) con rutas
+especiales), la clave de
 coste lleva sha256(lease_token) y nunca el lease en claro (seq 564)
 y solo da el bloque de cierre (close) al coordinador. La tarea integration del
 coordinador no exige exec (coordina, no ejecuta en lab; la contencion
@@ -55,27 +65,39 @@ validate+registro. Frontera OS opcional y gratuita donde exista
 bubblewrap: `comando_solo_lectura()` y el CLI `exec` (cableado en el
 brief de agentes solo-lectura/lab, seq 597) envuelven un comando con
 lectura acotada (sistema minimo /usr + ficheros de /etc declarados +
-zona/lectura declarada en solo-lectura; home y el resto de / no
-existen dentro, asi que sockets Unix de fuera y secretos del home son
-inalcanzables, seq 596), pid/ipc/uts propios, capabilities fuera,
-/tmp privado, entorno limpio (--clearenv con allowlist PATH/HOME/
-TMPDIR/LANG/TERM/PYTHONDONTWRITEBYTECODE + env_extra/heredar
-declarados), --new-session, fds heredados >2 cerrados por un shim
-antes de exec y hardlinks/sockets preplantados en los escribibles
-rechazados al envolver (seq 602). Escribibles por allowlist de raiz
-(seq 594): contenidos en `raiz_permitida` validada (nunca /, home,
-sistema, sensibles del home, repo ni ancestros: la raiz no legitima
-fuera del lab/zona) o, sin raiz, en el cwd-zona valido o bajo el
-tmpdir del sistema; /etc, /usr, /var, ~/.ssh, ~/.config y /dev se
-rechazan siempre. Sin red salvo red=True: si --unshare-net no
-funciona aqui es fail-closed (SystemExit) salvo que el operador
-declare permitir_red_sin_aislar=True, que avisa de que red y sockets
-abstractos NO quedan aislados. Residuales declarados: un socket
-dentro de la zona/lectura declarada sigue alcanzable y la zona
-legible incluye su .git. Devuelve lista para subprocess sin shell.
+zona/lectura declarada en solo-lectura, con chequeo de ancestro
+tambien en lectura: /home, /tmp, ~/workspace y el padre de la zona
+se rechazan, seq 733; home y el resto de / no existen dentro, asi
+que sockets Unix de fuera y secretos del home son inalcanzables,
+seq 596), pid/ipc/uts propios, capabilities fuera, /tmp privado
+acotado (--size) y rlimits de fichero/memoria (seq 741; el lab no
+tiene cuota total), entorno limpio (--clearenv con allowlist PATH/
+HOME/TMPDIR/LANG/TERM/PYTHONDONTWRITEBYTECODE + env_extra/heredar
+declarados sin secretos ni override ni carga de codigo, seq 746),
+--new-session, fds heredados >2 cerrados por un shim antes de exec,
+escaneo ruidoso fail-closed (seq 736) y hardlinks/sockets
+preplantados en los escribibles y hardlinks en lectura rechazados
+al envolver (seq 602/737). El CLI exec valida todo antes de crear
+nada (seq 734). Escribibles por allowlist de raiz (seq 594/733):
+contenidos en `raiz_permitida` validada (nunca /, home, sistema,
+sensibles del home, repo ni dentro del repo, dotdirs, /tmp a secas
+ni ancestros: la raiz no legitima fuera del lab/zona) o, sin raiz,
+en el cwd-zona valido o bajo el tmpdir del sistema; /etc, /usr,
+/var, ~/.ssh, ~/.config y /dev se rechazan siempre. Sin red salvo
+red=True: si --unshare-net no funciona aqui es fail-closed
+(SystemExit) salvo que el operador declare
+permitir_red_sin_aislar=True, que avisa de que red y sockets
+abstractos NO quedan aislados. Residuales declarados (seq 760):
+un socket dentro de la zona/lectura declarada sigue alcanzable,
+la zona legible incluye su .git sin escanear, stdin/stdout/stderr
+heredados van tal cual, TOCTOU entre generar y ejecutar el comando,
+y los flags del CLI exec los elige quien invoca (frontera impuesta
+solo si el padre fija el comando). Devuelve lista para subprocess
+sin shell.
 Sin bwrap, SystemExit claro: se declara, no se simula.
 """
-import argparse, contextlib, copy, difflib, errno, hashlib, importlib.util, io, json, os, re, secrets, shlex, shutil, stat, subprocess, sys, tempfile, unicodedata
+import argparse, contextlib, copy, difflib, errno, hashlib, importlib.util, io, json, math, os, re, secrets, shlex, shutil, stat, subprocess, sys, tempfile, unicodedata
+from decimal import Decimal
 from functools import lru_cache
 
 AQUI = os.path.dirname(os.path.realpath(__file__))
@@ -107,12 +129,18 @@ KINDS_EXEC = {"test": "lab", "integration": "lab", "deploy": "si"}
 KINDS_RED = {"deploy", "campaign"}
 CLAVES_PLAN = {"objective", "mode", "level", "acceptance", "agents",
                "tasks", "coordinator", "perfiles_dir", "skills_dir",
-               "presupuesto_bytes"}
+               "presupuesto_bytes", "limites"}
 CLAVES_AGENTE = {"name", "role", "perfil", "skills", "permisos",
                  "sin_perfil_motivo"}
 CLAVES_TAREA = {"id", "agent", "kind", "title", "files", "depends",
                 "reviews", "dentro", "fuera", "contrato", "evidencia",
-                "parada", "meta"}
+                "parada", "meta", "coste_estimado_usd",
+                "tiempo_estimado_s"}
+# Topes duros del plan (leccion Capy 2: limite por codigo antes de
+# despachar, no por prompt). `limites` es todo-o-nada: si viene,
+# exige los tres topes y cada tarea declara coste/tiempo estimados;
+# un tope ausente o mal tipado no es "sin limite", es error.
+CLAVES_LIMITES = {"max_agentes", "max_coste_usd", "max_tiempo_s"}
 # Aviso de arranque por agente (seq 560/601): medido tras la
 # integracion R3, el perfil de seguridad mas caro (coordinador)
 # arranca en 77.289 B contando brief+skills+SKILL/detail y los
@@ -507,7 +535,8 @@ def _meta_insegura(meta):
                    for c in x)
     reservadas = {"agent", "owner", "kind", "kind_original", "reviews",
                   "perfil", "permisos", "permisos_origen",
-                  "avisos_permisos"}
+                  "avisos_permisos", "limites", "coste_estimado_usd",
+                  "tiempo_estimado_s"}
     if reservadas & set(meta):
         return f"claves reservadas del lanzador {sorted(reservadas & set(meta))}"
     pila, vistos, n = [meta], set(), 0
@@ -722,11 +751,13 @@ def norm_permisos(raw, quien, errs):
     if "write" in raw:
         write = raw["write"]
         if not _lista_str(write) or any(
-                not w.strip() or "," in w or _rompe_linea(w)
+                not w.strip() or "," in w or "\\" in w
+                or _rompe_linea(w)
                 or len(w) > 256 or w.count("*") > 8
                 or len(w.split("/")) > 32 for w in write):
             errs.append(f"{quien}: permisos.write debe ser lista de rutas "
-                        "(<=256, <=32 segmentos, <=8 '*')")
+                        "(<=256, <=32 segmentos, <=8 '*', sin backslash: "
+                        "en Linux no es separador, seq 764)")
             write = []
         write = [norm_zona(w) for w in write]
         if any(not w or w == ".." or w.startswith("../") or w.startswith("/")
@@ -1079,6 +1110,133 @@ def _claves_desconocidas(obj, validas, quien, errs):
                     + "; un typo no debe desactivar una puerta en silencio")
 
 
+def _entero_positivo(v):
+    return isinstance(v, int) and not isinstance(v, bool) and v > 0
+
+
+def _numero_no_negativo(v):
+    # bool es subclase de int y NaN/inf vienen de JSON (NaN/Infinity
+    # los acepta json.load): ninguno es un tope, todos se rechazan.
+    return isinstance(v, (int, float)) and not isinstance(v, bool) \
+        and math.isfinite(v) and v >= 0
+
+
+def _errores_limites(p):
+    """Topes duros Capy 2, comprobados en validate y otra vez en
+    launch antes de tocar el FS (launch sin validate no despacha):
+    max_agentes contra la lista real, suma de coste_estimado_usd de
+    las tareas contra max_coste_usd y tiempo_estimado_s de cada
+    tarea contra max_tiempo_s (por trabajo). Sin `limites` no hay
+    topes (planes legados), pero coste/tiempo declarados en una
+    tarea se tipan igual: un negativo/bool/string no pasa en
+    silencio. Con `limites`, los tres topes y la estimacion de cada
+    tarea son obligatorios: ausente = rechazo, no limite infinito."""
+    errs = []
+    tasks = p.get("tasks") if isinstance(p.get("tasks"), list) else []
+    for t in tasks:
+        if not isinstance(t, dict):
+            continue
+        tid = t.get("id")
+        if "coste_estimado_usd" in t and not _numero_no_negativo(
+                t["coste_estimado_usd"]):
+            errs.append(f"{tid}: coste_estimado_usd debe ser numero "
+                        f"finito >=0, no {t['coste_estimado_usd']!r}")
+        if "tiempo_estimado_s" in t and not _entero_positivo(
+                t["tiempo_estimado_s"]):
+            errs.append(f"{tid}: tiempo_estimado_s debe ser entero "
+                        f"positivo (segundos), no "
+                        f"{t['tiempo_estimado_s']!r}")
+    if "limites" not in p:
+        return errs
+    limites = p["limites"]
+    if not isinstance(limites, dict):
+        return errs + ["limites debe ser objeto "
+                       "{max_agentes, max_coste_usd, max_tiempo_s}"]
+    _claves_desconocidas(limites, CLAVES_LIMITES, "limites", errs)
+    for clave in sorted(CLAVES_LIMITES - set(limites)):
+        errs.append(f"limites.{clave} ausente: limites es todo-o-nada "
+                    "(los tres topes o ninguno; un tope ausente no "
+                    "es limite infinito)")
+    max_agentes = limites.get("max_agentes")
+    if "max_agentes" in limites and not _entero_positivo(max_agentes):
+        errs.append(f"limites.max_agentes debe ser entero positivo, "
+                    f"no {max_agentes!r}")
+        max_agentes = None
+    max_coste = limites.get("max_coste_usd")
+    if "max_coste_usd" in limites and not (
+            _numero_no_negativo(max_coste) and max_coste > 0):
+        errs.append(f"limites.max_coste_usd debe ser numero finito "
+                    f">0, no {max_coste!r}")
+        max_coste = None
+    max_tiempo = limites.get("max_tiempo_s")
+    if "max_tiempo_s" in limites and not _entero_positivo(max_tiempo):
+        errs.append(f"limites.max_tiempo_s debe ser entero positivo "
+                    f"(segundos por trabajo), no {max_tiempo!r}")
+        max_tiempo = None
+    agents = p.get("agents") if isinstance(p.get("agents"), list) else []
+    if max_agentes is not None and len(agents) > max_agentes:
+        errs.append(f"limites.max_agentes={max_agentes} superado: el "
+                    f"plan despacha {len(agents)} agentes; recorta "
+                    "el equipo o sube el tope en el plan")
+    total_coste = Decimal(0)
+    for t in tasks:
+        if not isinstance(t, dict):
+            continue
+        tid = t.get("id")
+        if "coste_estimado_usd" not in t:
+            errs.append(f"{tid}: falta coste_estimado_usd (limites."
+                        "max_coste_usd lo exige en cada tarea; sin "
+                        "estimacion no hay tope que comprobar)")
+        elif _numero_no_negativo(t["coste_estimado_usd"]):
+            total_coste += Decimal(str(t["coste_estimado_usd"]))
+        if "tiempo_estimado_s" not in t:
+            errs.append(f"{tid}: falta tiempo_estimado_s (limites."
+                        "max_tiempo_s lo exige en cada tarea; sin "
+                        "estimacion no hay tope que comprobar)")
+        elif max_tiempo is not None and _entero_positivo(
+                t["tiempo_estimado_s"]) \
+                and t["tiempo_estimado_s"] > max_tiempo:
+            errs.append(f"{tid}: tiempo_estimado_s="
+                        f"{t['tiempo_estimado_s']} supera limites."
+                        f"max_tiempo_s={max_tiempo} por trabajo; "
+                        "parte la tarea o sube el tope en el plan")
+    if max_coste is not None and total_coste > Decimal(str(max_coste)):
+        errs.append(f"limites.max_coste_usd={max_coste} superado: la "
+                    f"suma de coste_estimado_usd de las tareas es "
+                    f"{total_coste}; recorta alcance o sube el tope "
+                    "en el plan")
+    return errs
+
+
+def _objective_placeholder(objetivo):
+    """Placeholder exacto o con sufijo de relleno (seq 764): 'TODO:
+    definir...', 'TBD pendiente', 'placeholder de relleno'. Un
+    objetivo real que empieza por 'Todo el equipo...' no es
+    placeholder: 'todo'/'pendiente' solo cuentan con separador o
+    si todo el texto es vocabulario de relleno."""
+    plano = unicodedata.normalize("NFKD", objetivo).encode(
+        "ascii", "ignore").decode().casefold()
+    palabras = re.findall(r"[a-z0-9]+", plano)
+    if not palabras:
+        return True
+    compacto = "".join(palabras)
+    if compacto in ("todo", "tbd", "placeholder", "xxx", "xxxx",
+                    "pendiente", "sinobjetivo"):
+        return True
+    if palabras[0] in ("tbd", "placeholder", "xxx", "xxxx"):
+        return True
+    if palabras[:2] == ["sin", "objetivo"]:
+        return True
+    if re.match(r"\s*(todo|pendiente)\s*[:\-–—]", plano):
+        return True
+    relleno = {"todo", "tbd", "placeholder", "pendiente", "sin",
+               "objetivo", "definir", "por", "de", "completar",
+               "rellenar", "escribir", "determinar", "relleno",
+               "esto", "es", "un", "una", "el", "la", "explicativo"}
+    return bool({"todo", "tbd", "placeholder", "pendiente"}
+                & set(palabras)) and set(palabras) <= relleno
+
+
 def _errores_permisos_tarea(t, kind, zonas, info, es_coordinador=False):
     """Matriz kind->capacidades contra permisos efectivos. Sin permisos
     (legado fuera de seguridad) no hay puerta, como antes."""
@@ -1115,17 +1273,18 @@ def _rutas_lectura(mode, es_coordinador=False, equipo=True):
     """Todo lo que el brief manda leer (401 + seq 560): SKILL.md,
     detail del modo y los comunes que SKILL manda a un equipo
     (pizarra para publicar/ack/cerrar, verificacion para verificar/
-    revisar; brief.md, la plantilla de delegacion, solo al
-    coordinador de equipo, que es quien delega). El presupuesto
-    cuenta exactamente esta lista: ni menos (subcuenta 560) ni
-    lectura que nadie mando."""
+    revisar y brief.md, la plantilla de delegacion que SKILL manda
+    al montar equipo >=2 frentes: seq 740, se cuenta a todo el
+    equipo, no solo al coordinador). El presupuesto cuenta
+    exactamente esta lista: ni menos (subcuenta 560/740) ni lectura
+    que nadie mando."""
     rutas = [os.path.join(PERFILES_DEFECTO, "SKILL.md"),
              os.path.join(PERFILES_DEFECTO, "detail",
                           f"modo-{mode}.md"),
              os.path.join(PERFILES_DEFECTO, "detail", "pizarra.md"),
              os.path.join(PERFILES_DEFECTO, "detail",
                           "verificacion.md")]
-    if es_coordinador and equipo:
+    if equipo:
         rutas.append(os.path.join(PERFILES_DEFECTO, "detail",
                                   "brief.md"))
     return rutas
@@ -1139,9 +1298,16 @@ def _bytes_lectura(mode, es_coordinador=False, equipo=True):
 
 # Ruta canonica de db para el estimado de arranque: validate no conoce
 # la --db de launch y la ruta real movia el total 453 B entre validate
-# y launch (seq 599). El estimado es el mismo numero en los dos; el
-# brief real difiere solo en la longitud de la ruta de la db.
-_DB_CANONICA = "/board.db"
+# y launch (seq 599). El estimado es el mismo numero en los dos. La
+# canonica es larga a proposito (seq 740: con db de 240 caracteres el
+# brief real superaba el estimado en ~450 B/agente y presupuesto=
+# estimado pasaba los dos con el arranque real por encima): la ruta
+# de db entra dos veces en el brief (CONTEXTO y definicion de B), asi
+# que con canonica de 201 el estimado cubre cualquier db real de
+# hasta 201 caracteres; launch suma el exceso si la db real es mas
+# larga y la puerta del plan se aplica sobre ese total real.
+_DB_CANONICA = "/" + "d" * 191 + "/board.db"
+_DB_EN_BRIEF = 2  # CONTEXTO + definicion de B
 
 
 def _estimado_arranque(p, a_, info, coord):
@@ -1181,15 +1347,13 @@ def _validate(p, plan_dir=None):
         errs.append("objective maximo 4096 caracteres (cota de la pizarra)")
     if not _es_str(objetivo) or not objetivo.strip():
         errs.append("objective obligatorio (texto no vacio)")
-    elif re.sub(r"[^a-z0-9]", "", unicodedata.normalize(
-            "NFKD", objetivo).encode("ascii", "ignore").decode()
-            .casefold()) in ("todo", "tbd", "placeholder", "xxx",
-                             "xxxx", "pendiente", "sinobjetivo"):
-        # seq 600: objective=TODO validaba y launch creaba la pizarra
-        # con un objetivo placeholder. Solo el placeholder exacto: un
-        # objetivo corto real sigue valiendo.
+    elif _objective_placeholder(objetivo):
+        # seq 600/764: objective=TODO (o con sufijo de relleno:
+        # "TODO: definir...") validaba y launch creaba la pizarra
+        # con un objetivo placeholder. Un objetivo corto real sigue
+        # valiendo ("Todo el equipo revisa X" no es placeholder).
         errs.append(f"objective placeholder rechazado: {objetivo!r} "
-                    "(texto real, no TODO/TBD)")
+                    "(texto real, no TODO/TBD ni relleno)")
     elif _rompe_linea(objetivo):
         errs.append("objective de una linea (sin controles ni separadores "
                     "unicode U+2028/U+2029/U+0085: inyecta el brief)")
@@ -1210,6 +1374,7 @@ def _validate(p, plan_dir=None):
                                     and not _rompe_linea(p["perfiles_dir"])):
         errs.append("perfiles_dir texto no vacio de una linea")
     errs += errores_raices_declaradas(p, plan_dir)
+    errs += _errores_limites(p)
     agents = p.get("agents")
     if not isinstance(agents, list) or not agents:
         errs.append("agents debe ser lista no vacia"); agents = []
@@ -1278,6 +1443,12 @@ def _validate(p, plan_dir=None):
         errs += infos[nombre]["errs"]
     if len(set(nombres)) != len(nombres):
         errs.append("agentes duplicados")
+    elif len({n.casefold() for n in nombres}) != len(nombres):
+        # seq 764: a/A pasaban; briefs a.md/A.md colisionan en FS
+        # insensible a mayusculas y en la pizarra son casi el mismo.
+        errs.append("agentes que difieren solo en mayusculas "
+                    f"({sorted(nombres)}): nombres unicos sin "
+                    "distinguir mayusculas")
     presupuesto = p.get("presupuesto_bytes")
     if isinstance(presupuesto, int) and not isinstance(presupuesto, bool) \
             and presupuesto > 0:
@@ -1432,6 +1603,16 @@ def _validate(p, plan_dir=None):
         if len(files) > 64:
             errs.append(f"{tid}: files maximo 64 rutas")
         for f in files:
+            if "\\" in f:
+                # seq 764: src\..\lab\x.py normalizaba a lab/x.py y
+                # pasaba permisos lab/**, pero en Linux el literal
+                # con backslash es un fichero en la raiz de zona,
+                # fuera de lab. Backslash no es separador aqui.
+                errs.append(f"{tid}: file con backslash rechazado "
+                            f"{f!r} (en Linux no es separador: usa "
+                            "/; normalizarlo dejaba la zona real "
+                            "fuera de la declarada)")
+                continue
             if not f.strip() or "," in f or _rompe_linea(f) \
                     or len(f) > 256 or f.count("*") > 8 \
                     or len(f.split("/")) > 32:
@@ -1677,18 +1858,38 @@ _SENSIBLES_HOME = (".ssh", ".config", ".gnupg", ".aws", ".kube",
 _ETC_LECTURA = ("ld.so.cache", "passwd", "group", "hosts",
                 "nsswitch.conf", "resolv.conf", "localtime",
                 "ssl/certs", "gitconfig", "mime.types")
+# Shim dentro del sandbox: cierra fds heredados >2 (seq 602; 0/1/2
+# van tal cual, son la interfaz del comando: residual declarado
+# seq 760) y aplica rlimits de recursos (seq 741: tamano de
+# fichero, memoria virtual, CPU si se declara, core=0, nofile
+# acotado) antes de exec. argv: fsize as cpu comando...
 _CIERRA_FDS = (
-    "import os,sys\n"
+    "import os,resource,sys\n"
     "for n in os.listdir('/proc/self/fd'):\n"
     " fd=int(n)\n"
     " if fd>2:\n"
     "  try: os.close(fd)\n"
     "  except OSError: pass\n"
+    "fsize,memoria,cpu=(int(x) for x in sys.argv[1:4])\n"
+    "for recurso,valor in ((resource.RLIMIT_FSIZE,fsize),"
+    "(resource.RLIMIT_AS,memoria),(resource.RLIMIT_CORE,0)):\n"
+    " resource.setrlimit(recurso,(valor,valor))\n"
+    "if cpu:\n"
+    " resource.setrlimit(resource.RLIMIT_CPU,(cpu,cpu))\n"
+    "suave,duro=resource.getrlimit(resource.RLIMIT_NOFILE)\n"
+    "resource.setrlimit(resource.RLIMIT_NOFILE,"
+    "(min(suave,4096),duro))\n"
     "try:\n"
-    " os.execvp(sys.argv[1],sys.argv[1:])\n"
+    " os.execvp(sys.argv[4],sys.argv[4:])\n"
     "except OSError as e:\n"
-    " print('solo-lectura OS: no se puede ejecutar',sys.argv[1],e,"
+    " print('solo-lectura OS: no se puede ejecutar',sys.argv[4],e,"
     "file=sys.stderr); sys.exit(127)\n")
+# Recursos por defecto del sandbox (seq 741): /tmp tmpfs acotado y
+# rlimits; el lab bind no tiene cuota total (residual declarado:
+# muchos ficheros bajo el limite por fichero pueden llenar disco).
+TMPFS_DEFECTO_BYTES = 512 * 1024 * 1024
+LIMITE_FICHERO_DEFECTO_BYTES = 512 * 1024 * 1024
+LIMITE_MEMORIA_DEFECTO_BYTES = 4 * 1024 * 1024 * 1024
 
 
 def _motivo_raiz_invalida(real):
@@ -1701,16 +1902,75 @@ def _motivo_raiz_invalida(real):
     tmp = os.path.realpath(tempfile.gettempdir())
     if real == os.sep:
         return "es /"
-    if real in (home, repo, tmp):
+    if real in (home, repo, tmp, "/tmp"):
+        # seq 733: /tmp literal tambien con TMPDIR corto (exec
+        # --raiz /tmp creaba /tmp/lab y lo aceptaba como zona).
         return f"es {real} a secas (home/repo/tmpdir)"
     if _contenido_en(home, real) or _contenido_en(repo, real):
         return "es ancestro de home o del repo"
+    if _contenido_en(real, repo):
+        # seq 733: subdir del repo (repo/scripts) como zona.
+        return "esta dentro del repo de la skill"
+    if real == "/home" or (real.startswith("/home/")
+                           and not _contenido_en(real, home)):
+        return "es /home o el home de otro usuario"
+    if _contenido_en(real, home) and real != home:
+        primera = os.path.relpath(real, home).split(os.sep)[0]
+        if primera.startswith("."):
+            # seq 733: ~/.local (y cualquier dotdir del home).
+            return f"esta en ~/{primera} (dotdir del home)"
     for sistema in _RAICES_SISTEMA:
         if _contenido_en(real, sistema):
             return f"esta en la raiz de sistema {sistema}"
     for sensible in _SENSIBLES_HOME:
         if _contenido_en(real, os.path.join(home, sensible)):
             return f"esta en ~/{sensible}"
+    return None
+
+
+def _motivo_lectura_invalida(real, raiz=None):
+    """None si `real` puede declararse lectura; motivo si no
+    (seq 733: la lectura no chequeaba ancestro y /home, /tmp,
+    ~/workspace o el padre de la zona exponian home, sockets de
+    fuera y briefs ajenos). Una lectura valida es una zona
+    concreta: nunca /, ancestro de home/repo/zona, raiz de sistema
+    o de montaje a secas, /tmp a secas, home de otro, dotdir del
+    home, sensible, ni un directorio ancho directo del home o de /
+    salvo que sea la propia raiz declarada."""
+    home = os.path.realpath(os.path.expanduser("~"))
+    repo = os.path.realpath(PERFILES_DEFECTO)
+    tmp = os.path.realpath(tempfile.gettempdir())
+    if _contenido_en(home, real):
+        return "es / o ancestro del home (expone todo el home)"
+    if real != repo and _contenido_en(repo, real):
+        return "es ancestro del repo"
+    if raiz is not None and real != raiz and _contenido_en(raiz, real):
+        return "es ancestro de la zona (padre: expone hermanos, " \
+               "pizarra y briefs ajenos)"
+    if real in ("/tmp", tmp, "/mnt", "/media", "/home") \
+            or real in _RAICES_SISTEMA:
+        return f"es {real} a secas (raiz ancha/sistema/montaje)"
+    for sistema in ("/etc", "/dev", "/proc", "/sys", "/root",
+                    "/var", "/run"):
+        if _contenido_en(real, sistema):
+            return f"esta en la raiz de sistema {sistema} " \
+                   "(sockets/secretos)"
+    for sensible in _SENSIBLES_HOME:
+        if _contenido_en(real, os.path.join(home, sensible)):
+            return f"esta en ~/{sensible}"
+    if real.startswith("/home/") and not _contenido_en(real, home):
+        return "es el home de otro usuario"
+    if _contenido_en(real, home) and real != home:
+        primera = os.path.relpath(real, home).split(os.sep)[0]
+        if primera.startswith("."):
+            return f"esta en ~/{primera} (dotdir del home)"
+    es_raiz = (raiz is not None and (
+        real == raiz or _contenido_en(real, raiz))) \
+        or _contenido_en(real, repo)
+    if not es_raiz and (os.path.dirname(real) == home
+                        or os.path.dirname(real) == os.sep):
+        return "es un directorio ancho directo del home o de / " \
+               "(declara la zona concreta dentro)"
     return None
 
 
@@ -1722,7 +1982,18 @@ def _verificar_escribible(real, permitidos=()):
     lab/link -> ~/.ssh/id_rsa dejaria leer el secreto pese a la
     lectura acotada (y a socket/fifo hablaria con fuera)."""
     vistos = 0
-    for dirpath, dirnames, filenames in os.walk(real):
+
+    def _error_escaneo(e):
+        # seq 736: os.walk sin onerror callaba un subdir chmod 000
+        # con hardlink dentro y el comando se generaba igual. Lo
+        # que no se puede escanear no se envuelve: fail-closed.
+        raise SystemExit(
+            f"solo-lectura OS: no se puede escanear {e.filename} "
+            f"({e.strerror}); un escribible que no se puede "
+            "verificar entero no se envuelve (permisos/lab limpio)")
+
+    for dirpath, dirnames, filenames in os.walk(
+            real, onerror=_error_escaneo):
         for nombre in dirnames + filenames:
             vistos += 1
             if vistos > 200000:
@@ -1766,6 +2037,77 @@ def _verificar_escribible(real, permitidos=()):
                     "del lab antes de ejecutar)")
 
 
+def _verificar_lectura(real):
+    """Hardlink preplantado en la zona de lectura (seq 737): el
+    ro-bind no lo cubre y dentro se leia el inode de fuera pese a
+    la lectura acotada. Se rechaza al envolver, con escaneo
+    ruidoso (seq 736). Residual declarado: .git no se escanea
+    (objetos hardlinkados de un clon --local son normales y la
+    zona legible ya incluye su .git) y un socket dentro de la
+    zona sigue alcanzable."""
+    vistos = 0
+
+    def _error_escaneo(e):
+        raise SystemExit(
+            f"solo-lectura OS: no se puede escanear la lectura "
+            f"{e.filename} ({e.strerror}); una zona que no se "
+            "puede verificar entera no se envuelve")
+
+    for dirpath, dirnames, filenames in os.walk(
+            real, onerror=_error_escaneo):
+        if ".git" in dirnames:
+            dirnames.remove(".git")
+        for nombre in filenames:
+            vistos += 1
+            if vistos > 200000:
+                raise SystemExit(
+                    f"solo-lectura OS: lectura {real} demasiado "
+                    "grande para verificar hardlinks (>200000 "
+                    "ficheros); declara una zona mas concreta")
+            ruta = os.path.join(dirpath, nombre)
+            st = os.lstat(ruta)
+            if stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+                raise SystemExit(
+                    f"solo-lectura OS: hardlink preplantado en "
+                    f"lectura: {ruta} (nlink={st.st_nlink}; "
+                    "leerlo dentro saltaria la lectura acotada; "
+                    "copia el fichero o quitalo de la zona)")
+
+
+# Nombres de entorno que nunca entran al sandbox por heredar_env ni
+# env_extra (seq 746): secretos en cualquier capitalizacion,
+# override de la allowlist de clearenv y variables que cargan
+# codigo o apuntan a sockets del host.
+_ENV_RESERVADAS = {"PATH", "HOME", "TMPDIR",
+                   "PYTHONDONTWRITEBYTECODE"}
+_ENV_PELIGROSAS = {
+    "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP",
+    "PYTHONBREAKPOINT", "PYTHONINSPECT", "NODE_OPTIONS",
+    "RUBYOPT", "RUBYLIB", "PERL5OPT", "PERL5LIB", "BASH_ENV",
+    "ENV", "ZDOTDIR", "GIT_SSH", "GIT_SSH_COMMAND",
+    "SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY", "GNUPGHOME"}
+_ENV_SECRETO_RE = re.compile(
+    r"token|secret|passw|credential|api_?key|access_?key|"
+    r"private_?key|_key($|_)|session|cookie|bearer|(^|_)auth($|_)",
+    re.IGNORECASE)
+
+
+def _motivo_env_invalido(nombre):
+    """None si el nombre puede entrar al sandbox; motivo si no."""
+    if not isinstance(nombre, str) or not re.match(
+            r"^[A-Za-z_][A-Za-z0-9_]*$", nombre):
+        return "nombre invalido"
+    if nombre in _ENV_RESERVADAS:
+        return "pisa la allowlist de clearenv del sandbox"
+    if nombre.startswith(("LD_", "DYLD_", "GIT_CONFIG_")) \
+            or nombre in _ENV_PELIGROSAS:
+        return "carga codigo o apunta a un socket del host"
+    if _ENV_SECRETO_RE.search(nombre):
+        return "parece un secreto; el entorno del sandbox va limpio"
+    return None
+
+
 def _python_sistema():
     for candidato in (shutil.which("python3"), sys.executable,
                       "/usr/bin/python3"):
@@ -1778,28 +2120,49 @@ def _python_sistema():
 def comando_solo_lectura(argv, escribibles=(), red=False,
                          raiz_permitida=None,
                          permitir_red_sin_aislar=False,
-                         lectura=None, env_extra=None, heredar_env=()):
+                         lectura=None, env_extra=None, heredar_env=(),
+                         tmpfs_bytes=TMPFS_DEFECTO_BYTES,
+                         limite_fichero_bytes=
+                         LIMITE_FICHERO_DEFECTO_BYTES,
+                         limite_memoria_bytes=
+                         LIMITE_MEMORIA_DEFECTO_BYTES,
+                         limite_cpu_s=None):
     """Frontera OS gratuita (bubblewrap) para agentes solo-lectura/lab.
 
-    Lectura acotada (seq 596): dentro solo existen /usr, los ficheros
-    de /etc de _ETC_LECTURA, /dev y /proc minimos, /tmp privado, la
-    zona/lectura declarada en solo-lectura y los escribibles. Home y
-    el resto de / no existen: secretos del home y sockets Unix de
-    fuera son inalcanzables por ruta. Residual: un socket dentro de
-    la zona/lectura declarada sigue alcanzable, y la zona legible
-    incluye su .git.
-    Escribibles por allowlist de raiz (seq 594): con raiz_permitida,
-    contenidos en ella y la raiz validada (nunca /, home, sistema,
-    sensibles, repo ni ancestros); sin raiz, contenidos en el
+    Lectura acotada (seq 596/733): dentro solo existen /usr, los
+    ficheros de /etc de _ETC_LECTURA, /dev y /proc minimos, /tmp
+    privado acotado, la zona/lectura declarada en solo-lectura y los
+    escribibles. La lectura tambien chequea ancestro: /home, /tmp,
+    /mnt, ~/workspace, ~/.local, el padre de la zona y demas raices
+    anchas se rechazan, y una lectura dentro de un escribible no
+    queda escribible en silencio: se rechaza. Home y el resto de /
+    no existen: secretos del home y sockets Unix de fuera son
+    inalcanzables por ruta. Residuales declarados (seq 737/760):
+    un socket dentro de la zona/lectura declarada sigue alcanzable,
+    la zona legible incluye su .git (sin escanear: objetos
+    hardlinkados de clon --local), stdin/stdout/stderr heredados
+    van tal cual (interfaz del comando) y plantar un hardlink
+    entre generar el comando y ejecutarlo es TOCTOU.
+    Escribibles por allowlist de raiz (seq 594/733): con
+    raiz_permitida, contenidos en ella y la raiz validada (nunca /,
+    home, sistema, sensibles, repo ni dentro del repo, dotdirs del
+    home, /tmp a secas ni ancestros); sin raiz, contenidos en el
     cwd-zona valido o bajo el tmpdir del sistema. /etc, /usr, /var,
     ~/.ssh, ~/.config y /dev se rechazan siempre.
-    Entorno limpio (seq 596): --clearenv con allowlist (PATH, HOME y
-    TMPDIR=/tmp, PYTHONDONTWRITEBYTECODE=1, LANG/TERM/TZ del host) mas
-    env_extra y heredar_env declarados por nombre (nombres de secreto
-    rechazados). --new-session (sin tty de control: TIOCSTI fuera),
-    pid/ipc/uts propios, capabilities fuera, fds heredados >2 cerrados
-    por shim antes de exec (seq 602) y hardlinks/sockets preplantados
-    en escribibles rechazados al envolver.
+    Entorno limpio (seq 596/746): --clearenv con allowlist (PATH,
+    HOME y TMPDIR=/tmp, PYTHONDONTWRITEBYTECODE=1, LANG/TERM/TZ del
+    host) mas env_extra y heredar_env declarados por nombre;
+    secretos en cualquier capitalizacion, override de la allowlist
+    y variables que cargan codigo o apuntan a sockets (LD_*,
+    PYTHONPATH, SSH_AUTH_SOCK...) se rechazan en los dos.
+    Recursos (seq 741): /tmp tmpfs con --size y rlimits de fichero/
+    memoria/core/nofile (CPU si se declara) por shim; el lab bind
+    no tiene cuota total (residual: muchos ficheros bajo el limite
+    por fichero). --new-session (sin tty de control: TIOCSTI
+    fuera), pid/ipc/uts propios, capabilities fuera, fds heredados
+    >2 cerrados por shim antes de exec (seq 602), escaneo ruidoso
+    fail-closed (seq 736) y hardlinks/sockets preplantados en
+    escribibles y hardlinks en lectura rechazados al envolver.
     Sin red salvo red=True; si --unshare-net no funciona aqui,
     fail-closed salvo permitir_red_sin_aislar=True declarado, que
     avisa de que red y sockets abstractos NO quedan aislados.
@@ -1818,6 +2181,18 @@ def comando_solo_lectura(argv, escribibles=(), red=False,
     if isinstance(escribibles, str):
         raise SystemExit("comando_solo_lectura: escribibles lista de "
                          "directorios, no un texto")
+    for nombre_limite, valor in (
+            ("tmpfs_bytes", tmpfs_bytes),
+            ("limite_fichero_bytes", limite_fichero_bytes),
+            ("limite_memoria_bytes", limite_memoria_bytes)):
+        if not _entero_positivo(valor):
+            raise SystemExit(f"comando_solo_lectura: {nombre_limite} "
+                             f"entero positivo, no {valor!r} "
+                             "(los limites de recursos se suben, "
+                             "no se quitan)")
+    if limite_cpu_s is not None and not _entero_positivo(limite_cpu_s):
+        raise SystemExit(f"comando_solo_lectura: limite_cpu_s entero "
+                         f"positivo o None, no {limite_cpu_s!r}")
     raiz = None
     if raiz_permitida is not None:
         if not isinstance(raiz_permitida, str):
@@ -1877,7 +2252,10 @@ def comando_solo_lectura(argv, escribibles=(), red=False,
     if isinstance(lectura, str):
         raise SystemExit("comando_solo_lectura: lectura lista de "
                          "directorios, no un texto")
-    home = os.path.realpath(os.path.expanduser("~"))
+    # Zona de referencia para el chequeo de ancestro de lectura:
+    # la raiz declarada o el cwd-zona valido (seq 733).
+    zona_ref = raiz or (cwd if not _motivo_raiz_invalida(cwd)
+                        else None)
     lecturas = []
     for d in lectura:
         if not isinstance(d, str):
@@ -1887,21 +2265,26 @@ def comando_solo_lectura(argv, escribibles=(), red=False,
         if not os.path.isdir(real):
             raise SystemExit(f"solo-lectura OS: lectura no es "
                              f"directorio existente: {d}")
-        if real == os.sep or real == home or any(
-                _contenido_en(real, os.path.join(home, s))
-                for s in _SENSIBLES_HOME) or any(
-                _contenido_en(real, s) for s in
-                ("/etc", "/dev", "/proc", "/sys", "/root", "/var",
-                 "/run")):
+        motivo = _motivo_lectura_invalida(real, raiz=zona_ref)
+        if motivo:
             raise SystemExit(
-                f"solo-lectura OS: lectura {real} rechazada (/, home, "
-                "sensible o sistema con sockets/secretos); declara "
-                "la zona concreta")
-        if real not in lecturas and real not in reales:
+                f"solo-lectura OS: lectura {real} rechazada "
+                f"({motivo}); declara la zona concreta")
+        if any(_contenido_en(real, e) for e in reales):
+            # seq 733: lectura pedida ro dentro de un escribible
+            # quedaba escribible por orden de binds.
+            raise SystemExit(
+                f"solo-lectura OS: lectura {real} esta dentro de "
+                "un escribible y quedaria escribible pese a "
+                "pedirla ro; quita el escribible o declara la "
+                "lectura fuera de el")
+        if real not in lecturas:
             lecturas.append(real)
     for real in reales:
         _verificar_escribible(real, permitidos=reales + lecturas
                               + ["/usr"])
+    for real in lecturas:
+        _verificar_lectura(real)
     cmd = [bwrap, "--ro-bind", "/usr", "/usr"]
     for nombre in _ETC_LECTURA:
         src = os.path.join("/etc", nombre)
@@ -1913,7 +2296,8 @@ def comando_solo_lectura(argv, escribibles=(), red=False,
             cmd += ["--symlink", os.readlink(ruta), ruta]
         elif os.path.isdir(ruta):
             cmd += ["--ro-bind", ruta, ruta]
-    cmd += ["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+    cmd += ["--dev", "/dev", "--proc", "/proc",
+            "--size", str(tmpfs_bytes), "--tmpfs", "/tmp",
             "--die-with-parent", "--new-session",
             "--unshare-pid", "--unshare-ipc", "--unshare-uts",
             "--cap-drop", "ALL", "--clearenv",
@@ -1926,23 +2310,18 @@ def comando_solo_lectura(argv, escribibles=(), red=False,
         if os.environ.get(nombre):
             cmd += ["--setenv", nombre, os.environ[nombre]]
     for nombre in heredar_env or ():
-        if not isinstance(nombre, str) or not re.match(
-                r"^[A-Za-z_][A-Za-z0-9_]*$", nombre):
-            raise SystemExit(f"solo-lectura OS: heredar_env nombre "
-                             f"invalido: {nombre!r}")
-        if re.search(r"TOKEN|SECRET|PASSWORD|PASSWD|_KEY|APIKEY",
-                     nombre):
-            raise SystemExit(
-                f"solo-lectura OS: heredar_env {nombre} parece un "
-                "secreto; el entorno del sandbox va limpio y un "
-                "secreto no se hereda")
+        motivo = _motivo_env_invalido(nombre)
+        if motivo:
+            raise SystemExit(f"solo-lectura OS: heredar_env "
+                             f"{nombre!r} rechazado ({motivo})")
         if nombre in os.environ:
             cmd += ["--setenv", nombre, os.environ[nombre]]
     for nombre, valor in (env_extra or {}).items():
-        if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", str(nombre)) \
-                or not isinstance(valor, str) or "\0" in valor:
-            raise SystemExit(f"solo-lectura OS: env_extra invalido: "
-                             f"{nombre!r}")
+        motivo = _motivo_env_invalido(nombre)
+        if motivo or not isinstance(valor, str) or "\0" in valor:
+            raise SystemExit(f"solo-lectura OS: env_extra "
+                             f"{nombre!r} rechazado "
+                             f"({motivo or 'valor invalido'})")
         cmd += ["--setenv", nombre, valor]
     for real in lecturas:
         cmd += ["--ro-bind", real, real]
@@ -1970,10 +2349,14 @@ def comando_solo_lectura(argv, escribibles=(), red=False,
                 "no se devuelve un comando con red creyendo que no "
                 "la hay. Pasa red=True si la tarea la necesita o "
                 "permitir_red_sin_aislar=True para declararlo")
-    # Shim: cierra fds heredados >2 antes de exec (seq 602). Sin el,
-    # un fd escribible abierto por el padre (shell 9>canary) escribe
-    # fuera pese a los binds; subprocess close_fds no cubre shell.
-    return cmd + ["--", _python_sistema(), "-c", _CIERRA_FDS, *argv]
+    # Shim: cierra fds heredados >2 y aplica rlimits antes de exec
+    # (seq 602/741). Sin el, un fd escribible abierto por el padre
+    # (shell 9>canary) escribe fuera pese a los binds; subprocess
+    # close_fds no cubre shell. 0/1/2 van tal cual (seq 760).
+    return cmd + ["--", _python_sistema(), "-c", _CIERRA_FDS,
+                  str(limite_fichero_bytes),
+                  str(limite_memoria_bytes),
+                  str(limite_cpu_s or 0), *argv]
 
 
 _BWRAP_SIN_RED = None
@@ -2041,9 +2424,18 @@ def _brief(p, a_, info, db_abs, coord, agent_token=None):
                     "entonces red y sockets abstractos NO quedan "
                     "aislados). Escribibles por allowlist de raiz: "
                     "/etc, /usr, /var, ~/.ssh, ~/.config, /dev, /, "
-                    "home y el repo se rechazan; hardlinks/sockets "
-                    "preplantados en lab y fds heredados se cierran/"
-                    "rechazan. permisos.board lo impone validate por "
+                    "home y el repo se rechazan; lectura por ancestro "
+                    "(/home, ~/workspace, padre de la zona) tambien; "
+                    "hardlinks/sockets preplantados en lab y hardlinks "
+                    "en la zona de lectura se rechazan y los fds "
+                    "heredados >2 se cierran (stdin/stdout/stderr van "
+                    "tal cual: son la interfaz del comando, no los "
+                    "redirijas a ficheros de fuera). /tmp es tmpfs "
+                    "acotado y hay rlimits de tamano de fichero y "
+                    "memoria; el lab no tiene cuota total (residual) "
+                    "y plantar un hardlink entre generar el comando "
+                    "y ejecutarlo es TOCTOU residual: lab limpio. "
+                    "permisos.board lo impone validate por "
                     "coherencia de plan (lectura sin tareas, review "
                     "con board>=verdict); la pizarra no lo impone en "
                     "runtime (mismo uid), no lo des por frontera.\n")
@@ -2058,6 +2450,17 @@ def _brief(p, a_, info, db_abs, coord, agent_token=None):
                    f"(motivo registrado: {a_['sin_perfil_motivo']}).\n")
     supuestos = ("sin perfil ni skills: comportamiento anterior"
                  if not info["perfil"] and not info["skills"] else "ninguno")
+    limites_txt = ""
+    if isinstance(p.get("limites"), dict):
+        lim = p["limites"]
+        limites_txt = (
+            f"LIMITES DUROS del plan (comprobados en codigo antes de "
+            f"despachar, no negociables en el brief): max_agentes="
+            f"{lim.get('max_agentes')}, max_coste_usd="
+            f"{lim.get('max_coste_usd')} (suma de coste_estimado_usd "
+            f"de las tareas), max_tiempo_s={lim.get('max_tiempo_s')} "
+            "por trabajo. Si tu frente exige superarlos, para y "
+            "escala: no se salta un tope trabajando mas.\n")
     es_coord = a_["name"] == coord
     lectura = _rutas_lectura(p.get("mode", "crear"),
                              es_coordinador=es_coord,
@@ -2115,6 +2518,7 @@ def _brief(p, a_, info, db_abs, coord, agent_token=None):
            "o bloquean y ack-all para el resto. Sin ack el cierre "
            "success queda bloqueado en codigo.\n"
            f"SUPUESTOS: {supuestos}\n"
+           f"{limites_txt}"
            "LIVENESS: reclama al empezar; publish y ack/ack-all "
            "renuevan tu heartbeat y el lease de tu tarea viva "
            "(15 min) sin comando extra. Si trabajas sin publicar "
@@ -2124,8 +2528,14 @@ def _brief(p, a_, info, db_abs, coord, agent_token=None):
            "heartbeat: recupera con `$B claim <tarea> <tu-nombre>` "
            "(o el coordinador `$B reclaim --task <tarea> --by "
            "<agente>`) y guarda el lease_token nuevo.\n"
-           f'Comandos (bash literal): B="python3 {shlex.quote(BOARD)} '
-           f'--db {shlex.quote(db_abs)}"; reclama '
+           # seq 735: B como funcion, no B="...": citar dentro de
+           # comillas dobles se partia con espacios y ejecutaba
+           # $(...) de una ruta especial al pegar la linea. La
+           # funcion lleva las rutas citadas una vez y $B sigue
+           # funcionando igual en cada comando.
+           f"Comandos (bash literal): enjambre_board() {{ python3 "
+           f"{shlex.quote(BOARD)} --db {shlex.quote(db_abs)} "
+           f'"$@"; }}; B=enjambre_board; reclama '
            f"$B claim <tarea> {a_['name']} (guarda lease_token); reserva "
            f"tu zona $B reserve {a_['name']} --files=<zona-citada-de-"
            "tu-tarea> --task <tarea> (la zona va citada tal cual en "
@@ -2176,7 +2586,12 @@ def _brief(p, a_, info, db_abs, coord, agent_token=None):
                 + f"kind: {kind} | agent: {t['agent']} | "
                 f"reviews: {t.get('reviews') or 'ninguno'} | "
                 f"depends: {', '.join(t.get('depends', [])) or 'ninguno'} | "
-                f"files: {zona}\n"
+                f"files: {zona}"
+                + (f" | coste_estimado_usd: {t['coste_estimado_usd']}"
+                   if "coste_estimado_usd" in t else "")
+                + (f" | tiempo_estimado_s: {t['tiempo_estimado_s']}"
+                   if "tiempo_estimado_s" in t else "")
+                + "\n"
                 f"reserva: $B reserve {t['agent']} "
                 f"--files={zona_csv} --task {t['id']}\n"
                 f"DENTRO: {t['dentro']}\nFUERA: {t['fuera']}\n"
@@ -2220,6 +2635,12 @@ def launch(p, db, out, plan_dir=None):
     errs, infos = _validate(p, plan_dir)
     if errs:
         raise SystemExit("\n".join(errs))
+    # Topes duros otra vez, explicitos, antes de tocar el FS: launch
+    # sin validate previo no despacha un plan que supera limites
+    # (Capy 2; _validate ya los incluye, esto es la segunda red).
+    errores_limites = _errores_limites(p)
+    if errores_limites:
+        raise SystemExit("\n".join(errores_limites))
     # Revalidacion explicita del snapshot: ningun info con errores y la
     # matriz de permisos de cada tarea contra estos infos exactos.
     for nombre, info in infos.items():
@@ -2290,6 +2711,10 @@ def launch(p, db, out, plan_dir=None):
     for a in p["agents"]:
         nombre = a["name"]
         total = _estimado_arranque(p, a, infos[nombre], coord)
+        # seq 740: db real mas larga que la canonica alarga el brief
+        # real por encima del estimado; el exceso entra en la puerta.
+        total += _DB_EN_BRIEF * max(
+            0, len(db_abs) - len(_DB_CANONICA))
         arranque[nombre] = total
         if total > presupuesto:
             if presupuesto_plan:
@@ -2396,6 +2821,11 @@ def launch(p, db, out, plan_dir=None):
                 meta["kind_original"] = t["kind"]
             if t.get("reviews"):
                 meta["reviews"] = t["reviews"]
+            if "limites" in p:
+                meta["limites"] = p["limites"]
+            for clave in ("coste_estimado_usd", "tiempo_estimado_s"):
+                if clave in t:
+                    meta[clave] = t[clave]
             if kind == "phase0":
                 meta["phase0"] = True
             info = infos[t["agent"]]
@@ -2549,6 +2979,7 @@ def launch(p, db, out, plan_dir=None):
             "arranque_bytes": arranque,
             "presupuesto_bytes": presupuesto,
             "avisos_presupuesto": avisos_presupuesto,
+            "limites": p.get("limites"),
             **backup_info}
 
 
@@ -2720,12 +3151,18 @@ def verify(db):
 
 def _cli_exec(args):
     """CLI exec (seq 597): la via cableada para agentes solo-lectura/
-    lab. Crea lab/ e informe/ en la raiz (sin seguir symlinks),
-    envuelve con comando_solo_lectura y exec: el codigo de salida es
-    el del comando. Uso: enjambre.py exec [--raiz DIR]
+    lab. Valida TODO antes de crear nada (seq 734: antes creaba los
+    escribibles con makedirs y luego rechazaba, dejando directorios
+    fuera de la raiz; un escribible fichero era traceback). Solo
+    tras validar raiz/escribibles/lectura/env crea lab/ e informe/
+    en la raiz (sin seguir symlinks), envuelve con
+    comando_solo_lectura y exec: el codigo de salida es el del
+    comando. Uso: enjambre.py exec [--raiz DIR]
     [--escribible DIR]... [--lectura DIR]... [--red]
     [--permitir-red-sin-aislar] [--env K=V]... [--heredar-env NOMBRE]...
-    -- comando [args...]  (relativos contra la raiz)."""
+    -- comando [args...]  (relativos contra la raiz). Los flags los
+    elige quien invoca: frontera cooperativa salvo que el padre
+    fije el comando entero (residual declarado, seq 597/760)."""
     if "--" not in args:
         raise SystemExit("exec exige -- antes del comando: "
                          "enjambre.py exec --raiz \"$PWD\" -- <comando>")
@@ -2742,36 +3179,95 @@ def _cli_exec(args):
     ap.add_argument("--env", action="append", default=[])
     ap.add_argument("--heredar-env", action="append", default=[])
     a = ap.parse_args(opciones)
-    raiz = os.path.abspath(os.path.expanduser(a.raiz))
+    # Raiz real (symlink resuelto) validada antes de crear nada:
+    # --raiz symlink a home ya no crea ~/lab antes de rechazar.
+    raiz = os.path.realpath(os.path.expanduser(a.raiz))
     if not os.path.isdir(raiz):
         raise SystemExit(f"exec: --raiz no es directorio: {a.raiz}")
+    motivo = _motivo_raiz_invalida(raiz)
+    if motivo:
+        raise SystemExit(f"exec: --raiz {raiz} no es una zona valida "
+                         f"({motivo}); declara el directorio "
+                         "concreto del run")
 
     def contra_raiz(ruta):
         ruta = os.path.expanduser(ruta)
         return ruta if os.path.isabs(ruta) else os.path.join(raiz, ruta)
 
-    escribibles = [contra_raiz(e) for e in a.escribible] or [
+    escribibles = [os.path.normpath(contra_raiz(e))
+                   for e in a.escribible] or [
         os.path.join(raiz, "lab"), os.path.join(raiz, "informe")]
     for destino in escribibles:
-        if os.path.islink(destino):
+        if destino == raiz or not _contenido_en(destino, raiz):
             raise SystemExit(
-                f"exec: escribible es symlink, no se sigue: {destino} "
-                "(un lab enlazado fuera anula la frontera)")
-        os.makedirs(destino, exist_ok=True)
-        if not os.path.isdir(destino):
-            raise SystemExit(f"exec: escribible no es directorio: "
-                             f"{destino}")
+                f"exec: escribible {destino} fuera de la raiz "
+                f"{raiz} (o es la raiz entera); no se crea nada")
+        # Cada componente existente entre raiz y destino: symlink
+        # no se sigue y fichero existente es error claro, todo
+        # antes de makedirs.
+        actual = raiz
+        for parte in os.path.relpath(destino, raiz).split(os.sep):
+            actual = os.path.join(actual, parte)
+            if os.path.islink(actual):
+                raise SystemExit(
+                    f"exec: escribible pasa por symlink, no se "
+                    f"sigue: {actual} (un lab enlazado fuera "
+                    "anula la frontera); no se crea nada")
+            if os.path.lexists(actual) and not os.path.isdir(actual):
+                raise SystemExit(
+                    f"exec: escribible no es directorio: {actual} "
+                    "(existe como fichero/otro); no se crea nada")
+        motivo = _motivo_raiz_invalida(
+            os.path.realpath(destino)) if os.path.isdir(destino) \
+            else None
+        if motivo:
+            raise SystemExit(f"exec: escribible {destino} rechazado "
+                             f"({motivo}); no se crea nada")
+    lecturas = [raiz] + [os.path.normpath(contra_raiz(e))
+                         for e in a.lectura]
+    for ruta in lecturas:
+        real = os.path.realpath(ruta)
+        if not os.path.isdir(real):
+            raise SystemExit(f"exec: --lectura no es directorio "
+                             f"existente: {ruta}; no se crea nada")
+        motivo = _motivo_lectura_invalida(real, raiz=raiz)
+        if motivo:
+            raise SystemExit(f"exec: --lectura {real} rechazada "
+                             f"({motivo}); no se crea nada")
+        if any(_contenido_en(real, e) for e in escribibles):
+            raise SystemExit(f"exec: --lectura {real} esta dentro "
+                             "de un escribible y quedaria "
+                             "escribible; no se crea nada")
     env_extra = {}
     for par in a.env:
         if "=" not in par:
             raise SystemExit(f"exec: --env exige K=V: {par!r}")
         clave, valor = par.split("=", 1)
+        motivo = _motivo_env_invalido(clave)
+        if motivo:
+            raise SystemExit(f"exec: --env {clave!r} rechazado "
+                             f"({motivo}); no se crea nada")
         env_extra[clave] = valor
+    for nombre in a.heredar_env:
+        motivo = _motivo_env_invalido(nombre)
+        if motivo:
+            raise SystemExit(f"exec: --heredar-env {nombre!r} "
+                             f"rechazado ({motivo}); no se crea nada")
+    # Todo validado: ahora si se crean los escribibles.
+    for destino in escribibles:
+        try:
+            os.makedirs(destino, exist_ok=True)
+        except OSError as e:
+            raise SystemExit(f"exec: no se puede crear escribible "
+                             f"{destino}: {e}")
+        if os.path.islink(destino) or not os.path.isdir(destino):
+            raise SystemExit(f"exec: escribible no es directorio: "
+                             f"{destino}")
     cmd = comando_solo_lectura(
         comando, escribibles=escribibles, red=a.red,
         raiz_permitida=raiz,
         permitir_red_sin_aislar=a.permitir_red_sin_aislar,
-        lectura=[raiz] + [contra_raiz(e) for e in a.lectura],
+        lectura=lecturas,
         env_extra=env_extra, heredar_env=tuple(a.heredar_env))
     # Cierre de fds heredados tambien en este proceso (el shim lo
     # repite dentro): un 9>canary de shell no llega al sandbox.

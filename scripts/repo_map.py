@@ -11,7 +11,9 @@ Uso: repo_map.py <ruta> [--budget N] [--max-files N]
                   [--max-total-bytes N]
 
 Seguridad/presupuesto de trabajo (no solo de salida): solo archivos
-regulares contenidos en la raiz (sin symlinks, FIFO ni dispositivos),
+regulares contenidos en la raiz (sin symlinks ni hardlinks --un
+hardlink dentro puede apuntar fuera y realpath no lo ve (808)--,
+FIFO ni dispositivos),
 lectura acotada por archivo y en total, numero de archivos/entradas
 acotado y PageRank con tope de propietarios por simbolo y de aristas.
 Si el presupuesto se agota el mapa es parcial y se avisa en la salida.
@@ -201,7 +203,10 @@ def _read_regular_contained(path, root_real, limit):
         st = os.lstat(path)
     except OSError:
         return None
-    if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+    if not stat.S_ISREG(st.st_mode) or st.st_size > limit \
+            or st.st_nlink > 1:
+        # 808: nlink>1 puede ser un hardlink a fuera de la raiz;
+        # no hay forma de saber donde vive el otro enlace.
         return None
     real = os.path.realpath(path)
     if os.path.commonpath([real, root_real]) != root_real:
@@ -213,7 +218,8 @@ def _read_regular_contained(path, root_real, limit):
         return None
     try:
         fst = os.fstat(fd)
-        if not stat.S_ISREG(fst.st_mode) or fst.st_size > limit:
+        if not stat.S_ISREG(fst.st_mode) or fst.st_size > limit \
+                or fst.st_nlink > 1:
             return None
         chunks, remaining = [], limit + 1
         while remaining > 0:

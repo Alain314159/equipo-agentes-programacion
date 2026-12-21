@@ -400,7 +400,8 @@ class TeamYOutTest(unittest.TestCase):
 
             def fake_run(cmd, **kw):
                 if cmd[0] == "git":
-                    return real_run(cmd, **kw)
+                    return real_run(cmd, timeout=kw.pop("timeout", 30),
+                                    **kw)
                 comandos.append(cmd)
                 if "repo_map.py" in cmd[1]:
                     return subprocess.CompletedProcess(

@@ -331,6 +331,24 @@ _PHRASE_ASSIGN_RE = re.compile(
     r"|'(?P<sq>[^'\n]{0,500})'"
     r"|`(?P<bq>[^`\n]{0,500})`"
     r"|(?P<uq>[^\s,;)}\]}<>]{1,500}))")
+# Nombre citado CON espacio (791): JSON pegado en detail con
+# "master password" o la frase nativa (arabe/urdu/mongol/hindi)
+# no casaba ninguna asignacion: el nombre de _ASSIGN_RE no admite
+# espacio y _PHRASE_ASSIGN_RE solo lista frases conocidas. La
+# puerta del bucle exige _sensitive_name: una clave citada con
+# espacio sin sensibilidad ("build status") no bloquea.
+_NOMBRE_MARCAS = (r"\w.\-\u0300-\u036f\u0530-\u058f\u0590-\u05ff"
+                  r"\u0600-\u06ff\u0900-\u0dff\u0e00-\u0e7f"
+                  r"\u1000-\u109f\u10a0-\u10ff\u1780-\u17ff"
+                  r"\u1800-\u18af\u3040-\u30ff\u200b-\u200d\ufeff")
+_QUOTED_PHRASE_ASSIGN_RE = re.compile(
+    r"(?P<q>[\"'`])(?P<name>[^\W\d][" + _NOMBRE_MARCAS
+    + r"]{0,60}?[ \t][" + _NOMBRE_MARCAS + r"]{0,60}?)"
+    r"(?P=q)[ \t]*(?P<sep>[:=])[ \t]*"
+    r"(?:\"(?P<dq>[^\"\n]{0,500})\""
+    r"|'(?P<sq>[^'\n]{0,500})'"
+    r"|`(?P<bq>[^`\n]{0,500})`"
+    r"|(?P<uq>[^\s,;)}\]}<>]{1,500}))")
 # Declaracion con tipo: val password: String = "secreto" (el valor
 # tras el tipo tambien es asignacion del nombre sensible).
 _TYPED_ASSIGN_RE = re.compile(
@@ -1168,7 +1186,15 @@ def _sensitive_name(name):
         crudo = _norm_name(name).lower()
         compacto = re.sub(r"[^\w\u0300-\u036f\u0e00-\u0e7f\u3040-\u30ff]",
                           "", crudo, flags=re.UNICODE)
-        if any(x in compacto for x in _SENSITIVE_RAW):
+        # La grafia original tambien: _norm_name translitera el
+        # cirilico (нууц үг -> hyyts g) y la raiz cruda mongola
+        # de _SENSITIVE_RAW nunca casaba en la forma con
+        # espacio (791).
+        original = re.sub(
+            r"[^\w\u0300-\u036f\u0e00-\u0e7f\u3040-\u30ff]", "",
+            (name or "").lower(), flags=re.UNICODE)
+        if any(x in compacto or x in original
+               for x in _SENSITIVE_RAW):
             return True, False
         import codecs
         for variante in (joined.translate(_LEET),
@@ -1289,9 +1315,28 @@ def _decodificar_valor(v):
     """Valor con entidades HTML / percent / escapes hex/unicode /
     octal decodificado, o None si no lleva marcadores. El
     valor codificado es el mismo secreto (793)."""
+    v = (v or "").strip()
+    # Octal pelado (704): tripletas con o sin espacio y sin
+    # barra ("130 153 ..." / "130153...") tras la etiqueta
+    # (encoded) o en asignacion. Solo si TODO el valor son
+    # tripletas que decodifican a ASCII imprimible y el
+    # resultado parece material (mezcla caja+digito) o la
+    # forma lleva espacios (codificacion explicita): un numero
+    # largo cualquiera no se reinterpreta.
+    if re.fullmatch(r"[0-7]{3}(?:[ \t]+[0-7]{3}){3,}", v) or \
+            re.fullmatch(r"(?:[0-7]{3}){4,}", v):
+        tripletas = re.findall(r"[0-7]{3}", v)
+        if all(int(x, 8) < 128 for x in tripletas):
+            dec = "".join(chr(int(x, 8)) for x in tripletas)
+            if all(32 <= ord(c) < 127 for c in dec) and (
+                    " " in v or "\t" in v or (
+                        any(c.isdigit() for c in dec)
+                        and any(c.islower() for c in dec)
+                        and any(c.isupper() for c in dec))):
+                return dec
     if not re.search(r"&#x?[0-9a-fA-F]+;|%[0-9a-fA-F]{2}|"
                      r"\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|"
-                     r"\\[0-7]{3}", v or ""):
+                     r"\\[0-7]{3}", v):
         return None
     import html as _html
     import urllib.parse as _up
@@ -1306,12 +1351,45 @@ def _decodificar_valor(v):
     return out if out != v else None
 
 
+# Valor codificado sin comillas (704/793): la captura uq se
+# corta en el ';' de la primera entidad (&#88) o en el espacio
+# entre tripletas octales, y el fragmento nunca decodifica.
+# Se extiende sobre las unidades codificadas contiguas.
+_CODIFICADO_RE = re.compile(
+    r"(?:&#x[0-9a-fA-F]+;?|&#\d+;?){2,}"
+    r"|(?:\\[0-7]{3}[ \t]?){2,}"
+    r"|[0-7]{3}(?:[ \t]+[0-7]{3}){3,}")
+
+
+def _extender_codificado(text, start, end, value):
+    """(value, end) extendidos si en start empieza una serie
+    de entidades HTML u octal mas larga que lo capturado.
+    Tope 512 como la captura uq: sin el, entidades repetidas
+    (&#119; x5000) decodificaban el resto en cada match y el
+    escaneo era cuadratico."""
+    m = _CODIFICADO_RE.match(text, start)
+    if not m or m.end() <= end:
+        return value, end
+    nuevo_end = min(m.end(), start + 512)
+    if nuevo_end < m.end():
+        semi = text.rfind(";", start, nuevo_end)
+        if semi >= start + 10:
+            nuevo_end = semi + 1
+    while nuevo_end > start and text[nuevo_end - 1] in " \t":
+        nuevo_end -= 1
+    if nuevo_end <= end:
+        return value, end
+    return text[start:nuevo_end], nuevo_end
+
+
 def _assign_is_secret(name, sep, value, quoted):
     sensitive, generic = _sensitive_name(name)
     v0 = (value or "").strip()
     decodificado = _decodificar_valor(v0)
-    if decodificado is not None and not _is_placeholder(
+    if decodificado is not None and _is_placeholder(
             decodificado):
+        return False  # placeholder codificado = placeholder
+    if decodificado is not None:
         if sensitive and len(decodificado) >= 4:
             return True
         if _token_fuerte(decodificado):
@@ -1365,10 +1443,21 @@ def _assign_is_secret(name, sep, value, quoted):
             r"[a-z]+(?:\(\d+(?:,\d+)?\)?)?", low) and re.sub(
             r"\(.*", "", low) in _TYPE_WORDS:
         return False  # DDL: password VARCHAR(255) (794)
-    if not quoted and sep in ("is", "es", "son", "vale",
-                               "becomes", "set to", "equals") \
-            and low in _STATUS_WORDS:
-        return False
+    # Estado, no valor (794): tras ':'/YAML/verbo, "api key:
+    # revocada por seguridad" es el estado de la clave. Tras
+    # '=' compacto la misma palabra sigue siendo la contrasena
+    # debil (password=<redacted>). La exencion vive aqui y no
+    # solo en el bucle de asignacion: nombre partido (api+key
+    # en _r3_spans) y YAML llegan por esta puerta.
+    if not quoted and sep in (":", "yaml", "is", "es", "son",
+                               "vale", "becomes", "set to",
+                               "equals"):
+        palabras = low.split()
+        if palabras and palabras[0].strip(".,;:") \
+                in _STATUS_WORDS and all(
+                    p.strip(".,;:").isalpha()
+                    for p in palabras):
+            return False
     if not quoted and low in (
             "required", "empty", "missing", "optional",
             "changed", "expired", "obligatoria", "obligatorio",
@@ -1960,11 +2049,18 @@ _HEAD_HCL_RE = re.compile(
 # CLI: --password <valor> / --api-token=<valor>. El -p pelado es
 # ambiguo (puerto/pagina) y queda como limite declarado; solo
 # en herramientas donde -p ES la contrasena (sshpass/mysql).
+# El nombre CLI admite marcas combinantes/escrituras (791:
+# --पासवर्ड / --गुप्त-शब्द no casaban: las vocales indicas no
+# son \w y el nombre se cortaba antes del valor).
 _HEAD_CLI_RE = re.compile(
-    r"(?<![\w-])-{1,2}(?P<name>[^\W\d][\w-]{1,159})"
+    r"(?<![\w-])-{1,2}(?P<name>[^\W\d]["
+    + _NOMBRE_MARCAS + r"]{1,159})"
     r"(?:[ \t]*=[ \t]*(?:\\[ \t]*\r?\n[ \t]*)?"
     r"|[ \t]+(?:\\[ \t]*\r?\n[ \t]*)?(?!--[A-Za-z]))"
-    r"(?P<value>\"[^\"\n]*\"|'[^'\n]*'|[^\s;|&]+)")
+    # Entidades HTML sin comillas (793): el valor generico
+    # excluye '&' y ni siquiera casaba --password=&#88;...
+    r"(?P<value>\"[^\"\n]*\"|'[^'\n]*'"
+    r"|(?:&#x[0-9a-fA-F]+;?|&#\d+;?)+|[^\s;|&]+)")
 _HEAD_CLI_P_RE = re.compile(
     r"(?i)\b(?:sshpass|mysql|mysqldump|mariadb|mariadb-dump|"
     r"mongosh|mongo|az\s+login|"
@@ -1982,7 +2078,7 @@ _CLI_SET_RE = re.compile(
     r"(?i)\b(?:npm\s+config\s+set\s+(?:\S*?:)?|"
     r"aws\s+configure\s+set\s+|yarn\s+config\s+set\s+|"
     r"gcloud\s+config\s+set\s+|az\s+config\s+set\s+)"
-    r"(?P<name>[^\W\d][\w.-]*)\s+"
+    r"(?P<name>[^\W\d][" + _NOMBRE_MARCAS + r"]*)\s+"
     r"(?P<value>\"[^\"\n]*\"|'[^'\n]*'|[^\s;|&]+)")
 # htpasswd -b <archivo> <usuario> <valor> (-nb sin archivo).
 _HTPASSWD_RE = re.compile(
@@ -2183,7 +2279,25 @@ def _expression_spans(text, name, expr_start, sep="="):
                 _TYPE_WORDS | {"password", "date-time", "date",
                                "email", "uuid", "uri", "byte",
                                "binary", "int32", "int64",
-                               "float", "double", "array"}):
+                               "float", "double", "array",
+                               # 794: securityScheme OpenAPI
+                               # inline con llaves.
+                               "apikey", "http", "oauth2",
+                               "openidconnect", "mutualtls"}):
+            return m.group(0)
+        # 794: pares del securityScheme: in/scheme con su
+        # vocabulario cerrado y name solo si es nombre de
+        # cabecera (X-API-Key), no un valor.
+        if clave == "in" and valor.lower() not in (
+                "header", "query", "cookie"):
+            return m.group(0)
+        if clave == "scheme" and valor.lower() not in (
+                "basic", "bearer", "digest", "negotiate",
+                "ntlm"):
+            return m.group(0)
+        if clave == "name" and not re.fullmatch(
+                r"(?i)x-[a-z0-9-]+|[a-z]+-key|authorization|"
+                r"api[-_ ]?key|cookie", valor):
             return m.group(0)
         if _valor_tipo_secreto(valor, min_len=12):
             return m.group(0)
@@ -2191,7 +2305,8 @@ def _expression_spans(text, name, expr_start, sep="="):
     masked = re.sub(
         r"[\"']?(type|format|title|description|\$ref|"
         r"\$schema|required|readOnly|writeOnly|nullable|"
-        r"deprecated|additionalProperties)[\"']?\s*:\s*"
+        r"deprecated|additionalProperties|in|scheme|name|"
+        r"bearerFormat)[\"']?\s*:\s*"
         r"[\"']([^\"'\n]{0,200})[\"']",
         _mask_schema, masked, flags=re.I)
     masked = re.sub(
@@ -2269,10 +2384,23 @@ def _expression_spans(text, name, expr_start, sep="="):
 
 
 _CLI_ARGV_RE = re.compile(
-    r"([\"'])--(?P<name>[^\W\d][\w-]{1,159})\1\s*,\s*"
+    r"([\"'])--(?P<name>[^\W\d][" + _NOMBRE_MARCAS
+    + r"]{1,159})\1\s*,\s*"
     r"(?P<q>[\"'])(?P<value>[^\"'\n]*)(?P=q)"
-    r"|([\"'])--(?P<name2>[^\W\d][\w-]{1,159})="
+    r"|([\"'])--(?P<name2>[^\W\d][" + _NOMBRE_MARCAS
+    + r"]{1,159})="
     r"(?P<value2>[^\"'\n]+)\4")
+# Flag con nombre de dos palabras (791): --गुप्त शब्द <valor>,
+# --master password <valor>. Ambiguo con flag booleano +
+# posicional: solo manda si el nombre compuesto es sensible
+# y el valor es material (puerta en _cli_spans).
+_CLI_PHRASE_RE = re.compile(
+    r"(?<![\w-])-{1,2}(?P<n1>[^\W\d][" + _NOMBRE_MARCAS
+    + r"]{0,60})[ \t]+(?P<n2>[^\W\d][" + _NOMBRE_MARCAS
+    + r"]{0,60})"
+    r"(?:[ \t]*=[ \t]*|[ \t]+)"
+    r"(?P<value>\"[^\"\n]*\"|'[^'\n]*'"
+    r"|(?:&#x[0-9a-fA-F]+;?|&#\d+;?)+|[^\s;|&]+)")
 _CLI_FLAG_VALUE_RE = re.compile(
     r"(?<![\w-])-(?P<flag>[pPawctkK])[ \t]*"
     r"(?P<value>\"[^\"\n]*\"|'[^'\n]*'|[^\s;|&]+)")
@@ -2340,12 +2468,40 @@ def _cli_spans(text):
             continue
         if _is_placeholder(v):
             continue
+        # 793: entidades/octal sin comillas enteros, no el
+        # fragmento hasta el ';' o el primer espacio.
+        fin = m.end("value")
+        if not quoted:
+            v, fin = _extender_codificado(
+                text, m.start("value"), fin, v)
         if _assign_is_secret(name, "cli", v, quoted):
             s, e, kind = _cli_value_span(m, value, quoted)
-            e = _cli_extend_adjacent(text, m.end("value"))
+            e = max(e, fin)
+            e = _cli_extend_adjacent(text, e)
             if quoted:
                 e = max(e, m.end("value") - 1)
             out.append((s, e, kind))
+    # 791: flag con nombre de dos palabras (--गुप्त शब्द <v>).
+    for m in _CLI_PHRASE_RE.finditer(text):
+        nombre = m.group("n1") + " " + m.group("n2")
+        # Flag de una letra + archivo no es nombre compuesto
+        # (curl -c cookies.txt <url>).
+        if len(m.group("n1")) < 2 or "." in nombre \
+                or not _sensitive_name(nombre)[0]:
+            continue
+        value = m.group("value")
+        quoted = value[:1] in "\"'"
+        v = value[1:-1] if quoted and len(value) >= 2 else value
+        if re.fullmatch(r"--[A-Za-z][\w-]*(=[^\s]*)?", v) \
+                or _is_placeholder(v):
+            continue
+        fin = m.end("value")
+        if not quoted:
+            v, fin = _extender_codificado(
+                text, m.start("value"), fin, v)
+        if _assign_is_secret(nombre, "cli", v, quoted):
+            s, e, kind = _cli_value_span(m, value, quoted)
+            out.append((s, max(e, fin), kind))
     for m in _CLI_ARGV_RE.finditer(text):
         name = m.group("name") or m.group("name2")
         grupo = "value" if m.group("value") is not None \
@@ -3458,7 +3614,15 @@ def _yaml_spans(text):
                 continue
             span = _yaml_valor_span(base, content, valor, nombre)
             nombre_span = nombre
-            if not span and padre and nombre.lower() not in \
+            # 794: securityScheme YAML bajo padre sensible
+            # (ApiKeyAuth): in/scheme con vocabulario cerrado
+            # son el esquema, no el valor heredado.
+            _esquema_hijo = nombre.lower() in ("in", "scheme") \
+                and valor.strip("\"'").lower() in (
+                    "header", "query", "cookie", "basic",
+                    "bearer", "digest", "negotiate", "ntlm")
+            if not span and padre and not _esquema_hijo \
+                    and nombre.lower() not in \
                     _YAML_CHILD_NO_SECRET and nombre.lower() \
                     not in _METADATA_SUFFIXES:
                 span = _yaml_valor_span(
@@ -4337,10 +4501,18 @@ def _r3_spans(text):
         if not vm:
             continue
         grupo = next(g for g in (1, 2, 3) if vm.group(g))
-        if _assign_is_secret(nombre, "=", vm.group(grupo),
+        # Separador real (794: "api key: revocada" es estado
+        # tras ':', no contrasena tras '=') y valor codificado
+        # entero sin comillas (704/793).
+        sep_real = ":" if ":" in m.group(0) else "="
+        valor_r3, fin_r3 = vm.group(grupo), m.end() + vm.end(grupo)
+        if grupo == 3:
+            valor_r3, fin_r3 = _extender_codificado(
+                text, m.end() + vm.start(grupo), fin_r3,
+                valor_r3)
+        if _assign_is_secret(nombre, sep_real, valor_r3,
                              grupo != 3):
-            out.append((m.end() + vm.start(grupo),
-                        m.end() + vm.end(grupo),
+            out.append((m.end() + vm.start(grupo), fin_r3,
                         "secreto-asignado"))
     # Template en el nombre: obj[`pass${'word'}`] = "<v>".
     for m in re.finditer(
@@ -4579,6 +4751,7 @@ def _scan_spans_raw(text):
             start, end = m.span(group) if group else m.span()
             spans.append((start, end, kind))
     for regex in (_ASSIGN_RE, _PHRASE_ASSIGN_RE,
+                  _QUOTED_PHRASE_ASSIGN_RE,
                   _TYPED_ASSIGN_RE,
                   _BRACKET_ASSIGN_RE, _CALL_ASSIGN_RE,
                   _ATTR_KEY_VALUE_RE, _ATTR_VALUE_KEY_RE):
@@ -4607,6 +4780,27 @@ def _scan_spans_raw(text):
                 (m.groupdict().get(g) for g in
                  ("name", "name2", "name3")
                  if m.groupdict().get(g)), "")
+            # 791: frase citada con espacio solo manda si el
+            # nombre es sensible (segmento, compuesto o
+            # escritura no latina); "build status" no.
+            if regex is _QUOTED_PHRASE_ASSIGN_RE and not \
+                    _sensitive_name(nombre)[0]:
+                continue
+            # 704/793: valor codificado sin comillas entero
+            # (entidades/octal), no el fragmento hasta el ';'
+            # o el primer espacio. Tras separador debil con
+            # nombre no sensible no se extiende: entidades
+            # repetidas (&#119; x5000, nombre 119 sep ';')
+            # decodificaban en cada match.
+            if not quoted and (
+                    _sensitive_name(nombre)[0] or sep not in (
+                        "/", "|", "..", "...", "~", "@", "#",
+                        ";", ",", "\\", "<<", ">>", "<=", ">=",
+                        "--", "···", "…", "‥", "⁂", "※", "§",
+                        "¶", "≫", "↠", "⇢", "⟶", "→", "≈",
+                        "≡", "≃", "≅", "≜")):
+                value, end = _extender_codificado(
+                    text, start, end, value)
             # 649: valor vacio a fin de linea (.env.example:
             # DB_PASSWORD= / API_KEY=) no consume la asignacion
             # de la linea siguiente como si fuera su valor.
@@ -4630,7 +4824,8 @@ def _scan_spans_raw(text):
                        "≡", "≃", "≅", "≜") and not (
                     _valor_tipo_secreto(value or "", min_len=8)
                     or _token_compacto(value or "")
-                    or _token_fuerte(value or "")):
+                    or _token_fuerte(value or "")
+                    or _decodificar_valor(value or "")):
                 continue
             # Etiqueta parentetica (704): password (encoded):
             # <valor> solo bloquea si el valor parece material

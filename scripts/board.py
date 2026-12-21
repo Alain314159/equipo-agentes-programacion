@@ -282,7 +282,10 @@ RESERVED_META = {"verdict", "verifier", "verdict_at", "verdict_reason",
                  "verdict_evidence", "verdict_history", "final_severity",
                  "status", "verified_by", "confirmed_by", "rejected_by",
                  "_board", "lease_token", "run_id", "verdict_after_seq",
-                 "_zones_declared", "author_lead"}
+                 "_zones_declared", "author_lead",
+                 # F3 dedup: duplicate_of/variants/dedup los escribe
+                 # solo el comando dedup del coordinador.
+                 "duplicate_of", "variants", "dedup"}
 # Cotas CLI (las mismas que board_mcp): enteros SQLite y coste sano.
 MAX_SEQ = 2 ** 63 - 1
 MAX_TOKENS = 10 ** 15
@@ -5611,6 +5614,11 @@ def _validate_supersedes(db, run, author, author_row, type_, summary,
             "supersedes y reply-to no pueden ser el mismo evento")
     if old["run_id"] and old["run_id"] != run["run_id"]:
         raise SystemExit("supersedes es de otro run")
+    if old["status"] == "duplicate":
+        raise SystemExit(
+            f"supersedes #{supersedes} duplicado de"
+            f" #{meta_of(old).get('duplicate_of')}: supersede el"
+            " canonico o undedup primero")
     if old["status"] == "rejected":
         raise SystemExit(
             f"supersedes #{supersedes} rechazado: no resucita por"
@@ -5817,6 +5825,33 @@ def _memoria():
             _spec.loader.exec_module(_mod)
         _MEMORIA_MOD = _mod
     return _MEMORIA_MOD
+_DEDUP = None
+_DEDUP_TRIED = False
+
+
+def _dedup():
+    """scripts/dedup.py hermano (F3); None si no viaja con board
+    (publish cae al aviso exacto legado, dedup-candidates/dedup
+    lo dicen). Nunca rompe publish por ausencia del modulo."""
+    global _DEDUP, _DEDUP_TRIED
+    if not _DEDUP_TRIED:
+        _DEDUP_TRIED = True
+        try:
+            import dedup as _mod
+        except ImportError:
+            try:
+                import importlib.util as _ilu
+                _spec = _ilu.spec_from_file_location(
+                    "dedup",
+                    os.path.join(os.path.dirname(
+                        os.path.abspath(__file__)), "dedup.py"))
+                _mod = _ilu.module_from_spec(_spec)
+                sys.modules.setdefault("dedup", _mod)
+                _spec.loader.exec_module(_mod)
+            except Exception:
+                _mod = None
+        _DEDUP = _mod
+    return _DEDUP
 
 
 def _escaner():
@@ -6110,7 +6145,7 @@ def publish(db, author, type_, summary, severity="info",
                 f"evento {type_}: --reply-to debe ser"
                 f" {'/'.join(sorted(allowed))}, no"
                 f" {reply_event['type']} #{reply_to}")
-        if reply_event["status"] == "rejected" \
+        if reply_event["status"] in ("rejected", "duplicate") \
                 or reply_event["seq"] in _superseded_seqs(db):
             raise SystemExit(
                 f"reply-to #{reply_to} rechazado/superado: no esta"
@@ -6314,24 +6349,48 @@ def publish(db, author, type_, summary, severity="info",
     if type_ == "test-result" and meta.get("exit_code") != 0:
         confidence = "suspected"
     duplicates = []
+    dedup_candidates = []
+    dedup_huella = None
     location_norm = None
     if type_ == "finding":
         location_norm = norm_location(meta.get("location"))
-        huella = _norm_summary(summary)
-        # Indexado por location_norm (idx_events_location); la
-        # migracion recalcula la columna legada stale y solo los
-        # NULL sin migrar se renormalizan aqui.
-        for e in db.execute(
-                "SELECT seq,summary,meta,location_norm FROM events"
-                " WHERE type='finding' AND status<>'rejected'"
+        mod = _dedup()
+        if mod is not None:
+            # F3: aviso puntuado (sugerir J>=0.30 / cola), nunca
+            # puerta ni fusion automatica. Escaneo acotado a los
+            # 5000 findings vigentes mas recientes del run: a
+            # escala real (657) es todo el run; el lote completo
+            # es dedup-candidates.
+            existing = [{
+                "seq": e["seq"], "author": e["author"],
+                "summary": e["summary"], "meta": meta_of(e),
+                "status": e["status"],
+            } for e in db.execute(
+                "SELECT seq,author,summary,meta,status FROM events"
+                " WHERE type='finding'"
+                " AND status NOT IN ('rejected','duplicate')"
                 " AND (run_id IS NULL OR run_id=?)"
-                " AND (location_norm=? OR location_norm IS NULL)",
-                (run["run_id"], location_norm)):
-            if e["location_norm"] is None and norm_location(
-                    meta_of(e).get("location")) != location_norm:
-                continue
-            if _norm_summary(e["summary"]) == huella:
-                duplicates.append(e["seq"])
+                " ORDER BY seq DESC LIMIT 5000",
+                (run["run_id"],))]
+            dedup_candidates, dedup_huella = mod.candidates_for(
+                {"seq": 0, "author": author, "summary": summary,
+                 "meta": meta}, existing)
+            duplicates = [c["seq"] for c in dedup_candidates
+                          if c["band"] == "sugerir"]
+        else:
+            huella = _norm_summary(summary)
+            for e in db.execute(
+                    "SELECT seq,summary,meta,location_norm"
+                    " FROM events"
+                    " WHERE type='finding' AND status<>'rejected'"
+                    " AND (run_id IS NULL OR run_id=?)"
+                    " AND (location_norm=? OR location_norm IS NULL)",
+                    (run["run_id"], location_norm)):
+                if e["location_norm"] is None and norm_location(
+                        meta_of(e).get("location")) != location_norm:
+                    continue
+                if _norm_summary(e["summary"]) == huella:
+                    duplicates.append(e["seq"])
     warnings = []
     status = "verified" if confidence == "verified" else "proposed"
     with write_txn(db):
@@ -6359,7 +6418,7 @@ def publish(db, author, type_, summary, severity="info",
             _validate_mode_change(db, run_now, author, meta)
         if reply_to is not None:
             reply_now = require_event(db, reply_to, "reply-to")
-            if reply_now["status"] == "rejected" or \
+            if reply_now["status"] in ("rejected", "duplicate") or \
                     reply_now["seq"] in _superseded_seqs(db):
                 raise SystemExit(
                     f"reply-to #{reply_to} rechazado/superado:"
@@ -6380,7 +6439,8 @@ def publish(db, author, type_, summary, severity="info",
             "routing": routing, "recipients": recipients or None,
             "delivered_to": delivered,
             "author_lead": bool(is_lead(author_row)),
-            **({"inherited_task": True} if inherited_task else {})}
+            **({"inherited_task": True} if inherited_task else {}),
+            **({"dedup": dedup_huella} if dedup_huella else {})}
         if approval_stamp is not None:
             stored_meta["_board"]["approval_object"] = approval_stamp
         cur = db.execute(
@@ -6445,11 +6505,14 @@ def publish(db, author, type_, summary, severity="info",
         warnings.append(
             "evento important/critical sin destinatarios: nadie activo"
             " suscrito ni lider; bloquea el cierre success")
+    if dedup_candidates:
+        result["dedup_candidates"] = dedup_candidates[:10]
     if duplicates:
         result["possible_duplicates"] = duplicates
         warnings.append(
             f"posible hallazgo duplicado de {duplicates}"
-            " (misma ubicacion normalizada y resumen); no bloquea")
+            " (banda sugerir J>=0.30, ver dedup_candidates);"
+            " no bloquea ni fusiona: decide el coordinador")
     if warnings:
         result["warning"] = "; ".join(warnings)
     return result
@@ -9778,6 +9841,11 @@ def apply_verdict(db, seq, by, status, final_severity, reason,
                 f"verdict/reject sobre #{seq} superado: no esta"
                 " vigente (un verdict latente resucitaria al"
                 " rechazar el reemplazo)")
+        if e["status"] == "duplicate":
+            raise SystemExit(
+                f"verdict/reject sobre #{seq} duplicado de"
+                f" #{meta_of(e).get('duplicate_of')}: verifica el"
+                " canonico o deshaz la fusion con undedup")
         if is_reject and e["type"] not in VERDICT_TYPES:
             # Retirar lo propio vale; rechazar nota/discovery/etc.
             # ajeno solo lider (final-report incluido). Finding/claim
@@ -9863,6 +9931,7 @@ def apply_verdict(db, seq, by, status, final_severity, reason,
             (seq, by, status, entry["final_severity"], reason.strip(),
              evidence or "", entry["at"]))
         if status == "rejected":
+            _resurrect_duplicates(db, seq)
             # Pendientes y bloqueados quedan 'rechazado': un
             # bloqueado heredado no debe reaparecer en ack-all.
             db.execute("UPDATE deliveries SET ack_at=?,"
@@ -9899,6 +9968,210 @@ def cmd_verdict(db, a):
 def cmd_reject(db, a):
     out(apply_verdict(db, a.seq, a.by, "rejected", None, a.reason,
                       a.evidence, getattr(a, "agent_token", None)))
+
+
+def _resurrect_duplicates(db, canonical_seq):
+    """F3: si el canonico cae rechazado, sus duplicados vuelven
+    a su estado previo (misma logica que supersedes) y salen de
+    variants[]; nadie queda enterrado tras un canonico muerto.
+    Dentro de la write_txn del llamante. Devuelve seqs."""
+    out_seqs = []
+    for e in db.execute(
+            "SELECT seq,meta FROM events WHERE type='finding'"
+            " AND status='duplicate'").fetchall():
+        m = meta_of(e)
+        if m.get("duplicate_of") != canonical_seq:
+            continue
+        prev = (m.get("dedup") or {}).get("prev_status")
+        if prev not in ("proposed", "verified"):
+            prev = "proposed"
+        m.pop("duplicate_of", None)
+        m["dedup"] = {**(m.get("dedup") or {}),
+                      "resurrected_at": now(),
+                      "resurrected_from": canonical_seq}
+        db.execute("UPDATE events SET status=?,meta=? WHERE seq=?",
+                   (prev, json.dumps(m, allow_nan=False), e["seq"]))
+        db.execute(
+            "UPDATE deliveries SET ack_at=NULL,ack_impact=''"
+            " WHERE event_seq=? AND ack_impact='duplicado'",
+            (e["seq"],))
+        out_seqs.append(e["seq"])
+    if out_seqs:
+        canon = require_event(db, canonical_seq)
+        cm = meta_of(canon)
+        cm["variants"] = [v for v in cm.get("variants") or []
+                          if v.get("seq") not in out_seqs]
+        db.execute("UPDATE events SET meta=? WHERE seq=?",
+                   (json.dumps(cm, allow_nan=False), canonical_seq))
+    return out_seqs
+
+
+def cmd_dedup_candidates(db, a):
+    """F3 lote: pares candidatos sugerir/cola sobre findings del
+    run (defecto proposed: antes de asignar verificadores).
+    Solo sugiere; fusionar es dedup, del coordinador."""
+    mod = _dedup()
+    if mod is None:
+        raise SystemExit(
+            "dedup-candidates: falta scripts/dedup.py junto a"
+            " board.py")
+    run = current_run(db)
+    rid = run["run_id"] if run else None
+    statuses = {"proposed": ("proposed",),
+                "vigentes": ("proposed", "verified"),
+                "todos": ("proposed", "verified", "rejected")}[a.status]
+    marks = ",".join("?" * len(statuses))
+    rows = [{
+        "seq": e["seq"], "author": e["author"],
+        "summary": e["summary"], "meta": meta_of(e),
+        "status": e["status"], "severity": e["severity"],
+    } for e in db.execute(
+        "SELECT seq,author,summary,meta,status,severity"
+        " FROM events WHERE type='finding'"
+        f" AND status IN ({marks})"
+        " AND (run_id IS NULL OR run_id=?) ORDER BY seq",
+        (*statuses, rid))]
+    superseded = _superseded_seqs(db)
+    rows = [r for r in rows if r["seq"] not in superseded]
+    cands = mod.candidates(rows, repo_root=a.repo or None)
+    if a.band != "todas":
+        cands = [c for c in cands if c["band"] == a.band]
+    limit = max(1, min(a.limit or 200, 2000))
+    out({"findings": len(rows), "status": a.status,
+         "candidatos": len(cands),
+         "sugerir": sum(c["band"] == "sugerir" for c in cands),
+         "cola": sum(c["band"] == "cola" for c in cands),
+         "pairs": cands[:limit],
+         "nota": "sugerencia en lote, nunca fusion automatica:"
+                 " adjudica el coordinador con dedup/undedup"})
+
+
+def _dedup_pair(db, run, canonical_seq, dup_seq):
+    if canonical_seq == dup_seq:
+        raise SystemExit("dedup: canonico y duplicado son el mismo")
+    canon = require_event(db, canonical_seq, "canonico")
+    dup = require_event(db, dup_seq, "duplicado")
+    for e, what in ((canon, "canonico"), (dup, "duplicado")):
+        if e["type"] != "finding":
+            raise SystemExit(f"dedup: {what} #{e['seq']} no es finding")
+        if e["run_id"] and e["run_id"] != run["run_id"]:
+            raise SystemExit(f"dedup: {what} de otro run")
+        if e["status"] in ("rejected", "duplicate"):
+            raise SystemExit(
+                f"dedup: {what} #{e['seq']} esta {e['status']}:"
+                " no fusiona (undedup/re-verdict primero)")
+    superseded = _superseded_seqs(db)
+    if canonical_seq in superseded or dup_seq in superseded:
+        raise SystemExit("dedup: superado no fusiona; usa el vigente")
+    if meta_of(dup).get("variants"):
+        raise SystemExit(
+            f"dedup: #{dup_seq} es canonico de"
+            f" {[v.get('seq') for v in meta_of(dup)['variants']]}:"
+            " undedup de sus variantes primero (sin cadenas)")
+    return canon, dup
+
+
+def cmd_dedup(db, a):
+    """F3 fusion SOLO coordinador: dup -> status duplicate con
+    duplicate_of, canonico acumula variants[] (checklist de
+    arreglo/retest) y severidad maxima. Reversible (undedup) y
+    resucita si el canonico cae rechazado. Nunca automatica: el
+    score sugiere, el coordinador lee ambos y decide."""
+    _check_sin_secretos(db, [("reason", a.reason)], "dedup")
+    run = require_open_run(db, "dedup")
+    _valid_seq(a.canonical, "canonical")
+    _valid_seq(a.dup, "dup")
+    if not _clean_text(a.reason, 2):
+        raise SystemExit("dedup exige --reason real (no placeholder)")
+    _require_authenticated_leader(db, a.by, a.by_token, "dedup")
+    with write_txn(db):
+        run_now = require_open_run(db, "dedup")
+        if run_now["run_id"] != run["run_id"]:
+            raise SystemExit("el run cambio durante el dedup")
+        _require_authenticated_leader(db, a.by, a.by_token, "dedup")
+        canon, dup = _dedup_pair(db, run_now, a.canonical, a.dup)
+        dm, cm = meta_of(dup), meta_of(canon)
+        dm["duplicate_of"] = a.canonical
+        dm["dedup"] = {"by": a.by, "reason": a.reason.strip(),
+                       "at": now(), "prev_status": dup["status"]}
+        db.execute(
+            "UPDATE events SET status='duplicate',meta=?"
+            " WHERE seq=?",
+            (json.dumps(dm, allow_nan=False), a.dup))
+        db.execute(
+            "UPDATE deliveries SET ack_at=?,ack_impact='duplicado'"
+            " WHERE event_seq=? AND (ack_at IS NULL"
+            " OR ack_impact='bloqueado')", (now(), a.dup))
+        variants = [v for v in cm.get("variants") or []
+                    if v.get("seq") != a.dup]
+        variants.append({
+            "seq": a.dup, "summary": dup["summary"],
+            "location": dm.get("location"), "author": dup["author"],
+            "prev_status": dup["status"]})
+        cm["variants"] = variants
+        sev = {"info": 0, "important": 1, "critical": 2}
+        new_sev = canon["severity"]
+        if sev.get(dup["severity"], 0) > sev.get(new_sev, 0):
+            new_sev = dup["severity"]
+        fin = {"baja": 0, "media": 1, "alta": 2, "critica": 3}
+        if dm.get("final_severity") and cm.get("final_severity") \
+                and fin.get(dm["final_severity"], 0) \
+                > fin.get(cm["final_severity"], 0):
+            cm["final_severity"] = dm["final_severity"]
+        db.execute(
+            "UPDATE events SET severity=?,meta=? WHERE seq=?",
+            (new_sev, json.dumps(cm, allow_nan=False), a.canonical))
+    out({"ok": True, "canonical": a.canonical, "dup": a.dup,
+         "status": "duplicate", "variants": len(variants),
+         "canonical_severity": new_sev,
+         "nota": "reversible con undedup; variants[] es checklist"
+                 " de arreglo/retest del canonico"})
+
+
+def cmd_undedup(db, a):
+    """F3 deshacer fusion (coordinador): dup vuelve a su estado
+    previo y sale de variants[] del canonico."""
+    run = require_open_run(db, "undedup")
+    _valid_seq(a.dup, "dup")
+    _require_authenticated_leader(db, a.by, a.by_token, "undedup")
+    with write_txn(db):
+        run_now = require_open_run(db, "undedup")
+        if run_now["run_id"] != run["run_id"]:
+            raise SystemExit("el run cambio durante el undedup")
+        _require_authenticated_leader(db, a.by, a.by_token, "undedup")
+        dup = require_event(db, a.dup, "duplicado")
+        if dup["status"] != "duplicate":
+            raise SystemExit(
+                f"undedup: #{a.dup} esta {dup['status']},"
+                " no duplicate")
+        dm = meta_of(dup)
+        canonical_seq = dm.get("duplicate_of")
+        prev = (dm.get("dedup") or {}).get("prev_status")
+        if prev not in ("proposed", "verified"):
+            prev = "proposed"
+        dm.pop("duplicate_of", None)
+        dm["dedup"] = {**(dm.get("dedup") or {}),
+                       "undedup_by": a.by, "undedup_at": now()}
+        db.execute("UPDATE events SET status=?,meta=? WHERE seq=?",
+                   (prev, json.dumps(dm, allow_nan=False), a.dup))
+        db.execute(
+            "UPDATE deliveries SET ack_at=NULL,ack_impact=''"
+            " WHERE event_seq=? AND ack_impact='duplicado'",
+            (a.dup,))
+        if canonical_seq:
+            canon = db.execute(
+                "SELECT meta FROM events WHERE seq=?",
+                (canonical_seq,)).fetchone()
+            if canon:
+                cm = meta_of(canon)
+                cm["variants"] = [
+                    v for v in cm.get("variants") or []
+                    if v.get("seq") != a.dup]
+                db.execute(
+                    "UPDATE events SET meta=? WHERE seq=?",
+                    (json.dumps(cm, allow_nan=False), canonical_seq))
+    out({"ok": True, "dup": a.dup, "status": prev,
+         "canonical": canonical_seq})
 
 
 def cmd_answer(db, a):
@@ -10469,12 +10742,15 @@ def _vigente_where(rid):
     """Anti-join de superados (514): vigente = no rechazado y sin
     superseding vigente del run (o legado sin run), sin cargar
     el conjunto de superados ni escanear el run por tipo."""
+    # F3: duplicate no es vigente (fuera de cola de verdict y de
+    # vistas) ni rejected (no contamina precision de auditores).
     if rid is None:
-        return ("e.run_id IS NULL AND e.status<>'rejected'"
+        return ("e.run_id IS NULL AND e.status NOT IN"
+                " ('rejected','duplicate')"
                 " AND NOT EXISTS (SELECT 1 FROM events s"
                 " WHERE s.supersedes=e.seq"
                 " AND s.status<>'rejected')", ())
-    return ("e.run_id=? AND e.status<>'rejected'"
+    return ("e.run_id=? AND e.status NOT IN ('rejected','duplicate')"
             " AND NOT EXISTS (SELECT 1 FROM events s"
             " WHERE s.supersedes=e.seq"
             " AND s.status<>'rejected'"
@@ -10632,7 +10908,8 @@ def _event_view(e):
 
 
 def _findings_view_uncached(db, light=False):
-    confirmed, uncertain, rejected, pending = [], [], [], []
+    confirmed, uncertain, rejected, pending, duplicates = \
+        [], [], [], [], []
     run = current_run(db)
     rid = run["run_id"] if run else None
     # Superado no rechazado fuera por anti-join; rechazado se
@@ -10655,6 +10932,8 @@ def _findings_view_uncached(db, light=False):
             confirmed.append(d)
         elif e["status"] == "rejected":
             rejected.append(d)
+        elif e["status"] == "duplicate":
+            duplicates.append(d)
         elif d["meta"].get("verdict") == "uncertain":
             uncertain.append(d)
         else:
@@ -10671,7 +10950,8 @@ def _findings_view_uncached(db, light=False):
     for d in confirmed:
         d["score"] = score(d)
     return {"confirmed": confirmed, "uncertain": uncertain,
-            "rejected": rejected, "pending": pending}
+            "rejected": rejected, "pending": pending,
+            "duplicates": duplicates}
 
 def findings_view(db, light=False):
     return _view_cached(db, ("findings_view", light),
@@ -10696,7 +10976,7 @@ def _findings_aggregate_uncached(db):
     run_cond = "e.run_id=?" if rid else "e.run_id IS NULL"
     params = ((rid, rid) if rid else ())
     counts = {"confirmed": 0, "uncertain": 0, "rejected": 0,
-              "pending": 0}
+              "pending": 0, "duplicates": 0}
     pending_seqs, uncertain_seqs, confirmed = [], [], []
     by_severity, by_bucket = {}, {}
     alta_info = 0
@@ -10725,6 +11005,8 @@ def _findings_aggregate_uncached(db):
                 alta_info += 1
         elif status == "rejected":
             counts["rejected"] += 1
+        elif status == "duplicate":
+            counts["duplicates"] += 1
         elif verdict == "uncertain":
             counts["uncertain"] += 1
             uncertain_seqs.append(seq)
@@ -12937,7 +13219,8 @@ def cmd_report(db, a):
 # un BLOB en columna TEXT no son una pizarra integra aunque el
 # esquema y integrity_check digan ok.
 _DATA_ENUMS = [
-    ("events", "status", {"proposed", "verified", "rejected"}),
+    ("events", "status",
+     {"proposed", "verified", "rejected", "duplicate"}),
     ("events", "severity", SEVERITIES),
     ("events", "confidence", CONFIDENCES),
     ("events", "type", EVENT_TYPES),
@@ -12953,7 +13236,7 @@ _DATA_ENUMS = [
     # propia pizarra al superseder/rechazar.
     ("deliveries", "ack_impact",
      {"", "no-afecta", "ajusto", "bloqueado", "superado",
-      "rechazado"}),
+      "rechazado", "duplicado"}),
 ]
 # Listas JSON cuyos elementos son siempre textos (769): topics=
 # [1,2] parsea como lista pero rompe suscripciones/fanout.
@@ -14016,6 +14299,29 @@ def _build_parser_uncached():
     s.add_argument("--evidence", default="")
     s.add_argument("--agent-token", default=None)
     s.set_defaults(fn=cmd_verdict)
+
+    s = sub.add_parser("dedup-candidates")
+    s.add_argument("--status", default="proposed",
+                   choices=["proposed", "vigentes", "todos"])
+    s.add_argument("--band", default="todas",
+                   choices=["todas", "sugerir", "cola"])
+    s.add_argument("--limit", type=int, default=200)
+    s.add_argument("--repo", default="")
+    s.set_defaults(fn=cmd_dedup_candidates)
+
+    s = sub.add_parser("dedup")
+    s.add_argument("--canonical", type=int, required=True)
+    s.add_argument("--dup", type=int, required=True)
+    s.add_argument("--by", required=True)
+    s.add_argument("--reason", required=True)
+    s.add_argument("--by-token", default=None)
+    s.set_defaults(fn=cmd_dedup)
+
+    s = sub.add_parser("undedup")
+    s.add_argument("--dup", type=int, required=True)
+    s.add_argument("--by", required=True)
+    s.add_argument("--by-token", default=None)
+    s.set_defaults(fn=cmd_undedup)
 
     s = sub.add_parser("answer"); s.add_argument("seq", type=int)
     s.add_argument("author"); s.add_argument("text")

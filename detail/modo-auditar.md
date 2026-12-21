@@ -40,9 +40,15 @@ pasa a arreglar/crear/refactorizar.
   "evidence":"...","fix":"...","check":"..."}'` (nace `proposed`,
   nadie se autoverifica con su nombre; identidad con token por agente, ver
   `detail/pizarra.md`). Lo que no cumple el formato no entra.
-- **Canonico**: deduplicar por causa raiz, no por sintoma: variantes de
-  la misma clase se fusionan en un hallazgo canonico y los demas se
-  retiran con `reject --reason "duplicado de #<seq>"`; severidad
+- **Canonico**: deduplicar por causa raiz, no por sintoma, en lote
+  antes de asignar verificadores: `B dedup-candidates` sugiere pares
+  (banda sugerir J>=0.30, cola 0.15-0.30; nunca fusion automatica) y
+  solo el coordinador fusiona con `B dedup --canonical X --dup Y
+  --by <lider> --reason "..."` (Y pasa a `status=duplicate`, fuera de
+  la cola de verdict y de la estadistica de rejected; X acumula
+  `variants[]` como checklist de arreglo/retest; reversible con
+  `B undedup --dup Y --by <lider>` y resucita si X cae rechazado).
+  No retirar duplicados con `reject`: contamina la precision; severidad
   propuesta y dimension numerica 0-10 en el meta
   (`impact/risk/exposure/effort` si vienen: `"impact":"media"` se
   rechaza) y `bucket` en `hacer-ya|planificar|vigilar|no-hacer`.

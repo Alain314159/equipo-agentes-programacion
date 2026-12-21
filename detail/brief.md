@@ -3,8 +3,7 @@
 ## Brief, ambiguedad y busqueda negativa
 
 Brief con plantilla fija y orden canonico (estable primero, volatil al
-final, para cache de contexto). Plantilla real, rellenar entera; un
-campo vacio se escribe "ninguno", no se omite:
+final, para cache). Rellenar entera; campo vacio = "ninguno", no omitir:
 
 ```text
 OBJETIVO: <entregable en una frase, comprobable>
@@ -27,28 +26,24 @@ pizarra y el token viaja solo en el brief 0600 de ese agente
 (`ENJAMBRE_AGENT_TOKEN`); el coordinador nace lider en la pizarra
 aunque su perfil/rol sea no-lider. Detalle en `detail/pizarra.md`.
 
-**Perfil y skills por agente (opcional, aditivo).** Un agente del plan del
-lanzador puede llevar `perfil` y/o `skills` extra (nombre logico o ruta
-contenida en las raices de skills). La biblioteca vive **dentro del repo**:
-`manifiesto.json` (v2) + `perfiles/` en la raiz, resuelta relativa al
-script; `perfiles_dir` del plan es solo un override. Perfiles de seguridad:
-superficie privilegiada, codigo C, historial CVE, fuzzing, verificador,
-PoC, divulgacion, coordinador. El manifiesto v2 declara permisos por
-perfil (`fs` solo-lectura/lab/escritura, `write` con las rutas escribibles,
-`exec`, `red`, `board`); el plan puede estrecharlos con `permisos` en el
-agente, nunca ampliarlos. `validate` rechaza perfil/archivo/skill
-inexistente, tarea que escribe fuera de `permisos.write` (matriz de
-kinds abajo), `role` que sobrescribe el perfil y tarea `review` sin
-`reviews`, con revisor = autor o sin `depends` transitivo hasta la
-tarea revisada. En modo seguridad, agente sin perfil se rechaza salvo
-`sin_perfil_motivo` explicito, que queda registrado; y ese agente sin
-perfil y sin `permisos` declarados en el plan recibe **solo-lectura
-por defecto** (`fs: solo-lectura`, `write: []`, `exec: no`,
-`red: false`, `board: publish`) con aviso en brief y registro:
-declarar `permisos` en el agente es la via para que pueda escribir
-(igual que un perfil de manifiesto v1 sin permisos en seguridad;
-fuera de seguridad, v1 conserva el comportamiento legado con aviso,
-y un manifiesto v2 sin `permisos` es error de esquema siempre).
+**Perfil y skills por agente (opcional, aditivo).** Un agente puede
+llevar `perfil` y/o `skills` extra (nombre logico o ruta contenida en
+las raices de skills). Biblioteca **dentro del repo**: `manifiesto.json`
+(v2) + `perfiles/`, relativa al script; `perfiles_dir` es solo override.
+Perfiles de seguridad: superficie privilegiada, codigo C, historial CVE,
+fuzzing, verificador, PoC, divulgacion, coordinador. El manifiesto v2
+declara permisos por perfil (`fs` solo-lectura/lab/escritura, `write`,
+`exec`, `red`, `board`); el plan los estrecha con `permisos`, nunca los
+amplia. `validate` rechaza perfil/archivo/skill inexistente, escritura
+fuera de `permisos.write` (matriz abajo), `role` que sobrescribe el
+perfil y `review` sin `reviews`, con revisor = autor o sin `depends`
+transitivo hasta la revisada. En seguridad, sin perfil se rechaza salvo
+`sin_perfil_motivo` explicito registrado; ese agente sin `permisos`
+recibe **solo-lectura por defecto** (`fs: solo-lectura`, `write: []`,
+`exec: no`, `red: false`, `board: publish`) con aviso: declarar
+`permisos` es la via para escribir (igual perfil v1 sin permisos en
+seguridad; fuera, v1 conserva lo legado con aviso; v2 sin `permisos`
+es error de esquema siempre).
 
 **Matriz kind -> capacidades** (la aplica `validate` a todo kind con
 `files`, contra los permisos efectivos; sin permisos —legado fuera de
@@ -58,21 +53,18 @@ seguridad— no hay puerta). Escriben en su zona, que debe caber en
 `audit`, `review`, `scope`, `research`, `test`. Exigen
 `permisos.exec` minimo: `test` e `integration` >= `lab`, `deploy` =
 `si`. Exigen `permisos.red: true`: `deploy`, `campaign`.
-`permisos.board: lectura` con tareas asignadas es error (el brief
-manda claim/publish/done). Coherencia fs/write: `solo-lectura` y
-`lab` solo escriben en `lab/**` e `informe/**`. Alias de kind:
-`fix|edit|implement|implementation|code` = `write`, `verify` =
-`review`; kind ausente = `write`. `launch` persiste
-agent/kind/reviews/perfil/permisos en
-la tarea y publica el registro del agente (perfil, permisos,
-`sin_perfil_motivo`, hashes sha256 de perfil/manifiesto/skills); el brief
-inyecta perfil, skills a leer enteras, metodo, restricciones y permisos,
-y el rol en la pizarra es el perfil. Sin `perfil`/`skills`, el plan y el
-brief se comportan como antes (fuera de seguridad). **Limite honesto**:
-validate+registro no impide una escritura en el sistema de archivos de un
-agente con shell y el mismo uid; prevenirla exige frontera del sistema
-operativo (montaje solo-lectura, uid distinto o sandbox). Esa frontera
-existe en el repo donde haya bubblewrap:
+`permisos.board: lectura` con tareas es error (el brief manda
+claim/publish/done). Coherencia fs/write: `solo-lectura` y `lab` solo
+escriben en `lab/**` e `informe/**`. Alias: `fix|edit|implement|
+implementation|code` = `write`, `verify` = `review`; ausente = `write`.
+`launch` persiste agent/kind/reviews/perfil/permisos en la tarea y
+publica el registro (perfil, permisos, `sin_perfil_motivo`, sha256 de
+perfil/manifiesto/skills); el brief inyecta perfil, skills enteras,
+metodo, restricciones y permisos; el rol en pizarra es el perfil. Sin
+`perfil`/`skills`, como antes (fuera de seguridad). **Limite honesto**:
+validate+registro no impide escribir a un agente con shell y mismo uid;
+prevenirlo exige frontera OS (montaje solo-lectura, uid distinto o
+sandbox). Esa frontera existe donde haya bubblewrap:
 `python3 scripts/enjambre.py exec --raiz "$PWD" -- <comando>` (o
 `enjambre.comando_solo_lectura(argv, escribibles=[...],
 raiz_permitida=...)` en `scripts/enjambre.py`) devuelve el comando
@@ -96,8 +88,7 @@ y la zona legible incluye su `.git`. El brief lo anuncia a
 agentes `solo-lectura`/`lab` cuando `bwrap` existe. Sin bubblewrap,
 `comando_solo_lectura` falla claro: se declara, no se simula. Y solo
 protege los procesos lanzados envueltos asi; un agente con shell sin
-envolver sigue pudiendo escribir. Una skill en la
-biblioteca no mejora a un agente si su brief no se la mete.
+envolver sigue pudiendo escribir. Una skill no mejora a un agente si su brief no se la mete.
 
 Ambiguedad: **preguntar** (una pregunta, opciones y recomendacion)
 si cambia el entregable y es preferencia, o es irreversible /
@@ -117,9 +108,8 @@ Sin eso se dice "no encontrado en <alcance>", que es otra afirmacion.
 Aplica a precedente, variantes de un bug, fuentes y hallazgos.
 
 **Esquema del plan** (`scripts/enjambre.py validate|launch <plan.json>`;
-claves desconocidas en plan/agente/tarea se rechazan —un typo no
-desactiva una puerta—; esta es la fuente canonica, el README solo la
-resume):
+claves desconocidas se rechazan —un typo no desactiva una puerta—;
+fuente canonica, el README solo la resume):
 
 Plan (objeto JSON):
 - `objective` obligatorio: texto de una linea, <=4096, sin controles
@@ -136,16 +126,15 @@ Plan (objeto JSON):
   por agente (brief+skills+SKILL/detail; tokens ~bytes/4). Si viene
   en el plan es puerta en `validate` y en `launch`; sin el, el
   defecto 81920 solo avisa en brief/registro.
-- `limites` opcional, topes duros por codigo antes de despachar
-  (Capy 2): objeto todo-o-nada `{max_agentes, max_coste_usd,
-  max_tiempo_s}` (enteros positivos; coste numero finito >0).
-  `validate` y `launch` rechazan si los agentes reales superan
-  `max_agentes`, la suma de `coste_estimado_usd` de las tareas
-  supera `max_coste_usd` o el `tiempo_estimado_s` de una tarea
-  supera `max_tiempo_s` por trabajo. Con `limites`, cada tarea
-  declara `coste_estimado_usd` (>=0) y `tiempo_estimado_s`
-  (entero >0): ausente o mal tipado (negativo/bool/string/NaN)
-  es rechazo, nunca limite infinito. Sin `limites` no hay topes.
+- `limites` opcional, topes duros antes de despachar (Capy 2):
+  todo-o-nada `{max_agentes, max_coste_usd, max_tiempo_s}` (enteros
+  positivos; coste finito >0). `validate`/`launch` rechazan si los
+  agentes superan `max_agentes`, la suma de `coste_estimado_usd`
+  supera `max_coste_usd` o un `tiempo_estimado_s` supera
+  `max_tiempo_s`. Con `limites`, cada tarea declara
+  `coste_estimado_usd` (>=0) y `tiempo_estimado_s` (entero >0):
+  ausente o mal tipado (negativo/bool/string/NaN) es rechazo, nunca
+  limite infinito. Sin `limites` no hay topes.
 - `perfiles_dir` / `skills_dir` opcionales: override de la biblioteca
   (ver arriba; relativos resuelven contra el directorio del plan).
 

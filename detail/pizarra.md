@@ -2,9 +2,9 @@
 
 ## Pizarra: uso y comandos
 
-Transporte canonico CLI `board.py`; internos dedup.py/memoria.py/
-kit_ciego.py/evidencia.py via board; `serve`/`batch` muchos agentes;
-MCP (`board_mcp.py`) clientes MCP. Solo >=2 frentes; hechos.
+Transporte canonico CLI; internos dedup.py/memoria.py/
+kit_ciego.py/evidencia.py via board; `serve`/`batch`;
+MCP (`board_mcp.py`). Solo >=2 frentes.
 `important` sin destino/zona (`--to`/`--topics`/`--files`, incl.
 heredados) degrada a `info` sin ack; `critical` intacto.
 
@@ -45,12 +45,12 @@ reciben entregas; namespaces por problema.
 | `publish` (`--namespace`, `--expect-version`, `--supersedes`) | hechos, decisiones, contratos |
 | `dedup-candidates [--status proposed\|vigentes\|todos] [--band todas\|sugerir\|cola]` / `dedup --canonical X --dup Y --by <lider> --reason R` / `undedup --dup Y --by <lider>` | dedup en lote (huella file_canon+symbol+mechanism+ids+tokens, J>=0.30, 0.15-0.30 cola; avisa sin bloquear); fusion solo coordinador: Y `status=duplicate`+`duplicate_of`, X acumula `variants[]`/severidad maxima, reversible; duplicate fuera de verdict/vigentes |
 | `verdict`/`reject` / `answer` | verdict solo finding/claim (confirmed exige `--evidence`, nunca autor); reject solo retirables; answer nunca auto ni a rechazada |
-| `inbox [--digest]` / `ack` / `ack-all [--include-important]` / `wait` | buzon; ack solo important/critical; `ack-all` no ackea findings important/critical (por seq) |
+| `inbox [--digest]` / `ack` / `ack-all [--include-important]` / `wait` | buzon; ack solo important/critical; `ack-all` sin flag solo info; findings por seq |
 | `context [--delta] [--namespace]` | paquete minimo por referencias; delta al reentrar |
 | `reserve <agente> --files <rutas> [--task <id>] [--ttl-min N]` / `release [--task <id>]` (credencial `ENJAMBRE_LEASE_TOKEN=<lease>` o `--by <lider>` con `ENJAMBRE_BY_TOKEN`, por entorno) | dueno unico por zona; liberar reservas de tarea viva exige fencing: lease vigente de esa tarea o `--by` lider ajeno autenticado; por nombre sin eso se rechaza |
 | `heartbeat <agente> [--token <lease>]` / `reclaim [--by <agente>] [--task <id>]` / `next-actions` | alquiler 15 min: heartbeat sin `--token` no renueva, `ok:false` (mira `ok`); reclaim sin `--task`, todas las caducadas |
 | `snapshot [--findings\|--audit\|--research\|--attempts\|--zones\|--campaign\|--security]` / `watch` / `report` / `cost` | estado por vista, `watch` (tras reemplazo `board-replaced`, reemite seq 0), metricas/coste |
-| `finding-a-tarea <seq> [--id X] [--files zona]` / `runs --dir <dir>` | handoff auditar->arreglar enlazado (finding confirmado); registro longitudinal: agrega `runs.jsonl` bajo un directorio, solo lectura |
+| `finding-a-tarea <seq> [--id X] [--files zona]` / `runs --dir <dir>` | handoff enlazado (confirmado); agrega `runs.jsonl`, solo lectura |
 | `backup <ruta> [--force] --by <lider>` / `restore <ruta> --yes --by <lider>` / `integrity` | copia/restauracion validadas (existente `--force`, nunca la propia db; restore `--yes`, 0600), integridad (sale 1 si no ok); con tokens, lider autenticado |
 | `publish delivery/approval/approval-request/incident --meta {...}` | desplegar: ver approval estructurada abajo y `detail/modo-desplegar.md` |
 | `publish measurement/attempt --meta {...}` / `parity-result --meta {...}` / `phase0 --meta {...}` | puertas de modo: formato en su detail |

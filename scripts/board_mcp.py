@@ -72,18 +72,27 @@ rechazo limpio antes de argv; mode/level sin enum exacto porque el
 CLI acepta variantes normalizadas y el schema lo declara. Rangos
 ttl_min [1, 1440] y wait seconds [0, 86400], los de board.py.
 tools/list anuncia title/outputSchema/annotations por tool y pagina
-con cursor opaco (cursor invalido = -32602).
+con cursor opaco firmado por proceso (cursor forjado, de otra
+sesion o invalido = -32602). Ademas del cap en caracteres, cada
+valor que viaja en argv tiene cap en bytes UTF-8 (MAX_ARG_BYTES,
+bajo el MAX_ARG_STRLEN de Linux): texto multibyte dentro del
+maxLength ya no revienta con E2BIG (728). Claves JSON duplicadas
+en una linea se rechazan -32700: la ultima no gana en silencio
+(807).
 """
 import argparse
 import ast
 import base64
 import binascii
+import hashlib
+import hmac
 import json
 import math
 import os
 import subprocess
 import sys
 import threading
+import secrets
 import unicodedata
 from datetime import datetime, timezone
 
@@ -200,6 +209,11 @@ MAX_COST_WORD_CHARS = 128
 MAX_AGENT_NAME_CHARS = 64
 MAX_ROLE_CHARS = 64
 MAX_META_CHARS = 65536
+# Cap en BYTES por valor de argv (728): Linux limita cada argumento
+# a MAX_ARG_STRLEN=131072 bytes (con NUL); 65536 caracteres emoji
+# son 262144 bytes y dentro del maxLength anunciado reventaban con
+# E2BIG al lanzar board.py. 120000 deja sitio al --flag= y al NUL.
+MAX_ARG_BYTES = 120000
 TOOLS_PAGE_SIZE = 50
 # Techos de transporte (ver docstring): sin ellos una linea de 30 MB o
 # un snapshot --full enorme se cargaban enteros en memoria varias veces.
@@ -651,6 +665,14 @@ def _check_text(tool, key, v, max_length=MAX_TEXT_CHARS):
             f"{tool}: '{key}' demasiado largo: {len(v)} caracteres "
             f"(max {max_length})",
             {"tool": tool, "argument": key, "max_length": max_length})
+    nbytes = len(v.encode("utf-8"))
+    if nbytes > MAX_ARG_BYTES:
+        # 728: el cap en caracteres no basta; argv limita bytes.
+        raise InvalidParams(
+            f"{tool}: '{key}' demasiado largo: {nbytes} bytes UTF-8 "
+            f"(max {MAX_ARG_BYTES} por argumento)",
+            {"tool": tool, "argument": key,
+             "max_bytes": MAX_ARG_BYTES})
     return v
 
 
@@ -876,7 +898,16 @@ def _opt_meta(tool, args, key="meta"):
             f"(max {MAX_META_CHARS} caracteres)",
             {"tool": tool, "argument": key,
              "max_length": MAX_META_CHARS})
-    return json.dumps(v, ensure_ascii=False, allow_nan=False)
+    serializado = json.dumps(v, ensure_ascii=False, allow_nan=False)
+    # 728: tambien en bytes (el cap ascii de arriba ya lo acota,
+    # pero el limite que importa al viajar en argv es este).
+    if len(serializado.encode("utf-8")) > MAX_ARG_BYTES:
+        raise InvalidParams(
+            f"{tool}: '{key}' demasiado largo serializado en bytes "
+            f"(max {MAX_ARG_BYTES})",
+            {"tool": tool, "argument": key,
+             "max_bytes": MAX_ARG_BYTES})
+    return serializado
 
 
 def _add(argv, flag, value):
@@ -922,9 +953,22 @@ def _parse_float(text):
     return v
 
 
+def _object_no_dup(pairs):
+    # 807: clave duplicada = linea ambigua (method/id/arguments);
+    # otro parser podria quedarse con la primera. Rechazar, no
+    # dejar que la ultima gane en silencio.
+    obj = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f"clave JSON duplicada: {k!r}")
+        obj[k] = v
+    return obj
+
+
 def _loads_strict(text):
     return json.loads(text, parse_constant=_reject_constant,
-                      parse_float=_parse_float)
+                      parse_float=_parse_float,
+                      object_pairs_hook=_object_no_dup)
 
 
 class _Inflight:
@@ -967,6 +1011,13 @@ def run_board(db, tool, argv, timeout=60, inflight=None, env=None):
             raise InvalidParams(
                 f"{tool}: argumento con NUL o surrogates solitarios",
                 {"tool": tool})
+        if len(part.encode("utf-8")) > MAX_ARG_BYTES + 64:
+            # Red final 728 (p. ej. destino backup por defecto con
+            # db larguisima): -32602 limpio, no E2BIG isError.
+            raise InvalidParams(
+                f"{tool}: argumento demasiado largo en bytes "
+                f"(max {MAX_ARG_BYTES} por valor)",
+                {"tool": tool, "max_bytes": MAX_ARG_BYTES})
     # 615: credenciales por entorno, nunca en argv (/proc).
     # Sin credencial en la peticion se limpia la heredada: el
     # entorno del servidor MCP no debe autenticar peticiones
@@ -1148,7 +1199,11 @@ def call_tool(db, name, args, inflight=None):
         args = {k: v for k, v in args.items()
                 if k != "cost_unknown_reason"}
         extra_argv.append(f"--cost-unknown-reason={_v}")
-    if t in ("board_agent", "board_agent_status"):
+    # 727: token_hash/mint/rotate son solo de board_agent (schema y
+    # CLI agent); en agent_status deben caer a desconocido -32602,
+    # no viajar a un CLI que no los declara (usage isError) ni
+    # aceptarse en silencio con false.
+    if t == "board_agent":
         for _k, _flag in (("token_hash", "--token-hash"),):
             if _k in args:
                 _v = _opt_str(t, args, _k, nonempty=True)
@@ -1513,12 +1568,23 @@ def _id_key(mid):
     return json.dumps(mid, ensure_ascii=False, sort_keys=True)
 
 
+_CURSOR_SECRET = secrets.token_bytes(32)
+
+
+def _cursor_for(offset):
+    firma = hmac.new(_CURSOR_SECRET, f"tools:{offset}".encode("ascii"),
+                     hashlib.sha256).hexdigest()[:32]
+    return base64.urlsafe_b64encode(
+        f"tools:{offset}:{firma}".encode("ascii")).decode("ascii")
+
+
 def _tools_list(params):
-    """tools/list con paginacion MCP (446): cursor opaco emitido
-    por el servidor (offset codificado); un cursor que no es de
-    aqui, de otro tipo o fuera de rango es -32602, no la lista
-    entera en silencio. Sin cursor, primera pagina (hoy caben las
-    28 en una; TOOLS_PAGE_SIZE manda si crece)."""
+    """tools/list con paginacion MCP (446): cursor opaco FIRMADO
+    por este proceso (729: antes bastaba base64 canonico de
+    tools:N con cualquier offset, forjable o de otra sesion);
+    cursor no emitido aqui, de otro tipo o fuera de rango es
+    -32602, no una pagina arbitraria. Sin cursor, primera pagina
+    (hoy caben las 28 en una; TOOLS_PAGE_SIZE manda si crece)."""
     unknown = sorted(set(params) - {"cursor", "_meta"})
     if unknown:
         raise InvalidParams(
@@ -1539,27 +1605,25 @@ def _tools_list(params):
         try:
             raw = base64.urlsafe_b64decode(
                 cursor.encode("ascii")).decode("ascii")
-            if not raw.startswith("tools:"):
+            partes = raw.split(":")
+            if len(partes) != 3 or partes[0] != "tools":
                 raise ValueError(raw)
-            offset = int(raw[len("tools:"):])
+            offset = int(partes[1])
         except (ValueError, UnicodeError, binascii.Error):
             raise InvalidParams(
                 f"tools/list: cursor invalido: {cursor!r}",
                 {"method": "tools/list", "argument": "cursor"})
-        # Canonico y en rango: nada de cursores inventados que
-        # aterricen en una pagina arbitraria.
-        canon = base64.urlsafe_b64encode(
-            f"tools:{offset}".encode("ascii")).decode("ascii")
-        if cursor != canon or not 0 <= offset <= len(TOOLS):
+        # Firmado por este proceso y en rango: nada de cursores
+        # inventados que aterricen en una pagina arbitraria (729).
+        if not 0 <= offset <= len(TOOLS) or not hmac.compare_digest(
+                cursor, _cursor_for(offset)):
             raise InvalidParams(
                 f"tools/list: cursor invalido: {cursor!r}",
                 {"method": "tools/list", "argument": "cursor"})
     page = TOOLS[offset:offset + TOOLS_PAGE_SIZE]
     result = {"tools": page}
     if offset + len(page) < len(TOOLS):
-        result["nextCursor"] = base64.urlsafe_b64encode(
-            f"tools:{offset + len(page)}".encode("ascii")
-        ).decode("ascii")
+        result["nextCursor"] = _cursor_for(offset + len(page))
     return result
 
 

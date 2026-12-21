@@ -80,6 +80,9 @@ hagan falta según los frentes reales, nunca un número fijo.
   texto, skills y permisos se inyectan en el brief; sin perfil, el
   brief es el de siempre (en seguridad, sin perfil se rechaza salvo
   `sin_perfil_motivo` explícito). Ejemplo ejecutable más abajo.
+- `scripts/memoria.py` — memoria destilada con evidencia o silencio
+  (JSONL + FTS5/BM25 local, inyeccion top-k <=1500 con umbral,
+  supersede y degradacion por cambio de ficheros desde el commit).
 - `scripts/repo_map.py`, `scripts/board_mcp.py` — mapa de repo y
   acceso MCP a la pizarra (paridad casi completa con el CLI;
   excluidos `serve`/`batch`/`watch`, que son daemon/streaming).

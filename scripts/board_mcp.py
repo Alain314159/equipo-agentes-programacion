@@ -463,11 +463,27 @@ TOOLS = [
                     "bloqueos, acks viejos, objetos sin cerrar).",
      "inputSchema": _schema({})},
     {"name": "board_remember",
-     "description": "Anota una linea en la memoria persistente del run "
-                    "(ruta de init --memory, o path si se pasa).",
+     "description": "Anota en la memoria persistente del run. Con "
+                    "tipo/proyecto/files/commit escribe memoria "
+                    "destilada JSONL con evidencia (F3); sin ellos, "
+                    "linea legado.",
      "inputSchema": _schema(
          {"text": _str_schema(MAX_REMEMBER_CHARS, nonempty=True),
-             "path": _NONEMPTY, "by": _NONEMPTY}, ["text"])},
+             "path": _NONEMPTY, "by": _NONEMPTY, "tipo": _NONEMPTY,
+             "proyecto": _NONEMPTY, "files": _NONEMPTY,
+             "commit": _NONEMPTY,
+             "seq": {"type": "integer", "minimum": 0},
+             "temas": _NONEMPTY, "supersede": _NONEMPTY}, ["text"])},
+    {"name": "board_memoria_buscar",
+     "description": "Recuperacion FTS5/BM25 local de la memoria "
+                    "destilada: bloque cercado <=1500 caracteres o "
+                    "vacio si nada es relevante (silencio).",
+     "inputSchema": _schema(
+         {"query": _REQ_STR, "path": _NONEMPTY,
+             "proyecto": _NONEMPTY, "files": _NONEMPTY,
+             "repo": _NONEMPTY,
+             "top_k": {"type": "integer", "minimum": 1,
+                       "maximum": 20}}, ["query"])},
     {"name": "board_wait",
      "description": "Espera bloqueando hasta que el agente tenga avisos "
                     "sin confirmar (important/critical; include_info "
@@ -604,13 +620,15 @@ _TOOL_TITLES = {
     "board_heartbeat": "Latido", "board_reclaim": "Recuperar caducadas",
     "board_context": "Contexto", "board_snapshot": "Estado pizarra",
     "board_next_actions": "Proximas acciones",
-    "board_remember": "Anotar en memoria", "board_wait": "Esperar avisos",
+    "board_remember": "Anotar en memoria",
+    "board_memoria_buscar": "Buscar en memoria destilada", "board_wait": "Esperar avisos",
     "board_cost": "Registrar coste", "board_report": "Informe del run",
     "board_backup": "Copia de la pizarra",
     "board_restore": "Restaurar pizarra",
     "board_integrity": "Integridad", "board_close": "Cerrar run",
 }
 _READ_ONLY_TOOLS = {"board_snapshot", "board_next_actions",
+                    "board_memoria_buscar",
                     "board_report", "board_integrity"}
 _DESTRUCTIVE_TOOLS = {"board_init", "board_close", "board_backup",
                       "board_restore"}
@@ -1432,11 +1450,29 @@ def call_tool(db, name, args, inflight=None):
         _check_args(t, args, ())
         argv = ["next-actions"]
     elif t == "board_remember":
-        _check_args(t, args, ("text", "path", "by"))
+        _check_args(t, args, ("text", "path", "by", "tipo",
+                              "proyecto", "files", "commit", "seq",
+                              "temas", "supersede"))
         argv = ["remember"]
         _add(argv, "--path", _opt_str(t, args, "path", nonempty=True))
         _add(argv, "--by", _opt_str(t, args, "by", nonempty=True))
+        for _k in ("tipo", "proyecto", "files", "commit", "temas",
+                   "supersede"):
+            _add(argv, f"--{_k}",
+                 _opt_str(t, args, _k, nonempty=True))
+        _add(argv, "--seq", _opt_int(t, args, "seq", 0))
         _pos(argv, _req_str(t, args, "text", MAX_REMEMBER_CHARS))
+    elif t == "board_memoria_buscar":
+        _check_args(t, args, ("query", "path", "proyecto", "files",
+                              "repo", "top_k"))
+        argv = ["memoria-buscar"]
+        _add(argv, "--query", _req_str(t, args, "query"))
+        _add(argv, "--path", _opt_str(t, args, "path", nonempty=True))
+        _add(argv, "--proyecto",
+             _opt_str(t, args, "proyecto", nonempty=True))
+        _add(argv, "--files", _opt_str(t, args, "files", nonempty=True))
+        _add(argv, "--repo", _opt_str(t, args, "repo", nonempty=True))
+        _add(argv, "--top-k", _opt_int(t, args, "top_k", 1, 20))
     elif t == "board_wait":
         _check_args(t, args, ("agent", "seconds", "since",
                               "include_info"))

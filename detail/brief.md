@@ -125,7 +125,7 @@ Plan (objeto JSON):
 - `presupuesto_bytes` opcional: entero positivo, bytes de arranque
   por agente (brief+skills+SKILL/detail; tokens ~bytes/4). Si viene
   en el plan es puerta en `validate` y en `launch`; sin el, el
-  defecto 81920 solo avisa en brief/registro.
+  defecto 83968 solo avisa en brief/registro.
 - `limites` opcional, topes duros antes de despachar (Capy 2):
   todo-o-nada `{max_agentes, max_coste_usd, max_tiempo_s}` (enteros
   positivos; coste finito >0). `validate`/`launch` rechazan si los

@@ -43,11 +43,11 @@ estimado cubre el brief real salvo db de >201 caracteres, cuyo
 exceso suma launch, seq 599/560/740; detail/brief.md se cuenta a
 todo el equipo, no solo al coordinador, seq 740).
 Sin presupuesto en el plan, el defecto solo avisa en brief/registro:
-81920, porque el arranque medido del perfil de seguridad mas caro
-(coordinador) tras la integracion R3 (docs e09 + brief e02/e04)
-es 77.289 B contando brief+skills+comunes que SKILL manda leer,
-y el defecto anterior (32768, luego 73728) dejaba los perfiles de
-seguridad sobre el aviso (seq 560/601). El brief manda leer esa
+83968, porque el arranque medido del perfil de seguridad mas caro
+(coordinador) tras g07 (indice de patrones-seguridad en la lectura
+obligatoria de seguridad, plantillas bajo demanda) es 82.203 B
+contando brief+skills+comunes que SKILL manda leer, y el defecto
+anterior (81920) lo dejaba sobre el aviso. El brief manda leer esa
 lectura con rutas absolutas, ensena inbox --digest/ack-all y el
 ejemplo JSON de meta test-result, cita las zonas con shlex.quote,
 define B como funcion bash con rutas citadas y $B ejecutable literal
@@ -141,14 +141,14 @@ CLAVES_TAREA = {"id", "agent", "kind", "title", "files", "depends",
 # exige los tres topes y cada tarea declara coste/tiempo estimados;
 # un tope ausente o mal tipado no es "sin limite", es error.
 CLAVES_LIMITES = {"max_agentes", "max_coste_usd", "max_tiempo_s"}
-# Aviso de arranque por agente (seq 560/601): medido tras la
-# integracion R3, el perfil de seguridad mas caro (coordinador)
-# arranca en 77.289 B contando brief+skills+SKILL/detail y los
-# comunes que SKILL manda leer (docs e09 + brief e02/e04 lo
-# subieron desde los 69.185 B de e05). 81920 (80 KiB) cubre el
-# maximo medido con margen y el aviso vuelve a significar "esto
-# se salio de lo normal".
-PRESUPUESTO_DEFECTO_BYTES = 81920
+# Aviso de arranque por agente (seq 560/601): medido tras g07, el
+# perfil de seguridad mas caro (coordinador) arranca en 82.203 B
+# contando brief+skills+SKILL/detail, los comunes que SKILL manda
+# leer y el indice de patrones-seguridad (1.619 B; las plantillas
+# se leen bajo demanda y no entran). 83968 (82 KiB) cubre el maximo
+# medido con margen y el aviso vuelve a significar "esto se salio
+# de lo normal".
+PRESUPUESTO_DEFECTO_BYTES = 83968
 
 
 def kind_canonico(kind):
@@ -1287,6 +1287,13 @@ def _rutas_lectura(mode, es_coordinador=False, equipo=True):
     if equipo:
         rutas.append(os.path.join(PERFILES_DEFECTO, "detail",
                                   "brief.md"))
+    if mode == "seguridad":
+        # g07: indice de la memoria de patrones confirmados; solo el
+        # indice entra en el arranque (bytes contados aqui), las
+        # plantillas se leen bajo demanda segun senales (bytes
+        # declarados en el propio indice).
+        rutas.append(os.path.join(PERFILES_DEFECTO,
+                                  "patrones-seguridad", "INDICE.md"))
     return rutas
 
 

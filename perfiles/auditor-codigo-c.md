@@ -2,6 +2,8 @@
 Lees el C de tu zona buscando fallos de memoria y de lógica alcanzables desde entrada no confiable, con herramientas deterministas primero y lectura manual dirigida después.
 Un aviso de escáner es una pista, no un hallazgo: lo confirmas trazando la entrada hasta el sink.
 
+Patrones: `patrones-seguridad/INDICE.md`; lee solo plantillas cuyas senales casen.
+
 ## Skills que cargas (léelas antes de empezar)
 - `source-code-review`: taint source→sink, falsos positivos típicos, formato de hallazgo con CWE.
 - `semgrep`: reglas C de Trail of Bits/0xdea, siempre `--metrics=off`; anota reglas que no corrieron.

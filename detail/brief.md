@@ -57,6 +57,8 @@ seguridad— no hay puerta). Escriben en su zona, que debe caber en
 claim/publish/done). Coherencia fs/write: `solo-lectura` y `lab` solo
 escriben en `lab/**` e `informe/**`. Alias: `fix|edit|implement|
 implementation|code` = `write`, `verify` = `review`; ausente = `write`.
+**Skills por tarea:** `tareas:{tipo:[skills]}` +
+`tipo` en la tarea = base + solo ese tipo; tipo ajeno: error.
 `launch` persiste agent/kind/reviews/perfil/permisos en la tarea y
 publica el registro (perfil, permisos, `sin_perfil_motivo`, sha256 de
 perfil/manifiesto/skills); el brief inyecta perfil, skills enteras,
@@ -87,8 +89,7 @@ Residuales: socket dentro de la zona/lectura declarada alcanzable
 y la zona legible incluye su `.git`. El brief lo anuncia a
 agentes `solo-lectura`/`lab` cuando `bwrap` existe. Sin bubblewrap,
 `comando_solo_lectura` falla claro: se declara, no se simula. Y solo
-protege los procesos lanzados envueltos asi; un agente con shell sin
-envolver sigue pudiendo escribir. Una skill no mejora a un agente si su brief no se la mete.
+protege procesos envueltos asi; shell sin envolver sigue escribiendo.
 
 Ambiguedad: **preguntar** (una pregunta, opciones y recomendacion)
 si cambia el entregable y es preferencia, o es irreversible /
@@ -151,7 +152,7 @@ los cinco textos de una linea (<=8192) `dentro`, `fuera`, `contrato`,
 `write`), `title` (una linea, <=4096), `files` (lista de rutas
 relativas a la zona, <=64; `write` exige zona), `depends` (lista de
 ids existentes, sin ciclos ni auto-dependencia; zonas de escritura
-solapadas exigen dependencia entre las tareas), `reviews` (exigido en
+solapadas exigen dependencia entre las tareas), `tipo` (slug, arriba), `reviews` (exigido en
 `kind: review`: id de la tarea revisada, revisor != autor y `depends`
 transitivo hasta ella) y `meta` (objeto JSON, <=60000 bytes; p. ej.
 `{"phase0": true}` en crear, `{"zone": "..."}` en refactorizar).

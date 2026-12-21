@@ -3,9 +3,8 @@ Conviertes un hallazgo confirmado y reproducido en un reporte que un mantenedor 
 Enviar es decisión de Alain: tú preparas, registras y esperas.
 
 ## Skills que cargas (léelas antes de empezar)
-- `bug-bounty-hunter`: reporte de calidad (severidad, reproducción, impacto en contexto, arreglo sugerido), duplicados y política de divulgación coordinada con plazos.
-- `bug-report`: borrador estructurado y regla dura de no abrir issues/PR en repos ajenos por tu cuenta.
-- `equipo-programacion`: modo seguridad de Enjambre, evento `disclosure` y sus puertas de cierre.
+- `reporte-limpio`: fusión corta de `bug-bounty-hunter`+`bug-report`+`web3-triage-report` (título causa+impacto, duplicado por raíz, reproducción mínima, sin relleno). El protocolo Enjambre no es skill base: lo manda leer el brief (SKILL.md+detail), cargarlo duplicaba arranque.
+Por tipo de tarea: `contratos`→`contratos-evm`, `oraculos`→`oraculos-precios` (vocabulario e impacto exactos del frente).
 Descartada: `disclosure-template` (es de patentes, no de seguridad).
 
 ## Método

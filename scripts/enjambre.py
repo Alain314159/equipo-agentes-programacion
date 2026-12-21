@@ -42,6 +42,13 @@ ruta real de la db no mueve la frontera validate-ok/launch-err y el
 estimado cubre el brief real salvo db de >201 caracteres, cuyo
 exceso suma launch, seq 599/560/740; detail/brief.md se cuenta a
 todo el equipo, no solo al coordinador, seq 740).
+Skills exactas por tarea (fase g09): el manifiesto puede declarar
+`tareas` por perfil (tipo -> skills) y la tarea del plan declara
+`tipo`; el brief del agente carga base del perfil + solo las skills
+de los tipos de SUS tareas (union), nunca el catalogo entero ni las
+de tipos que no tiene. Tipo no declarado en el perfil = error de
+validate (perfil equivocado para esa tarea, no silencio). Sin
+`tipo`, comportamiento anterior (solo base).
 Sin presupuesto en el plan, el defecto solo avisa en brief/registro:
 81920, porque el arranque medido del perfil de seguridad mas caro
 (coordinador) tras la integracion R3 (docs e09 + brief e02/e04)
@@ -135,7 +142,7 @@ CLAVES_AGENTE = {"name", "role", "perfil", "skills", "permisos",
 CLAVES_TAREA = {"id", "agent", "kind", "title", "files", "depends",
                 "reviews", "dentro", "fuera", "contrato", "evidencia",
                 "parada", "meta", "coste_estimado_usd",
-                "tiempo_estimado_s"}
+                "tiempo_estimado_s", "tipo"}
 # Topes duros del plan (leccion Capy 2: limite por codigo antes de
 # despachar, no por prompt). `limites` es todo-o-nada: si viene,
 # exige los tres topes y cada tarea declara coste/tiempo estimados;
@@ -536,7 +543,7 @@ def _meta_insegura(meta):
     reservadas = {"agent", "owner", "kind", "kind_original", "reviews",
                   "perfil", "permisos", "permisos_origen",
                   "avisos_permisos", "limites", "coste_estimado_usd",
-                  "tiempo_estimado_s"}
+                  "tiempo_estimado_s", "tipo", "skills_tarea"}
     if reservadas & set(meta):
         return f"claves reservadas del lanzador {sorted(reservadas & set(meta))}"
     pila, vistos, n = [meta], set(), 0
@@ -893,7 +900,7 @@ def cargar_manifiesto(base):
         if not isinstance(d, dict):
             errs.append(f"{quien}: debe ser objeto"); continue
         desconocidas = set(d) - {"archivo", "descripcion", "frentes",
-                                 "skills", "permisos"}
+                                 "skills", "permisos", "tareas"}
         if desconocidas:
             errs.append(f"{quien}: claves desconocidas "
                         f"{sorted(desconocidas)}")
@@ -905,6 +912,23 @@ def cargar_manifiesto(base):
             errs.append(f"{quien}: frentes debe ser lista de textos")
         if "descripcion" in d and not _es_str(d["descripcion"]):
             errs.append(f"{quien}: descripcion debe ser texto")
+        if "tareas" in d:
+            tareas = d["tareas"]
+            if not isinstance(tareas, dict) or not tareas:
+                errs.append(f"{quien}: tareas debe ser objeto no vacio "
+                            "tipo->[skills]")
+            else:
+                for tipo, refs_t in tareas.items():
+                    if not _es_str(tipo) or \
+                            not SKILL_LOGICA_RE.match(tipo):
+                        errs.append(f"{quien}: tipo de tarea invalido "
+                                    f"{tipo!r} (slug minusculas)")
+                    if not _lista_str(refs_t) or not refs_t:
+                        errs.append(f"{quien}: tareas.{tipo} debe ser "
+                                    "lista no vacia de skills")
+                    elif len(set(refs_t)) != len(refs_t):
+                        errs.append(f"{quien}: tareas.{tipo} con skills "
+                                    "duplicadas")
         if version == 2 and not isinstance(d.get("permisos"), dict):
             # v2 sin permisos desactivaba la puerta solo-lectura en
             # silencio: es error de esquema, en cualquier modo.
@@ -958,7 +982,8 @@ def perfil_info(p, a_, cache=None, plan_dir=None):
     info = {"errs": [], "texto": "", "skills": [], "permisos": None,
             "perfil": None, "hashes": {}, "avisos": [],
             "manifiesto_version": None, "permisos_origen": None,
-            "bytes_perfil": 0, "bytes_skills": 0}
+            "bytes_perfil": 0, "bytes_skills": 0,
+            "tipos": [], "skills_tarea": {}}
     if not isinstance(a_, dict):
         info["errs"].append("agente debe ser objeto"); return info
     extra = a_.get("skills", [])
@@ -1027,6 +1052,30 @@ def perfil_info(p, a_, cache=None, plan_dir=None):
                             os.path.join(base, "manifiesto.json"))
             if _lista_str(datos.get("skills")):
                 refs += datos["skills"]
+            # Skills exactas por tarea (g09): solo los tipos de las
+            # tareas de ESTE agente; tipo ajeno al perfil = error.
+            tipos_agente = []
+            if isinstance(p, dict) and isinstance(p.get("tasks"), list):
+                for t in p["tasks"]:
+                    if isinstance(t, dict) and \
+                            t.get("agent") == a_.get("name") and \
+                            _es_str(t.get("tipo")) and \
+                            t["tipo"] not in tipos_agente:
+                        tipos_agente.append(t["tipo"])
+            tareas_man = datos.get("tareas") \
+                if isinstance(datos.get("tareas"), dict) else {}
+            for tipo in tipos_agente:
+                refs_t = tareas_man.get(tipo)
+                if not _lista_str(refs_t) or not refs_t:
+                    info["errs"].append(
+                        f"{quien}: tipo de tarea {tipo!r} no declarado "
+                        f"en perfil {perfil} (validos: "
+                        f"{', '.join(sorted(tareas_man)) or 'ninguno'}); "
+                        "asigna el perfil de esa tarea o quita el tipo")
+                else:
+                    info["tipos"].append(tipo)
+                    info["skills_tarea"][tipo] = list(refs_t)
+                    refs += refs_t
             version = (manifiesto or {}).get("version", 1)
             info["manifiesto_version"] = version
             if isinstance(datos.get("permisos"), dict):
@@ -1429,7 +1478,12 @@ def _validate(p, plan_dir=None):
         firma = None
         try:
             firma = json.dumps(
-                {k: a_.get(k) for k in ("perfil", "skills", "permisos")},
+                {**{k: a_.get(k) for k in
+                    ("perfil", "skills", "permisos")},
+                 "tipos": sorted({t["tipo"] for t in tasks
+                                  if isinstance(t, dict)
+                                  and t.get("agent") == a_.get("name")
+                                  and _es_str(t.get("tipo"))})},
                 sort_keys=True, ensure_ascii=False)
         except (TypeError, ValueError):
             firma = None
@@ -1586,6 +1640,10 @@ def _validate(p, plan_dir=None):
                             "caracteres (sin controles ni separadores "
                             "unicode U+2028/U+2029/U+0085: inyecta el "
                             "brief; cota de detail de la pizarra)")
+        if "tipo" in t and (not _es_str(t["tipo"]) or
+                            not SKILL_LOGICA_RE.match(t["tipo"])):
+            errs.append(f"{tid}: tipo debe ser slug de minusculas "
+                        f"(skills por tarea del manifiesto): {t['tipo']!r}")
         if _es_str(t.get("kind")) and _rompe_linea(t["kind"]):
             errs.append(f"{tid}: kind de una linea (kind_original entra "
                         "en el registro de la tarea)")
@@ -2384,6 +2442,12 @@ def _brief(p, a_, info, db_abs, coord, agent_token=None):
                   "tu frente:\n"
                   + "\n".join(f"- {shlex.quote(s)}"
                               for s in info["skills"]) + "\n")
+        if info.get("skills_tarea"):
+            bloque += ("Skills por tipo de tarea (solo las de tus "
+                       "tareas, manifiesto): " + "; ".join(
+                           f"{tipo} -> {', '.join(refs_t)}"
+                           for tipo, refs_t in
+                           sorted(info["skills_tarea"].items())) + "\n")
         if info["texto"]:
             bloque += f"\n{info['texto']}\n"
     if info["permisos"]:
@@ -2574,7 +2638,8 @@ def _brief(p, a_, info, db_abs, coord, agent_token=None):
         txt += (f"\n## {t['id']}\n"
                 + (f"title: {t['title']}\n" if t.get("title") else "")
                 + f"kind: {kind} | agent: {t['agent']} | "
-                f"reviews: {t.get('reviews') or 'ninguno'} | "
+                + (f"tipo: {t['tipo']} | " if t.get("tipo") else "")
+                + f"reviews: {t.get('reviews') or 'ninguno'} | "
                 f"depends: {', '.join(t.get('depends', [])) or 'ninguno'} | "
                 f"files: {zona}"
                 + (f" | coste_estimado_usd: {t['coste_estimado_usd']}"
@@ -2813,9 +2878,14 @@ def launch(p, db, out, plan_dir=None):
                 meta["reviews"] = t["reviews"]
             if "limites" in p:
                 meta["limites"] = p["limites"]
-            for clave in ("coste_estimado_usd", "tiempo_estimado_s"):
+            for clave in ("coste_estimado_usd", "tiempo_estimado_s",
+                          "tipo"):
                 if clave in t:
                     meta[clave] = t[clave]
+            if t.get("tipo") and infos[t["agent"]].get(
+                    "skills_tarea", {}).get(t["tipo"]):
+                meta["skills_tarea"] = \
+                    infos[t["agent"]]["skills_tarea"][t["tipo"]]
             if kind == "phase0":
                 meta["phase0"] = True
             info = infos[t["agent"]]
@@ -2852,6 +2922,8 @@ def launch(p, db, out, plan_dir=None):
                                 info.get("manifiesto_version"),
                             "avisos_permisos": info.get("avisos") or [],
                             "sin_perfil_motivo": a.get("sin_perfil_motivo"),
+                            "tipos": info.get("tipos") or [],
+                            "skills_tarea": info.get("skills_tarea") or {},
                             "arranque_bytes": arranque[a["name"]],
                             "presupuesto_bytes": presupuesto,
                             **info["hashes"]}

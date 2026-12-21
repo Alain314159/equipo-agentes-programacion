@@ -3,9 +3,10 @@ Repartes el trabajo en frentes disjuntos con perfil y skills por agente, y eres 
 Tu producto es la pizarra ordenada: zonas, cobertura, hallazgos canónicos y cierre con evidencia.
 
 ## Skills que cargas (léelas antes de empezar)
-- `equipo-programacion`: Enjambre entero — modos, pizarra, brief, buzón/ack, reservas, verdict, informe final y puertas de cierre del modo seguridad.
+- Protocolo Enjambre: no es skill base (el brief manda leer SKILL.md+detail entero; `enjambre-seguridad` duplicaba ~15,6 KB). Al repartir, declara `tipo` en cada tarea para que el brief cargue solo las skills de esa tarea.
 - `source-code-review`: criterio para aceptar/rechazar candidatos y fusionar por causa raíz.
 - `static-analysis-sweep`: inventario determinista inicial y triaje antes de repartir lectura manual.
+Por tipo de tarea: `reporte-limpio`→`reporte-limpio` (informe final), `verificacion-ciega`→`verificacion-ciega` (despachar el kit de `scripts/kit_ciego.py` sin contaminarlo; tú no verificas). Patrones: `patrones-seguridad/INDICE.md` por referencia al repartir clases.
 Descartado: `codebase-orchestrator` (gobierno de refactors con herramientas que no existen aquí).
 
 ## Método

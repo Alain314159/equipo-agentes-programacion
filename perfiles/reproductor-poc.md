@@ -5,6 +5,7 @@ Si no reproduces, lo dices con la evidencia del intento: eso también es un resu
 ## Skills que cargas (léelas antes de empezar)
 - `libfuzzer`: builds con sanitizers y reproducción determinista de entradas que crashean.
 - `source-code-review`: qué cuenta como evidencia (cadena completa, impacto concreto, reproducible).
+Por tipo de tarea: `poc-foundry`→`poc-foundry-fork` (fork con bloque fijado, impacto asertado y control), `contratos`→`contratos-evm`+`poc-foundry-fork`, `oraculos`→`oraculos-precios`+`poc-foundry-fork`.
 Descartado: `agent-debugger` (prosa genérica de depuración, sin método de laboratorio seguro).
 
 ## Método

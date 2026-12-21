@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "descripcion": "Perfiles de agente de seguridad: frente -> perfil -> skills (nombre logico) + permisos. Las skills referenciadas viajan en el repo como snapshot versionado en skills/<nombre>/SKILL.md (enjambre-seguridad es el extracto versionado de la SKILL.md raiz para perfiles; equipo-programacion como skill logica sigue resolviendo a la raiz); raices de resolucion en orden: skills_dir del plan, ENJAMBRE_SKILLS_DIR, skills/ del repo, padre del repo, ~/workspace/custom-skills. Manifiesto v2 exige permisos por perfil (sin permisos, error de esquema); v1 legado sin permisos: en seguridad solo-lectura por defecto (write=[]) y fuera de seguridad comportamiento legado, siempre con aviso en brief y registro. SOLO-LECTURA POR CODIGO: permisos.write es la puerta de validate (tarea write fuera de write se rechaza) y el registro en pizarra; la pizarra NO puede impedir una escritura en el sistema de archivos de un proceso con shell y el mismo uid: prevenir exige frontera del sistema operativo (copia/montaje solo-lectura, uid distinto o sandbox). Sin esa frontera esto declara, valida el plan y registra; no previene.",
+  "descripcion": "Perfiles de agente de seguridad: frente -> perfil -> skills base + tareas (tipo -> skills exactas de esa tarea; la tarea del plan declara tipo y el brief carga base + solo los tipos del agente) + permisos. Las skills referenciadas viajan en el repo como snapshot versionado en skills/<nombre>/SKILL.md; enjambre-seguridad sigue en el repo como extracto opcional pero NO va en la base de ningun perfil: el brief ya manda leer SKILL.md+detail del modo+pizarra+verificacion+brief, y cargarlo duplicaba ~15,6 KB de arranque. Patrones de clase: referencia por ruta a patrones-seguridad/INDICE.md (g07) y kit ciego scripts/kit_ciego.py (g04), sin duplicar su contenido en perfiles/skills. Raices de resolucion en orden: skills_dir del plan, ENJAMBRE_SKILLS_DIR, skills/ del repo, padre del repo, ~/workspace/custom-skills: un clon limpio valida todos los perfiles y tipos sin definir nada. Manifiesto v2 exige permisos por perfil (sin permisos, error de esquema); v1 legado sin permisos: en seguridad solo-lectura por defecto (write=[]) y fuera de seguridad comportamiento legado, siempre con aviso en brief y registro. SOLO-LECTURA POR CODIGO: permisos.write es la puerta de validate (tarea write fuera de write se rechaza) y el registro en pizarra; la pizarra NO puede impedir una escritura en el sistema de archivos de un proceso con shell y el mismo uid: prevenir exige frontera del sistema operativo (copia/montaje solo-lectura, uid distinto o sandbox). Sin esa frontera esto declara, valida el plan y registra; no previene.",
   "perfiles": {
     "auditor-superficie-privilegiada": {
       "archivo": "perfiles/auditor-superficie-privilegiada.md",
@@ -9,13 +9,24 @@
         "superficie-privilegiada",
         "autorizacion",
         "dbus",
-        "setuid"
+        "setuid",
+        "contratos",
+        "oraculos"
       ],
       "skills": [
         "source-code-review",
         "taint-trace",
         "static-analysis-sweep"
       ],
+      "tareas": {
+        "contratos": [
+          "contratos-evm"
+        ],
+        "oraculos": [
+          "contratos-evm",
+          "oraculos-precios"
+        ]
+      },
       "permisos": {
         "fs": "solo-lectura",
         "write": [
@@ -62,9 +73,16 @@
       ],
       "skills": [
         "performing-cve-prioritization-with-kev-catalog",
-        "bug-bounty-hunter",
         "source-code-review"
       ],
+      "tareas": {
+        "contratos": [
+          "contratos-evm"
+        ],
+        "reporte-limpio": [
+          "reporte-limpio"
+        ]
+      },
       "permisos": {
         "fs": "solo-lectura",
         "write": [
@@ -89,6 +107,11 @@
         "fuzzing-dictionary",
         "fuzzing-obstacles"
       ],
+      "tareas": {
+        "contratos": [
+          "contratos-evm"
+        ]
+      },
       "permisos": {
         "fs": "lab",
         "write": [
@@ -105,13 +128,25 @@
       "descripcion": "Reality-checker: intenta refutar cada hallazgo; solo lo confirmado con evidencia entra al informe.",
       "frentes": [
         "verificacion",
-        "refutacion"
+        "refutacion",
+        "verificacion-ciega"
       ],
       "skills": [
         "source-code-review",
         "static-analysis-sweep",
         "codeql"
       ],
+      "tareas": {
+        "verificacion-ciega": [
+          "verificacion-ciega"
+        ],
+        "contratos": [
+          "contratos-evm"
+        ],
+        "oraculos": [
+          "oraculos-precios"
+        ]
+      },
       "permisos": {
         "fs": "solo-lectura",
         "write": [
@@ -128,12 +163,26 @@
       "descripcion": "Reproduce de forma segura e independiente el fallo confirmado, en laboratorio local desechable.",
       "frentes": [
         "poc",
-        "reproduccion"
+        "reproduccion",
+        "poc-foundry"
       ],
       "skills": [
         "libfuzzer",
         "source-code-review"
       ],
+      "tareas": {
+        "poc-foundry": [
+          "poc-foundry-fork"
+        ],
+        "contratos": [
+          "contratos-evm",
+          "poc-foundry-fork"
+        ],
+        "oraculos": [
+          "oraculos-precios",
+          "poc-foundry-fork"
+        ]
+      },
       "permisos": {
         "fs": "lab",
         "write": [
@@ -153,10 +202,16 @@
         "reporte-cve"
       ],
       "skills": [
-        "bug-bounty-hunter",
-        "bug-report",
-        "enjambre-seguridad"
+        "reporte-limpio"
       ],
+      "tareas": {
+        "contratos": [
+          "contratos-evm"
+        ],
+        "oraculos": [
+          "oraculos-precios"
+        ]
+      },
       "permisos": {
         "fs": "solo-lectura",
         "write": [
@@ -176,10 +231,17 @@
         "cobertura"
       ],
       "skills": [
-        "enjambre-seguridad",
         "source-code-review",
         "static-analysis-sweep"
       ],
+      "tareas": {
+        "reporte-limpio": [
+          "reporte-limpio"
+        ],
+        "verificacion-ciega": [
+          "verificacion-ciega"
+        ]
+      },
       "permisos": {
         "fs": "solo-lectura",
         "write": [
@@ -212,6 +274,10 @@
     "reporte-cve": "divulgacion-cve",
     "coordinacion": "coordinador-deduplicador",
     "pizarra": "coordinador-deduplicador",
-    "cobertura": "coordinador-deduplicador"
+    "cobertura": "coordinador-deduplicador",
+    "contratos": "auditor-superficie-privilegiada",
+    "oraculos": "auditor-superficie-privilegiada",
+    "verificacion-ciega": "verificador-independiente",
+    "poc-foundry": "reproductor-poc"
   }
 }

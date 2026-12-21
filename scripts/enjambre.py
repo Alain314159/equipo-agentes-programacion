@@ -2623,6 +2623,15 @@ def _brief(p, a_, info, db_abs, coord, agent_token=None):
            f"--evidence texto --by {a_['name']} "
            "(con ENJAMBRE_LEASE_TOKEN=<lease_token> en el entorno) "
            "(sin tareas vivas quedas done solo). "
+           "BUCLE DISPATCH: al cerrar tu tarea tira de tu clase "
+           f"con `$B claim-next {a_['name']} --clase "
+           "<kind>[:<perfil>]` (kind/perfil de tu tarea abajo; "
+           "claim+reserva de zona atomicos, sin reserve aparte "
+           "para la reclamada asi); repite hasta 3 tareas en "
+           "total o task:null y entonces para. Al cerrar un fix "
+           "nace su review automatica: la hace un agente fresco "
+           "distinto del autor (claim-next lo impone; si eres el "
+           "autor no la reclames). "
            f"Coordinador: {coord}. " + cierre)
     for t in mine:
         kind = kind_canonico(t.get("kind", "write"))

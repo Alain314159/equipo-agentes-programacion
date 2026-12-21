@@ -9058,6 +9058,11 @@ def cmd_claim(db, a):
                     "modo crear: sin evento phase0 no se reclama trabajo"
                     " de implementacion (publica phase0 o marca la"
                     " tarea meta.phase0=true)")
+        if _agent_excluded(meta_of(task), agent):
+            raise SystemExit(
+                f"tarea {a.task}: {agent} es el autor excluido"
+                " (review con agente fresco != autor); la reclama"
+                " otro agente con claim-next --clase review")
         pending = deps_done(db, task)
         if pending:
             raise SystemExit(f"dependencias sin terminar (done): {pending}")
@@ -9712,7 +9717,9 @@ def cmd_task_status(db, a):
                 "SELECT 1 FROM usage WHERE task_id=? AND run_id=?"
                 " AND (input_tokens+output_tokens>0 OR cost_usd>0)"
                 " LIMIT 1", (a.task, run["run_id"])).fetchone())
+            review_auto = _auto_review_task(db, task, owner, run)
             out({"ok": True, "task": a.task, "status": "done", "by": by,
+                 "review_task": review_auto,
                  "agent_status": agent_status,
                  "cost_registered": has_usage,
                  "cost_unknown_reason": cost_reason or None,
@@ -10238,6 +10245,11 @@ def cmd_reclaim(db, a):
                     or not task["lease_expires_at"] \
                     or task["lease_expires_at"] >= now():
                 continue
+            if by and _agent_excluded(meta_of(task), by):
+                skipped.append({"task": task["id"],
+                                "reason": "autor excluido (review"
+                                " con agente fresco)"})
+                continue
             if by:
                 pending_deps = deps_done(db, task)
                 if pending_deps:
@@ -10282,6 +10294,776 @@ def cmd_reclaim(db, a):
          "skipped": skipped, "reactivated": reactivated,
          "run_id": run["run_id"],
          "lease_tokens": tokens, "released_reservations": released})
+
+
+# --- Despacho cooperativo F1 (dispatch-plan/claim-next/review/
+# recover): push por clases + pull dentro de la clase. Sin daemon:
+# el coordinador spawnea segun dispatch-plan y cada agente tira de
+# su cola con claim-next (claim + reserva de zona en la MISMA
+# write_txn, cerrando la ventana entre cmd_claim y cmd_reserve).
+# Clase = (kind canonico, perfil) de meta; sin kind/perfil la tarea
+# sale en clase sin-kind, nunca se esconde. Review automatica al
+# cerrar un fix: tarea review pendiente con exclude_agent=autor,
+# que claim/claim-next/reclaim imponen (agente fresco != autor).
+_DISPATCH_KIND_ALIAS = {"fix": "write", "edit": "write",
+                        "implement": "write", "implementation": "write",
+                        "code": "write", "verify": "review"}
+DISPATCH_MAX_TAREAS_AGENTE = 3
+DISPATCH_MAX_INTENTOS = 3
+
+
+def _dispatch_kind_raw(meta):
+    raw = meta.get("kind_original") or meta.get("kind") or ""
+    return str(raw).strip().lower()
+
+
+def _dispatch_kind(meta):
+    raw = _dispatch_kind_raw(meta)
+    if not raw:
+        return None
+    return _DISPATCH_KIND_ALIAS.get(raw, raw)
+
+
+def _dispatch_clase(task):
+    meta = meta_of(task)
+    kind = _dispatch_kind(meta) or "sin-kind"
+    perfil = str(meta.get("perfil") or "").strip() or None
+    return kind, perfil
+
+
+def _clase_str(kind, perfil):
+    return f"{kind}:{perfil}" if perfil else kind
+
+
+def _parse_clase(texto):
+    """'write' o 'write:perfil-x' -> (kind canonico, perfil|None)."""
+    texto = str(texto or "").strip()
+    if not texto:
+        return None, None
+    kind, sep, perfil = texto.partition(":")
+    kind = kind.strip().lower()
+    kind = _DISPATCH_KIND_ALIAS.get(kind, kind) or None
+    return kind, (perfil.strip() or None) if sep else None
+
+
+def _clase_match(task, kind_req, perfil_req):
+    kind, perfil = _dispatch_clase(task)
+    if kind_req and kind != kind_req:
+        return False
+    if perfil_req and (perfil or "") != perfil_req:
+        return False
+    return True
+
+
+def _task_priority(meta):
+    try:
+        return float(meta.get("priority") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _dispatch_order(task):
+    return (-_task_priority(meta_of(task)),
+            task["created_at"] or "", task["id"])
+
+
+def _excluded_agents(meta):
+    out_ = []
+    for clave in ("exclude_agent", "exclude_agents", "author",
+                  "autor"):
+        valor = meta.get(clave)
+        if isinstance(valor, str) and valor.strip():
+            out_.append(valor.strip())
+        elif isinstance(valor, list):
+            out_.extend(str(v).strip() for v in valor
+                        if str(v).strip())
+    return out_
+
+
+def _agent_excluded(meta, agent):
+    # Fresco de verdad: mismo tallo numerado (ana1/ana2) tampoco
+    # es independiente del autor, como en verdict.
+    return any(_independence_same(agent, otro)
+               for otro in _excluded_agents(meta))
+
+
+def _zone_patterns(task):
+    return norm_files(jlist(task["files"]))
+
+
+def _live_reservation_rows(db, ahora=None):
+    ahora = ahora or now()
+    return [r for r in db.execute(
+        "SELECT pattern,owner,task_id,expires_at FROM reservations")
+        if not r["expires_at"] or r["expires_at"] >= ahora]
+
+
+def _zone_conflicts(patterns, rows):
+    """Reservas vivas (rows) que solapan algun patron."""
+    if not patterns or not rows:
+        return []
+    index = _reservation_index(rows)
+    conflicts, seen = [], set()
+    for p in patterns:
+        for row in _reservation_candidates(index, p):
+            key = (row["pattern"], row["owner"])
+            if key in seen:
+                continue
+            if _overlap(row["pattern"], p):
+                seen.add(key)
+                conflicts.append({"pattern": row["pattern"],
+                                  "owner": row["owner"],
+                                  "task": row["task_id"]})
+    return conflicts
+
+
+def _run_tasks(db, run):
+    rid = run["run_id"]
+    q = ("SELECT * FROM tasks WHERE run_id = ?" if rid else
+         "SELECT * FROM tasks WHERE run_id IS NULL")
+    return list(db.execute(q, (rid,) if rid else ()))
+
+
+def cmd_dispatch_plan(db, a):
+    """Push por clases: cuantos agentes de que perfil spawnear.
+    Solo lectura. needed = ceil(ready/tareas_por_agente) acotado
+    por zonas disjuntas que pueden arrancar a la vez (greedy en
+    orden de prioridad) y menos los vivos ya en la clase, que en
+    su bucle claim-next tiraran de la misma cola."""
+    run = require_run(db)
+    por_agente = a.tareas_por_agente
+    if not isinstance(por_agente, int) or por_agente < 1 \
+            or por_agente > 20:
+        raise SystemExit("--tareas-por-agente entre 1 y 20")
+    max_agentes = a.max_agentes
+    if max_agentes is not None and (max_agentes < 0
+                                    or max_agentes > 500):
+        raise SystemExit("--max-agentes entre 0 y 500")
+    filtros = [_parse_clase(c) for c in csv(a.clase)]
+    tasks = _run_tasks(db, run)
+    done_ids = {t["id"] for t in tasks if t["status"] == "done"}
+    ahora = now()
+    reservas = _live_reservation_rows(db, ahora)
+    clases = {}
+    for t in sorted(tasks, key=_dispatch_order):
+        kind, perfil = _dispatch_clase(t)
+        if filtros and not any(
+                _clase_match(t, k, p) for k, p in filtros):
+            continue
+        grupo = clases.setdefault(
+            (kind, perfil),
+            {"kind": kind, "perfil": perfil,
+             "clase": _clase_str(kind, perfil), "ready": [],
+             "bloqueadas_deps": [], "vivos": 0, "vivas": [],
+             "zona_ocupada": []})
+        if t["status"] == "pending":
+            deps = [d for d in jlist(t["depends_on"])
+                    if d not in done_ids]
+            if deps:
+                grupo["bloqueadas_deps"].append(
+                    {"task": t["id"], "deps": deps})
+            else:
+                grupo["ready"].append(t)
+        elif t["status"] in ("running", "blocked", "review") \
+                and t["owner"] and (not t["lease_expires_at"]
+                                    or t["lease_expires_at"] >= ahora):
+            grupo["vivos"] += 1
+            grupo["vivas"].append(t["id"])
+    salida = []
+    for grupo in clases.values():
+        if not grupo["ready"] and not grupo["bloqueadas_deps"] \
+                and not grupo["vivas"]:
+            continue
+        # Greedy de zonas disjuntas entre ready y contra reservas
+        # vivas: es el paralelismo util de esta oleada.
+        elegidas, patrones_elegidos = [], []
+        for t in grupo["ready"]:
+            patrones = _zone_patterns(t)
+            if _zone_conflicts(patrones, reservas):
+                grupo["zona_ocupada"].append(t["id"])
+                continue
+            if any(_overlap(p, q) for p in patrones
+                   for q in patrones_elegidos):
+                continue
+            elegidas.append(t["id"])
+            patrones_elegidos.extend(patrones)
+        ready = len(grupo["ready"])
+        despachables = ready - len(grupo["zona_ocupada"])
+        necesarios = 0
+        if despachables:
+            necesarios = min(
+                -(-despachables // por_agente),
+                max(len(elegidas), 1))
+        spawnear = max(0, necesarios - grupo["vivos"])
+        salida.append({
+            "clase": grupo["clase"], "kind": grupo["kind"],
+            "perfil": grupo["perfil"],
+            "ready": [t["id"] for t in grupo["ready"]],
+            "ready_count": ready,
+            "zona_ocupada": grupo["zona_ocupada"],
+            "bloqueadas_deps": grupo["bloqueadas_deps"],
+            "vivos_en_clase": grupo["vivos"],
+            "tareas_vivas": grupo["vivas"],
+            "paralelismo_util": len(elegidas),
+            "agentes_a_spawnear": spawnear,
+            "en_cola_tras_oleada": max(
+                0, despachables - necesarios * por_agente),
+            "brief_loop": (
+                f"claim-next <agente> --clase {grupo['clase']}"
+                f" en bucle hasta {por_agente} tareas en total"
+                " o task:null"),
+        })
+    salida.sort(key=lambda g: (-g["ready_count"], g["clase"]))
+    total = sum(g["agentes_a_spawnear"] for g in salida)
+    recortado = 0
+    if max_agentes is not None and total > max_agentes:
+        resto = max_agentes
+        for g in salida:
+            permitido = min(g["agentes_a_spawnear"], resto)
+            recortado += g["agentes_a_spawnear"] - permitido
+            g["agentes_a_spawnear"] = permitido
+            resto -= permitido
+        total = max_agentes
+    out({"ok": True, "run_id": run["run_id"],
+         "tareas_por_agente": por_agente,
+         "clases": salida, "total_a_spawnear": total,
+         "recortado_por_tope": recortado})
+
+
+def cmd_claim_next(db, a):
+    """Pull dentro de la clase: la siguiente tarea ready de la
+    clase se reclama Y su zona se reserva en la misma write_txn;
+    si la zona de una candidata choca se salta a la siguiente, no
+    se falla. Sin candidata: ok con task:null (el bucle del brief
+    termina limpio). Tope de tareas por agente en codigo (3 por
+    defecto): el bucle no depende de que el brief se acuerde."""
+    run = require_open_run(db, "claim-next")
+    agent = canon_agent(db, a.agent)
+    _check_agent_token(db, agent, getattr(a, "agent_token", None))
+    kind_req, perfil_req = _parse_clase(a.clase)
+    if getattr(a, "kind", None):
+        kind_req = _parse_clase(a.kind)[0]
+    if getattr(a, "perfil", None):
+        perfil_req = str(a.perfil).strip() or None
+    if not kind_req and not perfil_req:
+        raise SystemExit(
+            "claim-next exige --clase <kind>[:<perfil>]"
+            " (pull dentro de la clase, no cola global)")
+    max_tareas = a.max_tareas
+    if not isinstance(max_tareas, int) or max_tareas < 0 \
+            or max_tareas > 20:
+        raise SystemExit("--max-tareas entre 0 (sin tope) y 20")
+    ttl = a.ttl_min if a.ttl_min is not None \
+        else RESERVATION_TTL_MINUTES
+    if not _finite_number(ttl) or ttl < 1 or ttl > 24 * 60:
+        raise SystemExit("--ttl-min finito entre 1 y 1440")
+    clase_txt = _clase_str(kind_req or "*", perfil_req)
+    with write_txn(db):
+        run = require_open_run(db, "claim-next")
+        agent = canon_agent(db, a.agent)
+        _check_agent_token(db, agent,
+                           getattr(a, "agent_token", None))
+        ahora = now()
+        tasks = _run_tasks(db, run)
+        # Secuencial por agente: con tarea viva no se acapara otra
+        # (el bucle es termina una, tira de la siguiente).
+        vivas_mias = [t for t in tasks if t["owner"]
+                      and norm_agent(t["owner"]) == norm_agent(agent)
+                      and t["status"] in ("running", "blocked",
+                                          "review")
+                      and (not t["lease_expires_at"]
+                           or t["lease_expires_at"] >= ahora)]
+        if vivas_mias and not a.paralelo:
+            out({"ok": True, "task": None, "agent": agent,
+                 "clase": clase_txt, "reason": "agente-ocupado",
+                 "tarea_viva": vivas_mias[0]["id"]})
+            return
+        if max_tareas:
+            hechas = sum(
+                1 for t in tasks if t["owner"]
+                and norm_agent(t["owner"]) == norm_agent(agent)
+                and t["status"] in ("done", "running", "blocked",
+                                    "review")
+                and meta_of(t).get("claimed_via") == "claim-next")
+            if hechas >= max_tareas:
+                out({"ok": True, "task": None, "agent": agent,
+                     "clase": clase_txt,
+                     "reason": "tope-tareas-agente",
+                     "tareas_claim_next": hechas,
+                     "max_tareas": max_tareas})
+                return
+        done_ids = {t["id"] for t in tasks
+                    if t["status"] == "done"}
+        phase0_ok = run["mode"] != "crear" or bool(
+            _vigente_events(db, "phase0"))
+        reservas = _live_reservation_rows(db, ahora)
+        ajenas = [r for r in reservas
+                  if norm_agent(r["owner"]) != norm_agent(agent)]
+        propias = {r["pattern"]: r["task_id"] for r in reservas
+                   if norm_agent(r["owner"]) == norm_agent(agent)}
+        candidatas = []
+        for t in tasks:
+            if t["status"] == "pending":
+                orden = 0
+            elif t["status"] in ("running", "blocked", "review") \
+                    and t["lease_expires_at"] \
+                    and t["lease_expires_at"] < ahora:
+                orden = 1  # caducada: robo tras la cola pending
+            else:
+                continue
+            if _clase_match(t, kind_req, perfil_req):
+                candidatas.append((orden, t))
+        candidatas.sort(key=lambda par: (par[0],)
+                        + _dispatch_order(par[1]))
+        skipped = {}
+        for _orden, task in candidatas:
+            meta = meta_of(task)
+
+            def salta(motivo):
+                skipped[motivo] = skipped.get(motivo, 0) + 1
+
+            if [d for d in jlist(task["depends_on"])
+                    if d not in done_ids]:
+                salta("deps-sin-done")
+                continue
+            if run["mode"] == "crear" and not phase0_ok \
+                    and meta.get("phase0") is not True:
+                salta("sin-phase0")
+                continue
+            if _agent_excluded(meta, agent):
+                salta("autor-excluido")
+                continue
+            asignada = str(meta.get("agent") or "").strip()
+            if asignada and norm_agent(asignada) \
+                    != norm_agent(agent) and not a.robar:
+                salta("asignada-a-otro")
+                continue
+            patrones = _zone_patterns(task)
+            try:
+                validate_patterns(patrones, "file")
+            except SystemExit:
+                salta("zona-invalida")
+                continue
+            if len(propias | {p: task["id"] for p in patrones}) \
+                    > MAX_RESERVATIONS_PER_AGENT:
+                salta("tope-reservas")
+                continue
+            if any(p in propias and propias[p]
+                   and propias[p] != task["id"] for p in patrones):
+                salta("reserva-propia-otra-tarea")
+                continue
+            if _zone_conflicts(patrones, ajenas):
+                salta("zona-ocupada")
+                continue
+            # Claim + reserva atomicos: CAS sobre la fila leida en
+            # esta misma txn (BEGIN IMMEDIATE serializa escritores;
+            # el CAS es la segunda red) e INSERT de reservas antes
+            # del COMMIT. O entra todo o no entra nada.
+            token = new_token()
+            new_status = task["status"] if task["status"] in (
+                "blocked", "review") else "running"
+            meta["claimed_via"] = "claim-next"
+            try:
+                meta["dispatch_attempts"] = int(
+                    meta.get("dispatch_attempts") or 0) + 1
+            except (TypeError, ValueError):
+                meta["dispatch_attempts"] = 1
+            released = _release_task_reservations(
+                db, task["owner"], task["id"]) if task["owner"] \
+                and norm_agent(task["owner"]) != norm_agent(agent) \
+                else 0
+            cur = db.execute(
+                "UPDATE tasks SET owner=?,status=?,"
+                "started_at=COALESCE(started_at,?),"
+                "lease_expires_at=?,lease_token=?,meta=?"
+                " WHERE id=? AND status=? AND owner IS ?"
+                " AND lease_token IS ?",
+                (agent, new_status, ahora, lease_until(), token,
+                 json.dumps(meta), task["id"], task["status"],
+                 task["owner"], task["lease_token"]))
+            if not cur.rowcount:
+                salta("cambio-durante-claim")
+                continue
+            expires = _plus_minutes(ttl)
+            for p in patrones:
+                db.execute(
+                    "INSERT INTO reservations(pattern,owner,"
+                    "created_at,task_id,expires_at)"
+                    " VALUES(?,?,?,?,?) ON CONFLICT(pattern,owner)"
+                    " DO UPDATE SET task_id=excluded.task_id,"
+                    " expires_at=excluded.expires_at",
+                    (p, agent, ahora, task["id"], expires))
+            db.execute("UPDATE agents SET status='active',"
+                       "heartbeat_at=? WHERE name=?",
+                       (ahora, agent))
+            backfilled = _backfill_deliveries(db, only_agent=agent)
+            kind, perfil = _dispatch_clase(task)
+            out({"ok": True, "task": task["id"],
+                 "title": task["title"], "detail": task["detail"],
+                 "agent": agent, "status": new_status,
+                 "kind": kind, "perfil": perfil,
+                 "clase": _clase_str(kind, perfil),
+                 "files": patrones, "reserved": patrones,
+                 "reservation_expires_at": expires,
+                 "lease_token": token,
+                 "lease_expires_at": lease_until(),
+                 "released_reservations": released,
+                 "backfilled": backfilled, "skipped": skipped})
+            return
+        razon = "sin-tarea-en-clase"
+        if skipped:
+            razon = max(skipped, key=lambda k: skipped[k])
+        out({"ok": True, "task": None, "agent": agent,
+             "clase": clase_txt, "reason": razon,
+             "skipped": skipped})
+
+
+def _auto_review_task(db, task, owner, run):
+    """Al cerrar un fix nace su review: pendiente, misma zona,
+    exclude_agent=autor (agente fresco != autor, impuesto en
+    claim/claim-next/reclaim). Idempotente: si ya hay review viva
+    de este fix (planificada o automatica) no se duplica. Corre
+    dentro de la write_txn del cierre: done y review entran o no
+    entra ninguno. Devuelve dict para la salida o None."""
+    meta = meta_of(task)
+    if meta.get("auto_review") is False:
+        return None
+    kind = _dispatch_kind(meta)
+    es_fix = _dispatch_kind_raw(meta) == "fix" \
+        or meta.get("auto_review") is True
+    if not es_fix or kind == "review":
+        return None
+    for otra in _run_tasks(db, run):
+        if meta_of(otra).get("reviews") == task["id"] \
+                and otra["status"] != "failed":
+            return {"task": otra["id"], "creada": False,
+                    "motivo": "ya-existe-review"}
+    base = f"{task['id']}-review"
+    review_id, n = base, 1
+    while db.execute("SELECT 1 FROM tasks WHERE id=?",
+                     (review_id,)).fetchone():
+        n += 1
+        review_id = f"{base}-{n}"
+    review_meta = {"kind": "review", "reviews": task["id"],
+                   "exclude_agent": owner,
+                   "auto_review_of": task["id"]}
+    perfil = meta.get("review_perfil") or meta.get("perfil")
+    if perfil:
+        review_meta["perfil"] = perfil
+    db.execute(
+        "INSERT INTO tasks(id,title,detail,depends_on,files,"
+        "created_at,parent_id,meta,run_id)"
+        " VALUES(?,?,?,?,?,?,?,?,?)",
+        (review_id,
+         f"Review de {task['id']}: {task['title']}"[:500],
+         f"Review independiente del fix {task['id']} (autor"
+         f" {owner} excluido): verificar el cambio, sus tests y"
+         " la evidencia; agente fresco distinto del autor.",
+         json.dumps([task["id"]]),
+         json.dumps(_zone_patterns(task)), now(), task["id"],
+         json.dumps(review_meta), run["run_id"]))
+    return {"task": review_id, "creada": True,
+            "exclude_agent": owner,
+            "clase": _clase_str("review", perfil)}
+
+
+def cmd_dispatch_intent(db, a):
+    """Outbox de despacho: intencion ANTES del spawn (agente,
+    clase/tarea, entregable esperado, deadline). Si el coordinador
+    muere entre intencion y spawn, recover lo clasifica
+    spawn-unknown y se re-despacha sin duplicado vivo (el claim
+    CAS impide dos duenos). Evento note con meta.dispatch_intent:
+    sin esquema nuevo."""
+    run = require_open_run(db, "dispatch-intent")
+    lider = _require_authenticated_leader(
+        db, a.by, getattr(a, "by_token", None),
+        "dispatch-intent")["name"]
+    agente = str(a.agent or "").strip()
+    if not agente or _has_controls(agente):
+        raise SystemExit("dispatch-intent exige nombre de agente")
+    kind, perfil = _parse_clase(a.clase)
+    if not a.task and not kind:
+        raise SystemExit(
+            "dispatch-intent exige --task o --clase <kind>[:<perfil>]")
+    if a.task:
+        require_task_run(db, a.task, run)
+    deadline_min = a.deadline_min
+    if not _finite_number(deadline_min) or deadline_min < 1 \
+            or deadline_min > 24 * 60:
+        raise SystemExit("--deadline-min finito entre 1 y 1440")
+    validate_patterns(norm_files(csv(a.zona)), "file")
+    if a.brief_hash and not re.fullmatch(r"[0-9a-fA-F]{7,64}",
+                                         a.brief_hash.strip()):
+        raise SystemExit("--brief-hash debe ser hex de 7 a 64")
+    previas = 0
+    clase_txt = _clase_str(kind, perfil) if kind else None
+    for e in _vigente_events(db, "note"):
+        intent = meta_of(e).get("dispatch_intent")
+        if isinstance(intent, dict) \
+                and norm_agent(intent.get("agent") or "") \
+                == norm_agent(agente) \
+                and intent.get("task") == a.task \
+                and intent.get("clase") == clase_txt:
+            previas += 1
+    intento = previas + 1
+    destino = a.task or _clase_str(kind, perfil)
+    clave = f"{run['run_id']}:{destino}:{agente}:{intento}"
+    intent = {"agent": agente, "task": a.task,
+              "clase": _clase_str(kind, perfil) if kind else None,
+              "kind": kind, "perfil": perfil,
+              "entregable": a.entregable or None,
+              "zona": csv(a.zona), "brief_hash": a.brief_hash or None,
+              "deadline": _plus_minutes(deadline_min),
+              "attempt": intento, "ref": clave, "by": lider}
+    resultado = publish(
+        db, lider, "note",
+        f"dispatch-intent {agente} {destino} intento {intento}",
+        meta={"dispatch_intent": intent}, task_id=a.task)
+    out({"ok": True, "seq": resultado["seq"], "key": clave,
+         "agent": agente, "task": a.task,
+         "clase": intent["clase"], "attempt": intento,
+         "deadline": intent["deadline"]})
+
+
+def _entregable_estado(ruta, meta, base):
+    """completo|parcial|ausente|sin-declarar cruzando disco.
+    Completo: existe, no vacio y (si se declara) sha256/min_bytes
+    casan. Parcial: existe pero no casa, o hay <ruta>.partial."""
+    if not ruta:
+        return "sin-declarar", None
+    camino = ruta if os.path.isabs(ruta) else os.path.join(base, ruta)
+    parcial = camino + ".partial"
+    try:
+        st = os.stat(camino)
+    except OSError:
+        return ("parcial" if os.path.exists(parcial) else "ausente",
+                camino)
+    if not os.path.isfile(camino) or st.st_size == 0:
+        return "parcial", camino
+    min_bytes = meta.get("entregable_min_bytes")
+    if isinstance(min_bytes, (int, float)) \
+            and st.st_size < min_bytes:
+        return "parcial", camino
+    sha = str(meta.get("entregable_sha256") or "").strip().lower()
+    if sha:
+        h = hashlib.sha256()
+        try:
+            with open(camino, "rb") as fh:
+                for bloque in iter(lambda: fh.read(65536), b""):
+                    h.update(bloque)
+        except OSError:
+            return "parcial", camino
+        if h.hexdigest() != sha:
+            return "parcial", camino
+    return "completo", camino
+
+
+def _dispatch_intents(db, run=None):
+    """Intenciones vigentes (note/dispatch-intent con meta),
+    ultima por clave. Tolerante a la forma de F0: tipo propio o
+    meta plana con agent/task/entregable/deadline."""
+    superseded = _superseded_seqs(db)
+    por_clave = {}
+    rid = run["run_id"] if run else None
+    for e in db.execute(
+            "SELECT * FROM events WHERE status<>'rejected'"
+            " AND (run_id = ? OR run_id IS NULL) ORDER BY seq",
+            (rid,)):
+        if e["seq"] in superseded:
+            continue
+        meta = meta_of(e)
+        intent = meta.get("dispatch_intent")
+        if not isinstance(intent, dict):
+            if e["type"] == "dispatch-intent":
+                intent = meta
+            else:
+                continue
+        agente = intent.get("agent") or intent.get("agente")
+        if not agente:
+            continue
+        clave = intent.get("ref") or intent.get("key") or \
+            f"seq:{e['seq']}"
+        por_clave[clave] = {"seq": e["seq"], "ts": e["ts"],
+                            "agent": agente,
+                            "task": intent.get("task")
+                            or intent.get("tarea") or e["task_id"],
+                            "clase": intent.get("clase"),
+                            "entregable": intent.get("entregable")
+                            or intent.get("artifact")
+                            or intent.get("path"),
+                            "deadline": intent.get("deadline"),
+                            "attempt": intent.get("attempt")
+                            or intent.get("intento")}
+    return list(por_clave.values())
+
+
+def cmd_recover(db, a):
+    """recover --dry-run: cruza pizarra con entregables en disco y
+    PROPONE acciones; no muta nada (sin write_txn). Entregable
+    completo sin reportar = verificacion corta, no relanzar el
+    frente; parcial = zona en cuarentena y worktree nuevo;
+    intencion sin spawn pasado el deadline = spawn-unknown y
+    re-despacho; tope de intentos = cuarentena con motivo."""
+    if not a.dry_run:
+        raise SystemExit(
+            "recover solo --dry-run: propone acciones sin mutar;"
+            " el coordinador las ejecuta con claim-next/reclaim/task")
+    run = require_run(db)
+    ahora = a.ahora or now()
+    base = a.entregables_dir or "."
+    tasks = _run_tasks(db, run)
+    por_id = {t["id"]: t for t in tasks}
+    done_ids = {t["id"] for t in tasks if t["status"] == "done"}
+    acciones, vivas, avisos = [], [], []
+
+    def accion(tipo, task=None, agente=None, clase=None,
+               motivo="", comando=""):
+        acciones.append({"tipo": tipo, "task": task,
+                         "agent": agente, "clase": clase,
+                         "motivo": motivo,
+                         "comando_sugerido": comando})
+
+    # Intenciones: spawn confirmado / en espera / spawn-unknown.
+    for intent in _dispatch_intents(db, run):
+        agente, tarea_id = intent["agent"], intent["task"]
+        tarea = por_id.get(tarea_id) if tarea_id else None
+        if tarea and tarea["status"] == "done":
+            continue
+        reclamada = [t for t in tasks if t["owner"]
+                     and norm_agent(t["owner"])
+                     == norm_agent(agente)
+                     and (not tarea_id or t["id"] == tarea_id)
+                     and t["status"] in ("running", "blocked",
+                                         "review", "done")]
+        fila = find_agent(db, agente)
+        spawn = bool(reclamada) or bool(
+            fila and (fila["status"] in ("active", "done")
+                      or (fila["heartbeat_at"]
+                          and fila["heartbeat_at"] >= intent["ts"]))) \
+            or bool(db.execute(
+                "SELECT 1 FROM events WHERE author=? AND seq>?"
+                " LIMIT 1", (agente, intent["seq"])).fetchone())
+        if spawn:
+            continue
+        estado, _camino = _entregable_estado(
+            intent["entregable"], {}, base)
+        if estado == "completo":
+            accion("verificar-entregable", tarea_id, agente,
+                   intent["clase"],
+                   "entregable completo sin reportar: verificacion"
+                   " corta, no relanzar el frente",
+                   "task <id>-verificacion --meta"
+                   " '{\"kind\":\"review\"}' + claim-next"
+                   " <agente-fresco> --clase review")
+        elif intent["deadline"] and intent["deadline"] > ahora:
+            avisos.append(
+                {"tipo": "intencion-en-espera", "agent": agente,
+                 "task": tarea_id, "deadline": intent["deadline"]})
+        else:
+            destino = (f"claim {tarea_id} <agente-fresco>"
+                       if tarea_id else
+                       f"claim-next <agente-fresco> --clase"
+                       f" {intent['clase'] or '<kind>'}")
+            accion("re-despachar", tarea_id, agente,
+                   intent["clase"],
+                   "spawn-unknown: intencion sin spawn tras el"
+                   " deadline; re-despachar (si el original"
+                   " aparece, el claim CAS impide duplicado vivo;"
+                   " rotar su token si tenia)",
+                   destino)
+    # Tareas: vivas, caducadas segun entregable, pending, done.
+    for t in sorted(tasks, key=_dispatch_order):
+        meta = meta_of(t)
+        kind, perfil = _dispatch_clase(t)
+        clase = _clase_str(kind, perfil)
+        ruta = meta.get("entregable")
+        estado_ent, _c = _entregable_estado(ruta, meta, base)
+        if t["status"] in ("running", "blocked", "review"):
+            if not t["lease_expires_at"] \
+                    or t["lease_expires_at"] >= ahora:
+                vivas.append({"task": t["id"], "owner": t["owner"],
+                              "status": t["status"],
+                              "lease_expires_at":
+                                  t["lease_expires_at"]})
+                continue
+            try:
+                intentos = int(meta.get("dispatch_attempts") or 0)
+            except (TypeError, ValueError):
+                intentos = 0
+            intentos = max(intentos, (t["reopens"] or 0) + 1)
+            if estado_ent == "completo":
+                accion("verificar-entregable", t["id"], t["owner"],
+                       clase,
+                       "lease caducado pero entregable completo sin"
+                       " reportar: verificacion corta, no relanzar",
+                       f"task {t['id']}-verificacion --meta"
+                       " '{\"kind\":\"review\"}' + claim-next"
+                       " <agente-fresco> --clase review")
+            elif intentos >= DISPATCH_MAX_INTENTOS:
+                accion("cuarentena", t["id"], t["owner"], clase,
+                       f"tope de {DISPATCH_MAX_INTENTOS} intentos"
+                       f" alcanzado ({intentos}): cuarentena con"
+                       " motivo, no re-despachar solo",
+                       f"task-status {t['id']} failed --by"
+                       " <lider> --evidence 'cuarentena recover'")
+            elif estado_ent == "parcial":
+                accion("re-despachar-cuarentena-zona", t["id"],
+                       t["owner"], clase,
+                       "entregable parcial: zona vieja en"
+                       " cuarentena, worktree nuevo para el"
+                       " reintento, no pisar el parcial",
+                       f"reclaim --task {t['id']} y claim-next"
+                       f" <agente-fresco> --clase {clase}")
+            else:
+                accion("re-despachar", t["id"], t["owner"], clase,
+                       "lease caducado sin entregable completo",
+                       f"claim-next <agente-fresco> --clase {clase}"
+                       f" (o reclaim --task {t['id']})")
+        elif t["status"] == "pending":
+            deps = [d for d in jlist(t["depends_on"])
+                    if d not in done_ids]
+            if deps:
+                avisos.append({"tipo": "bloqueada-deps",
+                               "task": t["id"], "deps": deps})
+            else:
+                accion("despachar", t["id"], None, clase,
+                       "pending ready sin owner",
+                       f"dispatch-plan y claim-next"
+                       f" <agente-fresco> --clase {clase}")
+        elif t["status"] == "done" and estado_ent in (
+                "ausente", "parcial"):
+            avisos.append({"tipo": "done-sin-entregable",
+                           "task": t["id"],
+                           "entregable": estado_ent})
+        elif t["status"] == "failed":
+            avisos.append({"tipo": "failed", "task": t["id"]})
+    # Reservas muertas y duplicados vivos de zona.
+    reservas = list(db.execute("SELECT * FROM reservations"))
+    for r in reservas:
+        tarea = por_id.get(r["task_id"]) if r["task_id"] else None
+        if (r["expires_at"] and r["expires_at"] < ahora) or (
+                tarea and tarea["status"] in ("done", "failed")):
+            accion("limpiar-reserva", r["task_id"], r["owner"],
+                   None, f"reserva muerta {r['pattern']}",
+                   f"release {r['owner']}"
+                   + (f" --task {r['task_id']}"
+                      if r["task_id"] else ""))
+    vivas_res = [r for r in reservas
+                 if not r["expires_at"] or r["expires_at"] >= ahora]
+    for i, r1 in enumerate(vivas_res):
+        for r2 in vivas_res[i + 1:]:
+            if norm_agent(r1["owner"]) != norm_agent(r2["owner"]) \
+                    and _overlap(r1["pattern"], r2["pattern"]):
+                avisos.append(
+                    {"tipo": "duplicado-vivo-zona",
+                     "owners": [r1["owner"], r2["owner"]],
+                     "patterns": [r1["pattern"], r2["pattern"]]})
+    out({"ok": True, "dry_run": True, "run_id": run["run_id"],
+         "ahora": ahora, "acciones": acciones, "vivas": vivas,
+         "avisos": avisos,
+         "resumen": {"acciones": len(acciones),
+                     "vivas": len(vivas), "avisos": len(avisos),
+                     "tareas": len(tasks)}})
 
 
 def cmd_inbox(db, a):
@@ -14332,6 +15114,42 @@ def _build_parser_uncached():
     s.add_argument("--task", default=None)
     s.add_argument("--agent-token", default=None)
     s.set_defaults(fn=cmd_reclaim)
+
+    s = sub.add_parser("dispatch-plan")
+    s.add_argument("--clase", default="")
+    s.add_argument("--tareas-por-agente", type=int,
+                   default=DISPATCH_MAX_TAREAS_AGENTE)
+    s.add_argument("--max-agentes", type=int, default=None)
+    s.set_defaults(fn=cmd_dispatch_plan)
+
+    s = sub.add_parser("claim-next"); s.add_argument("agent")
+    s.add_argument("--clase", default="")
+    s.add_argument("--kind", default=None)
+    s.add_argument("--perfil", default=None)
+    s.add_argument("--max-tareas", type=int,
+                   default=DISPATCH_MAX_TAREAS_AGENTE)
+    s.add_argument("--ttl-min", type=float, default=None)
+    s.add_argument("--robar", action="store_true")
+    s.add_argument("--paralelo", action="store_true")
+    s.add_argument("--agent-token", default=None)
+    s.set_defaults(fn=cmd_claim_next)
+
+    s = sub.add_parser("dispatch-intent"); s.add_argument("agent")
+    s.add_argument("--by", default=None)
+    s.add_argument("--by-token", default=None)
+    s.add_argument("--clase", default="")
+    s.add_argument("--task", default=None)
+    s.add_argument("--entregable", default="")
+    s.add_argument("--zona", default="")
+    s.add_argument("--brief-hash", default="")
+    s.add_argument("--deadline-min", type=float, default=30)
+    s.set_defaults(fn=cmd_dispatch_intent)
+
+    s = sub.add_parser("recover")
+    s.add_argument("--dry-run", action="store_true")
+    s.add_argument("--entregables-dir", default=".")
+    s.add_argument("--ahora", default=None)
+    s.set_defaults(fn=cmd_recover)
 
     s = sub.add_parser("next-actions"); s.set_defaults(fn=cmd_next_actions)
 

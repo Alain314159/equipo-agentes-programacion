@@ -2,8 +2,7 @@
 
 ## Pizarra: uso y comandos
 
-Solo si hay >=2 frentes. Hechos, no pensamientos; severidad disciplinada
-(critical interrumpe, important cambia trabajo ajeno, resto info).
+Solo si hay >=2 frentes. Hechos, no pensamientos; severidad disciplinada.
 
 **Identidad: token por agente (residual mismo uid).** El nombre es
 una etiqueta, no una credencial; la credencial es el token que
@@ -37,7 +36,7 @@ por problema, tema comun solo para solapes.
 |---|---|
 | `init --mode --level [--force-new]` / `close --outcome` | enrutado y cierre; init no pisa run activo/cerrado, tras close no se muta; activo/cerrado: `init --force-new --agent <lider> --reason '<motivo>'` + `ENJAMBRE_AGENT_TOKEN` del lider si hay tokens (planned no firma), reactiva a todo `done` (`agents_reactivated`, planned sigue: re-marcar con agent-status); close deja `<db>.bak-auto-close-<ts>-<hex>` (launch `bak-auto-launch`, rotacion 3 `.bak-auto-*`), linea en `runs.jsonl` junto a la db y roster a `done` (`agents_reconciled_done`; con tareas vivas, `agents_still_active`); fallo de backup/registro se declara sin deshacer el cierre; auditar sin findings: `close --report-coverage '<zonas>'` con el informe (o `meta.coverage`; check `cobertura_o_findings`); re-cierre solo `close --force --reason '<motivo>' --agent <lider>`; no-success con trabajo vivo exige `--agent <lider>` + `--reason` (anonimo solo sin trabajo vivo) |
 | `ENJAMBRE_BY_TOKEN=<token-lider> agent <nombre> --role <rol> [--mint-token\|--token-hash <sha256>\|--rotate-token --by <lider>]` / `agent-status <nombre> planned\|active\|done [--by <lider>]` | registrar y cambiar estado (done = sin entregas nuevas; reactivar recupera backfill); token e identidad arriba |
-| `task/claim/task-status` | montar trabajo y repartir |
+| `task/claim/task-status` | montar y repartir; `dispatch-plan` push por clases kind:perfil (cuantos spawnear), `claim-next <agente> --clase kind[:perfil]` pull atomico claim+reserva, bucle hasta 3/agente o task:null; review automatica al cerrar un fix (fresco != autor); `dispatch-intent` pre-spawn; `recover --dry-run` cruza entregables sin mutar |
 | `publish lider mode-change --meta {from,to,reason}` | reclasificacion; solo lider/coordinador, `from` = vigente, seguridad nunca expres, puertas de modos visitados siguen al cerrar |
 | `publish finding --meta {...}` / `verdict` | pipeline de auditoria |
 | `publish protocol --meta {question,threshold,decision,queries,inclusion,exclusion,cutoff,stop_rule}` | protocolo completo pre-registrado antes de question/claim/source (investigar profundo) |
@@ -95,5 +94,4 @@ En profundo, `integracion_profunda` (arreglar/crear/refactorizar):
 done solapadas exigen `integration` merged con `merged_sha` de un
 `test-result` verde y autor ajeno a los duenos solapados.
 
-Contexto por agente: brief + `B context`; rutas:lineas, nunca
-volcados. Retorno 1.000-2.000 tokens salvo brief contrario.
+Contexto: brief + `B context`; rutas:lineas, nunca volcados.

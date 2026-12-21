@@ -22,6 +22,7 @@ matriz (--docs-python), no en las cuatro.
 """
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -29,18 +30,23 @@ import time
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 RUFF_VERSION = "0.17.8"
-# Pesos CPU aproximados por archivo (perfil v08, segundos) para
-# repartir shards equilibrados; el resto pesa 1.
+# Pesos por archivo en segundos wall medidos en CI (run
+# 50700018617, pata 3.12: docs 19,1 s, restore_serve 18,7 s,
+# auditoria_board 16,6 s; 781: los pesos v08 daban 30,1 s contra
+# 78,0 s entre shards). El resto pesa PESO_DEFAULT (~1-2 s medidos).
+# Recalibrar con los timings que imprime la suite cuando un archivo
+# crezca; test_fix4_f12 exige cargas dentro del 25 %.
+PESO_DEFAULT = 2
 PESOS = {
-    "test_auditoria_board.py": 137,
-    "test_auditoria_mcp.py": 38,
-    "test_board_mcp.py": 31,
-    "test_auditoria_docs.py": 13,
-    "test_board.py": 12,
-    "test_fix_c08_gemini.py": 10,
-    "test_escaner_bloque_comun.py": 7,
-    "test_fix2_d06_gemini_pr.py": 6,
-    "test_board_restore_serve.py": 5,
+    "test_auditoria_docs.py": 19,
+    "test_board_restore_serve.py": 19,
+    "test_auditoria_board.py": 17,
+    "test_auditoria_mcp.py": 8,
+    "test_board_mcp.py": 8,
+    "test_board.py": 6,
+    "test_fix_c08_gemini.py": 5,
+    "test_escaner_bloque_comun.py": 4,
+    "test_fix2_d06_gemini_pr.py": 4,
 }
 DOCS_FILE = "test_auditoria_docs.py"
 
@@ -57,10 +63,10 @@ def shard_files(index, total):
     shards = [[] for _ in range(total)]
     loads = [0] * total
     for name in sorted(test_files(),
-                       key=lambda f: (-PESOS.get(f, 3), f)):
+                       key=lambda f: (-PESOS.get(f, PESO_DEFAULT), f)):
         i = min(range(total), key=lambda k: loads[k])
         shards[i].append(name)
-        loads[i] += PESOS.get(name, 3)
+        loads[i] += PESOS.get(name, PESO_DEFAULT)
     return sorted(shards[index])
 
 
@@ -70,7 +76,11 @@ def _ruff_ok(path):
                              text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return False
-    return out.returncode == 0 and RUFF_VERSION in out.stdout
+    # 781: version exacta, no subcadena: "ruff 0.17.80" y
+    # "ruff 10.17.8" contienen "0.17.8" y pasaban como fijada.
+    m = re.match(r"ruff (\d+\.\d+\.\d+)(?:\s|$)", out.stdout)
+    return out.returncode == 0 and m is not None and \
+        m.group(1) == RUFF_VERSION
 
 
 def find_ruff(no_install=False):

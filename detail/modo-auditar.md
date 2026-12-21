@@ -47,7 +47,7 @@ pasa a arreglar/crear/refactorizar.
   (`impact/risk/exposure/effort` si vienen: `"impact":"media"` se
   rechaza) y `bucket` en `hacer-ya|planificar|vigilar|no-hacer`.
 - **Veredicto**: verificador independiente (nunca el autor; la pizarra
-  lo bloquea por nombre —integridad de proceso, no autenticacion—) con `B verdict <seq> --by <verificador> --status
+  lo bloquea por nombre —token por agente, integridad de proceso—) con `B verdict <seq> --by <verificador> --status
   confirmed|uncertain|rejected --final-severity critica|alta|media|baja
   --reason "..." --evidence "..."`. Solo `confirmed` entra al informe
   principal; `uncertain` va aparte con que lo resolveria.

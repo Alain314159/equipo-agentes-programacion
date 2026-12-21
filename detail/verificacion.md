@@ -6,6 +6,9 @@
   (PageRank sintactico, presupuesto duro). Orienta, no prueba.
 - CI verificacion: cache Gradle + jobs paralelos tests/lint/build,
   fail-fast; lint fuera del camino critico o acotado al diff.
+- Caducidad: versiones, modelos y backtests de este detail son
+  foto de 2026-12-17/20; re-comprobar antes de usarlos (Robolectric/
+  SDK, Gemini 3 Flash Preview y el backtest pueden haber cambiado).
 - Robolectric 4.18.1 en rama verify del fork, SDK fijado 36: UI Android
   sin emulador ni telefono. Roborazzi para screenshots (estable sobre
   Robolectric, AGP 9); Paparazzi descartado (solo alpha). No anadir
@@ -40,6 +43,14 @@
   atestacion y la salida lo dice sin fingir verificado. Privado =
   revision Muse/Gemini prohibida, solo revisor independiente propio. Ningun PR nuevo sin pasar este
   pipeline y corregir/refutar sus P1/P2 (orden de Alain 2026-12-17).
+  Residuales: inyeccion en pixeles de imagen sin OCR no se detecta
+  (solo texto incrustado; lo cubre `--public`); `--out` existente
+  sin `--force` falla temprano, antes de llamar a modelos, en
+  `gemini_worker.py` y `pr_review.py`. Escaner (`_escaner.py`):
+  mnemonic sin wordlist BIP39 embebida (forma + paradas; lista de
+  vocabulario de 12 minusculas sin paradas puede bloquear) y TOTP
+  base32 pelado exige digito y >=8 distintos (sin digitos ni
+  etiqueta puede pasar).
   Greptile en el PR queda como segunda red donde este instalado:
   esperar su revision antes de dar el PR por terminado.
   Leccion 2026-12-17: Greptile cazo P1 que la revision propia no vio

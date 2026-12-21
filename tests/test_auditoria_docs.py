@@ -433,6 +433,11 @@ class DocsDivergenciasR3Test(unittest.TestCase):
                 with open(os.path.join(scripts, nombre),
                           encoding="utf-8") as fh:
                     codigo += fh.read()
+        # 754: el README documenta las opciones de ci_local.py; la
+        # guarda debe mirar tambien ahi o documentarlas pone rojo.
+        with open(os.path.join(ROOT, "ci_local.py"),
+                  encoding="utf-8") as fh:
+            codigo += fh.read()
         docs = [("SKILL.md",), ("README.md",),
                 ("skills", "enjambre-seguridad", "SKILL.md")]
         docs += [("detail", n) for n in

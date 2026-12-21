@@ -95,10 +95,15 @@ class VerdeDegradaC09Test(unittest.TestCase):
         self.assertTrue(any("contexto" in m
                             for m in result["motivos_no_verde"]))
 
-    def test_limpio_sigue_verde(self):
+    def test_limpio_un_solo_revisor_no_verde(self):
+        # g10: con GLM como unico revisor externo, limpio+CI
+        # sigue sin ser verde (exige 2 revisores): exit 3.
         code, out, _ = run_main()
-        self.assertEqual(code, 0)
-        self.assertTrue(json.loads(out)["verde"])
+        self.assertEqual(code, 3)
+        result = json.loads(out)
+        self.assertFalse(result["verde"])
+        self.assertTrue(any("2 revisores" in m
+                            for m in result["motivos_no_verde"]))
 
 
 class AllowUnverifiedC09Test(unittest.TestCase):
@@ -352,7 +357,7 @@ class SalidaReescaneadaC09Test(unittest.TestCase):
                      evidence='password = "' + SECRETO + '"')
 
         def review(name, script, pkg, files, timeout):
-            found = [dict(p3)] if name == "gemini" else []
+            found = [dict(p3)] if name == "glm" else []
             err = 'password = "' + SECRETO + '"' \
                 if name == "glm" else None
             return pr.ReviewResult(
@@ -375,8 +380,10 @@ class SalidaReescaneadaC09Test(unittest.TestCase):
         code, out, err = run_main(
             extra_args=["--out", "/tmp/c09-no-dir-xyz/x.json"])
         result = json.loads(out)
-        self.assertTrue(result["verde"])
-        self.assertEqual(code, 0)
+        # JSON no se pierde; exit degradado de un solo revisor
+        # (g10), no el del --out imposible.
+        self.assertFalse(result["verde"])
+        self.assertEqual(code, 3)
         self.assertIn("--out", err)
 
 

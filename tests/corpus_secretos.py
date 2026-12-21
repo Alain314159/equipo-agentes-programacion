@@ -1,12 +1,11 @@
 """Corpus compartido de secretos falsos / legitimos (680).
 
-Antes SECRETOS+LIMPIOS vivian duplicados byte a byte en
-test_auditoria_gemini.py y test_auditoria_pr_review.py (~1019
-lineas x2): un caso nuevo en un escanner no llegaba al otro y la
-asimetria entre escaneos podia volver sin que ningun test lo
-notara. Una sola fuente de datos; se ejecuta en
-test_escaner_bloque_comun.py contra _escaner.py (identidad
-con gemini_worker/pr_review comprobada alli).
+Antes SECRETOS+LIMPIOS vivian duplicados byte a byte en dos
+auditorias (~1019 lineas x2): un caso nuevo en un escanner no
+llegaba al otro y la asimetria entre escaneos podia volver sin
+que ningun test lo notara. Una sola fuente de datos; se ejecuta
+en test_escaner_bloque_comun.py contra _escaner.py (identidad
+con pr_review comprobada alli).
 Secretos falsos construidos por concatenacion.
 """
 

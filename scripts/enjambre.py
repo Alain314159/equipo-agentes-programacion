@@ -2983,13 +2983,12 @@ def ingest_usage(db, path, by, by_token=None):
     idempotente por session (reingerir el mismo fichero no duplica;
     misma session con otros valores = error de esa fila). El agente
     no conoce sus tokens: esto lo alimenta el runtime/coordinador,
-    nunca se inventa un numero. Limite de fuente (570): el
-    conector Gemini externo imprime solo texto y descarta
-    usageMetadata (fuera de este repo); gemini_worker ya parsea
-    usageMetadata si recibe el JSON completo, y para agentes
-    Muse no hay exportador de usage del runtime: hasta que la
-    fuente emita JSONL, el coste se declara desconocido con
-    motivo, no se fabrica."""
+    nunca se inventa un numero. Limite de fuente (570): para
+    agentes Muse no hay exportador de usage del runtime; hasta
+    que la fuente emita JSONL, el coste se declara desconocido
+    con motivo, no se fabrica. Una fila historica con
+    provider=gemini (run viejo) se ingiere igual: es registro de
+    coste ya incurrido, no despacho nuevo (g10)."""
     inserted = duplicates = 0
     errors = []
     with open(path, encoding="utf-8") as fh:
@@ -3184,6 +3183,9 @@ def kit_ciego_para_verificar(finding, familia_buscador, db=None,
     if bool(db) != bool(autor):
         raise ValueError("kit ciego: db y autor van juntos o ninguno")
     kc = _kit_ciego_modulo()
+    # Puerta (g10): familia desconocida se rechaza; "gemini" solo
+    # vale como registro historico, verifica un agente Muse.
+    kc.familia_verificadora(familia_buscador)
     kit = kc.construir_kit(finding)
     kc.exigir_kit_limpio(kit, exigir_escaner_existente=True)
     salida = {
@@ -3399,8 +3401,9 @@ if __name__ == "__main__":
     ap.add_argument("--by")
     ap.add_argument("--familia-buscador",
                     help="kit-ciego: familia que encontro el finding "
-                         "(registro); verifica otro agente Muse "
-                         "ciego, sin despachar a Gemini")
+                         "(registro; gemini solo historico); "
+                         "verifica otro agente Muse ciego, nada "
+                         "despacha a Gemini")
     ap.add_argument("--autor",
                     help="kit-ciego: agente que publica el sha256 "
                          "en la pizarra (con --db; token en "
@@ -3418,7 +3421,8 @@ if __name__ == "__main__":
     if a.cmd == "kit-ciego":
         if not a.plan or not a.familia_buscador:
             ap.error("kit-ciego exige finding.json y "
-                     "--familia-buscador claude|gemini")
+                     "--familia-buscador claude "
+                     "(gemini solo registro historico)")
         try:
             with open(a.plan, encoding="utf-8") as fh:
                 finding = json.load(fh, object_pairs_hook=_sin_duplicadas)

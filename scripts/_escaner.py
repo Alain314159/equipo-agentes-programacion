@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """Escaner de secretos/PII: FUENTE UNICA (fix3-e01, seq 507/447).
 
-Antes este bloque vivia duplicado byte a byte en gemini_worker.py y
-pr_review.py (4.028 lineas x2) para que cada script viajara suelto.
-Ese diseno se retira: la copia suelta de un script sin su hermano
-_escaner.py deja de ser un modo soportado; la carpeta scripts/ viaja
-junta (ya viajaba: board.py, repo_map.py) y gemini_worker, pr_review
-y board importan de aqui. Editar el escaner es editar ESTE archivo;
-el corpus de tests/test_escaner_bloque_comun.py prueba esta fuente
-y que ambos scripts reexportan las mismas funciones (identidad).
+Antes este bloque vivia duplicado byte a byte en dos scripts
+(4.028 lineas x2) para que cada script viajara suelto. Ese diseno
+se retira: la copia suelta de un script sin su hermano
+_escaner.py deja de ser un modo soportado; la carpeta scripts/
+viaja junta (ya viajaba: board.py, repo_map.py) y pr_review,
+board (publish) y kit_ciego importan de aqui (g10: el worker
+externo que tambien lo usaba se retiro; el escaner se queda,
+fuente unica, y sigue detectando claves de cualquier proveedor,
+incluidas las de Google/Gemini como secreto). Editar el escaner
+es editar ESTE archivo; el corpus de
+tests/test_escaner_bloque_comun.py prueba esta fuente y que
+pr_review reexporta las mismas funciones (identidad).
 
 scan_secrets(text) -> [{'tipo','linea'}] sin valores.
 redact_secrets(text) -> (texto redactado, hallazgos).

@@ -58,9 +58,11 @@ real con `ENJAMBRE_BY_TOKEN=<token-lider> enjambre.py --db <db>
 su token), `--by <lider>` o `ENJAMBRE_LEASE_TOKEN=<lease>`
 (vale tras done; credenciales por entorno, nunca en argv); sin
 `--agent` no se atribuye al dueno en silencio. `B report`:
-`cost_coverage` y aviso `coste-cobertura-parcial`; Gemini sin
-`usageMetadata` -> `usage=null`, no se inventa (fuente sin
-JSONL = coste desconocido declarado). Rotacion solo lider:
+`cost_coverage` y aviso `coste-cobertura-parcial`; sin usage de
+la fuente no se inventa ningun numero (fuente sin JSONL = coste
+desconocido declarado; un coste historico con provider=gemini
+de un run viejo se sigue leyendo en report, es registro, no
+despacho). Rotacion solo lider:
 `ENJAMBRE_BY_TOKEN=<token-lider> B agent <nombre> --role <rol>
 --rotate-token --by <lider>`. Crear/promover lider habiendo
 lider, acuñar sobre legado, `init --force-new` (activo/cerrado) y
@@ -186,11 +188,13 @@ La metrica inicial vs final alimenta el triaje.
   lint -> tests dirigidos -> tests de contrato -> screenshot si hay UI ->
   CI completo -> solo entonces revision IA por riesgo. Evidencia exacta
   de que corrio y que no; verde de compilacion no prueba dispositivo real.
-- **Segunda mirada con agentes Muse** (sin Gemini, orden
-  2026-12-20: todo lo hace Muse; `detail/gemini.md` es legado y
-  no se despacha a Gemini): mapas, casos borde, clasificacion de
-  CI, triaje, revision visual, segunda opinion de diff, con
-  agente ciego/fresco segun el riesgo.
+- **Segunda mirada con agentes Muse** (orden 2026-12-20:
+  Gemini retirado, todo lo hace Muse; pedirlo en pr_review se
+  rechaza): mapas, casos borde, clasificacion de CI, triaje,
+  revision visual, segunda opinion de diff, con agente
+  ciego/fresco segun el riesgo. Unico externo opcional: GLM en
+  `scripts/pr_review.py` como red de hallazgos (solo, nunca
+  verde; ver `detail/verificacion.md`).
 - **Metricas de coste por exito**: pared y tiempo-agente, tokens
   por agente, errores antes/despues, ruido de coordinacion.
   Si el equipo no multiplica segun los datos, ese modo pasa a solo;
@@ -219,8 +223,8 @@ salvo reclasificacion (entonces lee el nuevo y hereda lo hecho):
 | campana | `detail/modo-campana.md` |
 
 Details comunes si aplican: equipo (>=2 frentes) -> `detail/brief.md`
-y `detail/pizarra.md`; verificar -> `detail/verificacion.md`; Gemini
--> `detail/gemini.md`. Expres solo no carga brief ni pizarra. Si un
+y `detail/pizarra.md`; verificar -> `detail/verificacion.md`.
+Expres solo no carga brief ni pizarra. Si un
 detail contradice el nucleo, manda el detail en procedimiento y el
 nucleo en enrutado/reglas.
 
@@ -257,7 +261,7 @@ nucleo en enrutado/reglas.
 
 - `detail/modo-<modo>.md` — procedimiento completo de cada modo
   (tabla de carga progresiva arriba); `detail/brief.md`,
-  `detail/pizarra.md`, `detail/verificacion.md`, `detail/gemini.md`
+  `detail/pizarra.md`, `detail/verificacion.md`
   — details comunes segun apliquen.
 - `README.md` — uso rapido ejecutable y piezas del repo.
 - `manifiesto.json` + `perfiles/` + `skills/` — biblioteca de perfiles

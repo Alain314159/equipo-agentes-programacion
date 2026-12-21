@@ -45,8 +45,9 @@ si el runtime no entrega usage; el coordinador ingiere el real con
 (idempotente por session). Autoría de `cost`: `--agent <dueno>`
 (con su token), `--by <lider>` o `ENJAMBRE_LEASE_TOKEN=<lease>`
 (vale tras done; credenciales por entorno, nunca en argv); ajeno/sin `--agent` con dueño se rechaza. `report` da
-`cost_coverage` + aviso `coste-cobertura-parcial`; Gemini sin
-`usageMetadata` -> `usage=null`, no se inventa. Puertas genéricas
+`cost_coverage` + aviso `coste-cobertura-parcial`; sin usage de
+la fuente, coste desconocido declarado y no se inventa ningun
+numero. Puertas genéricas
 en cualquier modo: `sin_tareas_abiertas` + artefacto pendiente
 (hypothesis/contract/integration/findings/questions/claims/
 placements/incidents/approval-request/paridad/mediciones/
@@ -233,5 +234,6 @@ procesos lanzados envueltos; sin bwrap se declara, no se simula. Una skill en la
 su brief no se la mete.
 
 Nunca asumir credenciales/permisos/alcance/datos personales/público.
-Gemini/`--public`: solo público/autorizado (`gh`, privado bloquea);
-nunca credenciales/datos/privado.
+Revisor externo (GLM)/`--public`: solo público/autorizado (`gh`,
+privado bloquea); nunca credenciales/datos/privado. Gemini
+retirado (orden 2026-12-20, todo Muse): pedirlo se rechaza.

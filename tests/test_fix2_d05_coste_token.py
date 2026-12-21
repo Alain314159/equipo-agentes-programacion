@@ -6,7 +6,7 @@ spec = importlib.util.spec_from_file_location(
     "board_d05", os.path.join(os.path.dirname(__file__), "..",
                               "scripts", "board.py"))
 board = importlib.util.module_from_spec(spec); spec.loader.exec_module(board)
-import enjambre, gemini_worker as gw
+import enjambre
 sys.path.insert(0, os.path.dirname(__file__))
 import harness
 
@@ -134,20 +134,6 @@ class CosteTest(Base):
                          510)
         self.assertEqual(rep["cost_coverage"]["tasks_pct"], 100.0)
 
-class GeminiTest(unittest.TestCase):
-    def test_parse_usage(self):
-        u = gw.parse_usage_metadata({"usageMetadata": {
-            "promptTokenCount": 100, "candidatesTokenCount": 20,
-            "thoughtsTokenCount": 5, "totalTokenCount": 125}})
-        self.assertEqual(u, {"input_tokens": 100, "output_tokens": 25,
-                             "total_tokens": 125})
-        self.assertIsNone(gw.parse_usage_metadata({}))
-        texto, uso = gw._extract_gemini_response(json.dumps({
-            "candidates": [{"content": {"parts": [{"text": "hola"}]}}],
-            "usageMetadata": {"promptTokenCount": 3,
-                              "candidatesTokenCount": 2}}))
-        self.assertEqual(texto, "hola"); self.assertEqual(uso["input_tokens"], 3)
-        self.assertEqual(gw._extract_gemini_response("plano"), ("plano", None))
 
 class LaunchTest(unittest.TestCase):
     def test_launch_token_brief_0600_y_clave(self):

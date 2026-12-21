@@ -139,14 +139,11 @@ class ResidualesTest(unittest.TestCase):
 
     def test_residuales_en_su_doc(self):
         verif = _doc("detail", "verificacion.md")
-        for marca in ("pixeles de imagen sin ocr", "`--out` existente",
+        for marca in ("`--out` existente",
                       "sin `--force` falla temprano", "mnemonic sin",
                       "wordlist bip39", "totp", "caducidad",
                       "foto de 2026-12-17/20"):
             self.assertIn(marca, verif, marca)
-        gemini = _doc("detail", "gemini.md")
-        self.assertIn("pixeles de imagen sin ocr", gemini)
-        self.assertIn("sin `--force` falla temprano", gemini)
         for partes in (("detail", "pizarra.md"),
                        ("skills", "enjambre-seguridad", "SKILL.md")):
             texto = _doc(*partes)

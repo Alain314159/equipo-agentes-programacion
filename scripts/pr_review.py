@@ -3,13 +3,19 @@
 
 Paquete de contexto determinista (diff + unidad envolvente de cada
 hunk + llamadores a 1 salto de los simbolos tocados + checklist de
-bordes) y dos revisores gratuitos independientes (Gemini y GLM) que
-devuelven hallazgos JSON falsables. Despues: deduplicacion y
-refutacion cruzada (cada modelo intenta refutar los hallazgos del
-otro). Solo sobreviven confirmados/inciertos.
+bordes) y un revisor externo gratuito (GLM) que devuelve hallazgos
+JSON falsables, con deduplicacion. Orden 2026-12-20 (g10): Gemini
+retirado, todo lo demas lo hace Muse; pedir el revisor gemini se
+rechaza antes de construir el paquete o llamar a ningun modelo
+(puerta _revisores_o_rechaza, tambien en review_one/refute/
+call_model). La segunda mirada independiente la pone un agente
+Muse ciego/fresco fuera de este script, que puede consumir el
+mismo paquete con --dry-run; la refutacion cruzada de refute()
+sigue disponible para hallazgos de otro autor (p. ej. Muse o un
+run historico) refutados por GLM.
 
 PRIVACIDAD (puerta real, hallazgos #20/#28): el codigo sale a
-Google/Z.ai. Solo repos PUBLICOS: exige --public y, si el repo es
+Z.ai. Solo repos PUBLICOS: exige --public y, si el repo es
 GitHub identificable y hay gh, verifica la visibilidad con
 gh repo view (la atestacion sola no basta cuando se puede
 comprobar): privado bloquea siempre; no verificable bloquea salvo
@@ -22,7 +28,7 @@ lo redactado es exactamente lo que ven los revisores y --dry-run.
 
 Uso:
   pr_review.py --repo RUTA --base REF --head REF --public [--out F]
-               [--dry-run] [--reviewers gemini,glm] [--no-refute]
+               [--dry-run] [--reviewers glm] [--no-refute]
                [--timeout 180] [--budget 90000]
                [--allow-unverified] [--ci-evidence TEXTO_O_ARCHIVO]
 
@@ -39,7 +45,11 @@ limpia y parseable sin descartados/binarios/diff truncado/contexto
 truncado/secretos redactados (del paquete o de la salida del modelo)
 + CI verde verificable con tests corridos (skipped/not run/errors/
 cancelled/pending en la evidencia no es verde). --no-refute o un
-solo revisor nunca dan verde. Rechazar un hallazgo exige cita
+solo revisor nunca dan verde: con GLM como unico revisor externo
+(g10) este script solo ya no puede dar verde y sale degradado
+(exit 3) aunque la revision salga limpia; es red adicional de
+hallazgos, no veredicto. La puerta no se rebaja a un revisor.
+Rechazar un hallazgo exige cita
 archivo:linea comprobable en el reason.
 
 Salida: JSON con hallazgos (file,line,severity,title,scenario,
@@ -85,23 +95,42 @@ def _home_real():
         return os.path.expanduser("~")
 
 
-GEMINI = os.path.join(
-    _home_real(),
-    "workspace/custom-connectors/custom.gemini/bin/gemini.py")
 GLM = os.path.join(
     _home_real(),
     "workspace/custom-connectors/custom.glm/bin/glm.py")
 
+# Unico revisor externo despachable (g10, orden 2026-12-20: Gemini
+# retirado, todo Muse salvo esta red GLM opcional). Pedir gemini
+# --en CLI, review_one, refute o call_model-- se rechaza en claro,
+# nunca se ignora ni se sustituye en silencio.
+REVISORES = {"glm": GLM}
+
+
+def _revisores_o_rechaza(names):
+    """Nombres normalizados o ValueError (puerta no-despacho g10)."""
+    normalizados = list(dict.fromkeys(
+        str(n).strip().lower() for n in names if str(n).strip()))
+    if "gemini" in normalizados:
+        raise ValueError(
+            "revisor gemini rechazado: Gemini retirado "
+            "(orden 2026-12-20, todo Muse); revisor externo "
+            "disponible: glm, y la segunda mirada la pone un "
+            "agente Muse independiente")
+    desconocidos = [n for n in normalizados if n not in REVISORES]
+    if desconocidos or not normalizados:
+        raise ValueError(
+            f"revisores desconocidos o vacios: {desconocidos}")
+    return normalizados
+
 # --- Puerta de privacidad (hallazgos #20/#28, auditoria 136/141) ----
-# El material sale a un tercero (Google/Z.ai). Reglas: --public
+# El material sale a un tercero (Z.ai). Reglas: --public
 # explicito, escaneo de secretos/PII ANTES de enviar y, si el repo
 # GitHub es identificable y hay gh, verificacion real de visibilidad
 # de TODOS los remotos GitHub y de que el commit head esta publicado
 # en un remoto publico. Los hallazgos del escaneo NUNCA incluyen el
-# valor: solo tipo/linea. El escaner es el MISMO bloque que lleva
-# gemini_worker, duplicado sin importarlo (import fragil entre
-# scripts hermanos que se copian sueltos); ver el comentario del
-# bloque comun y el corpus cruzado en los tests de auditoria.
+# valor: solo tipo/linea. El escaner es la fuente unica
+# scripts/_escaner.py; ver el comentario del bloque comun y el
+# corpus cruzado en los tests de auditoria.
 
 
 class PrivacyBlocked(Exception):
@@ -114,8 +143,8 @@ class PrivacyBlocked(Exception):
 # arranca, a proposito (la carpeta scripts/ viaja junta). El import
 # por ruta hermana cubre la carga por spec_from_file_location de
 # los tests, donde scripts/ puede no estar en sys.path; registrar
-# el modulo en sys.modules hace que gemini_worker, pr_review y
-# board compartan EL MISMO objeto modulo (identidad comprobada en
+# el modulo en sys.modules hace que pr_review y board compartan
+# EL MISMO objeto modulo (identidad comprobada en
 # tests/test_escaner_bloque_comun.py).
 try:
     from _escaner import _privacy_message, redact_secrets, \
@@ -134,8 +163,8 @@ except ImportError:  # cargado por ruta, sin scripts/ en sys.path
     scan_secrets = _mod_escaner.scan_secrets
     del _ilu_escaner, _spec_escaner, _mod_escaner
 
-# Entorno de subprocesos por ALLOWLIST (seq 766, critica; espejo
-# de gemini_worker): la denylist dejaba pasar HOME/PATH/
+# Entorno de subprocesos por ALLOWLIST (seq 766, critica): la
+# denylist dejaba pasar HOME/PATH/
 # XDG_CONFIG_HOME/PYTHONPATH/LD_PRELOAD/GH_TOKEN/
 # ENJAMBRE_AGENT_TOKEN y GIT_CONFIG_GLOBAL (insteadOf
 # privado->publico, credential helper de un config ajeno). Solo
@@ -197,33 +226,36 @@ _GITHUB_HOSTS = {"github.com", "www.github.com", "ssh.github.com"}
 def parse_github_remote(url):
     """'owner/repo' si la URL remota es de GitHub; si no, None.
 
-    Cubre https, ssh:// con puerto, git:// y scp-like
-    git@github.com:owner/repo, con host normalizado: www.github.com
-    y ssh.github.com (ssh sobre 443) son GitHub igual, y el host es
-    case-insensitive (git@GitHub.com:...). Sin normalizar, un remoto
-    privado asi caia en atestada-sin-verificar. Sigue sin casar
-    notgithub.com, github.com.evil.com ni www.github.com.evil.com.
+    Solo transportes GitHub reales: https://, ssh:// con puerto,
+    git:// y scp-like git@github.com:owner/repo, con host
+    normalizado: www.github.com y ssh.github.com (ssh sobre 443)
+    son GitHub igual, y el host es case-insensitive
+    (git@GitHub.com:...). Sin normalizar, un remoto privado asi
+    caia en atestada-sin-verificar. Una ruta local desnuda
+    (github.com/owner/repo), file://, ftp:// o http:// NO son el
+    repo que gh verificaria (puerta heredada del worker retirado
+    en g10, sin rebajarla): no cuentan como verificables. Sigue
+    sin casar notgithub.com, github.com.evil.com ni
+    www.github.com.evil.com.
     """
     u = (url or "").strip()
-    if not u:
+    if not u or any(ch.isspace() for ch in u):
         return None
     path = None
     m = re.match(
         r"^(?:[^@/]+@)?(?:www\.|ssh\.)?github\.com\.?:(.+)$",
         u, re.IGNORECASE)
-    if m:
+    if m and "://" not in u:
         path = m.group(1)
     elif "://" in u:
         parsed = urllib.parse.urlparse(u)
+        if parsed.scheme.lower() not in ("https", "ssh", "git"):
+            return None
         host = (parsed.hostname or "").lower().rstrip(".")
-        if host not in _GITHUB_HOSTS:
+        if host not in _GITHUB_HOSTS or parsed.query \
+                or parsed.fragment:
             return None
         path = parsed.path
-    else:
-        m = re.match(r"^(?:www\.|ssh\.)?github\.com\.?/(.+)$", u,
-                     re.IGNORECASE)
-        if m:
-            path = m.group(1)
     if path is None:
         return None
     # Percent-decodificar ANTES de validar: github.com/%70rivado/x
@@ -1022,11 +1054,17 @@ Responde SOLO JSON valido, sin markdown:
 """
 
 
-MODELS = {GEMINI: ["gemini-3-flash-preview", "gemini-2.5-flash"],
-          GLM: ["glm-4.5-flash", "glm-4.7-flash"]}
+MODELS = {GLM: ["glm-4.5-flash", "glm-4.7-flash"]}
 
 
 def call_model(script, prompt, timeout):
+    # Puerta no-despacho (g10): ni por ruta se llega al conector
+    # Gemini retirado, aunque un llamante lo pase a mano.
+    ruta = str(script).replace("\\", "/").lower()
+    if "custom.gemini" in ruta or ruta.endswith("/gemini.py"):
+        raise ValueError(
+            "despacho a Gemini rechazado: retirado "
+            "(orden 2026-12-20, todo Muse)")
     start = time.time()
     models = MODELS.get(script, [None])
     for attempt in range(1, len(models) + 1):
@@ -1211,8 +1249,8 @@ def _same_issue(f, g, cache=None):
     los dos a refutacion; un solo veredicto no puede matar a ambos.
     Se compara contra el titulo/escenario ORIGINAL del destino (y
     contra cada also ya fusionado), nunca contra el escenario ya
-    mutado al anexar duplicados: si no, la 3a copia identica de las
-    3 muestras de Gemini ya no casa y dedup deja de ser idempotente.
+    mutado al anexar duplicados: si no, la 3a copia identica de un
+    hallazgo repetido ya no casa y dedup deja de ser idempotente.
     """
     if f["file"] != g["file"]:
         return False
@@ -1457,17 +1495,6 @@ def valid_finding(f, files, lineas=None):
     return _valid_finding_reason(f, files, lineas)[0]
 
 
-FOCUS_PROMPT = """Segunda pasada focalizada del mismo revisor. Ignora el camino feliz y la UI: caza SOLO estas clases, usando los llamadores a 1 salto del paquete:
-A. Caminos alternos que saltan la regla nueva (shuffle, regenerar, cache, busqueda, otra pantalla): enumera cada entrada a la funcion/dato cambiado y comprueba si todas aplican el filtro/regla.
-B. Regenerar/recalcular con conjunto vacio o tras excluir todo: ¿lo viejo mostrado/guardado se limpia?
-C. Valores centinela reales de la fuente (MediaStore "<unknown>"/"unknown", -1, vacio): ¿el filtro cubre todas las formas o solo la constante nueva?
-D. Tipos/formatos: MIME comodin vs real, extension que no coincide con contenido, unidades.
-E. Tests: ¿afirman el comportamiento nuevo (scroll llega al ultimo, fuente de datos, exclusion) o solo render/helper? Falta de test de la fuente de datos = P2.
-Mismas reglas: falsable, archivo:linea del paquete, escenario concreto, sin estilo. Maximo 6 hallazgos. SOLO JSON {"findings":[...]} con los mismos campos.
-
-"""
-
-
 class ReviewResult(tuple):
     """Tupla historica de 7 + descartados contados (degradan)."""
 
@@ -1479,9 +1506,8 @@ class ReviewResult(tuple):
 
 
 def review_one(name, script, pkg, files, timeout):
+    _revisores_o_rechaza([name])  # puerta no-despacho (g10)
     prompts = [REVIEW_PROMPT]
-    if name == "gemini":
-        prompts += [FOCUS_PROMPT, REVIEW_PROMPT]  # 3 muestras: la varianza del modelo se vuelve cobertura
     allowed_files = list(files) + [c for c in cited_files(pkg)
                                    if c not in files]
     meta = getattr(pkg, "meta", None) or {}
@@ -1494,8 +1520,6 @@ def review_one(name, script, pkg, files, timeout):
     any_degraded, parse_failures = False, 0
     descartados, motivos = 0, {}
     for i, prompt in enumerate(prompts):
-        if i and name == "gemini":
-            time.sleep(45)  # cuota RPM/TPM del tier gratuito
         # Checklist de confianza fuera; paquete cercado como dato.
         trusted = prompt + (CHECKLIST + "\n"
                             if prompt is REVIEW_PROMPT else "")
@@ -1709,9 +1733,12 @@ def refute(findings, pkg, timeout, reviewers=None):
     autor: veredicto uncertain + degradado. Rechazar exige reason
     con evidencia; veredictos ausentes/duplicados/extra degradan.
     """
-    allowed = list(dict.fromkeys(reviewers)) if reviewers \
-        else ["gemini", "glm"]
-    scripts = {"gemini": GEMINI, "glm": GLM}
+    # Puerta no-despacho (g10): gemini como refutador se rechaza;
+    # un hallazgo historico con sources=["gemini"] si puede ser
+    # refutado por GLM (registro viejo, no despacho nuevo).
+    allowed = _revisores_o_rechaza(reviewers) if reviewers \
+        else ["glm"]
+    scripts = REVISORES
     groups, info = {}, {}
     for i, f in enumerate(findings):
         candidates = [r for r in allowed
@@ -2261,7 +2288,7 @@ def _redact_output(obj):
     return obj, 0
 
 
-# Rutas sensibles para --out (seq 590): espejo de gemini_worker.
+# Rutas sensibles para --out (seq 590).
 _SENSITIVE_DIRS = {".ssh", ".gnupg", ".aws", ".azure", ".kube",
                    ".password-store", ".docker", "keyrings"}
 _SENSITIVE_NAMES = {".env", ".envrc", ".netrc", ".npmrc", ".pypirc",
@@ -2423,9 +2450,11 @@ def main():
                    help="evidencia CI verificable: archivo existente "
                         "o texto con conclusion y referencia "
                         "(run/URL/SHA); sin ella verde=false")
-    p.add_argument("--reviewers", default="gemini,glm",
-                   help="verde exige 2 revisores independientes "
-                        "distintos; uno solo o duplicados degradan")
+    p.add_argument("--reviewers", default="glm",
+                   help="revisor externo: solo glm (gemini "
+                        "retirado, se rechaza); verde exige 2 "
+                        "revisores independientes distintos, asi "
+                        "que con uno solo nunca hay verde")
     p.add_argument("--no-refute", action="store_true",
                    help="sin refutacion independiente: nunca verde")
     p.add_argument("--dry-run", action="store_true",
@@ -2448,21 +2477,19 @@ def main():
               f"1..{MAX_TIMEOUT}", file=sys.stderr)
         sys.exit(1)
     if not a.public and not a.dry_run:
-        print("ERROR privacidad: negado: el codigo sale a Gemini/GLM; "
+        print("ERROR privacidad: negado: el codigo sale a GLM; "
               "solo repos publicos (--public)", file=sys.stderr)
         sys.exit(1)
     # Validacion temprana, tambien en --dry-run: un revisor
     # desconocido o un --out imposible se descubren antes de
     # construir el paquete o pagar llamadas a modelos, no despues.
     # Duplicados no cuentan como segundo revisor.
-    names = list(dict.fromkeys(
-        n.strip() for n in a.reviewers.split(",") if n.strip()))
-    scripts = {"gemini": GEMINI, "glm": GLM}
-    unknown = [n for n in names if n not in scripts]
-    if unknown or not names:
-        print(f"ERROR revisores desconocidos o vacios: {unknown}",
-              file=sys.stderr)
+    try:
+        names = _revisores_o_rechaza(a.reviewers.split(","))
+    except ValueError as exc:
+        print(f"ERROR {exc}", file=sys.stderr)
         sys.exit(1)
+    scripts = REVISORES
     out_ruta = None
     if a.out:
         # Sensible o existente sin --force: antes de construir el

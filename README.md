@@ -26,8 +26,8 @@ hagan falta según los frentes reales, nunca un número fijo.
   reclasificación registrada; núcleo común y reglas duras) y tras
   enrutar se lee solo el detail del modo (`detail/modo-<modo>.md`,
   con sus estados y salidas) más, si aplican, `detail/brief.md`,
-  `detail/pizarra.md`, `detail/verificacion.md` y
-  `detail/gemini.md`. No hace falta cargar los demás modos.
+  `detail/pizarra.md` y `detail/verificacion.md`. No hace falta
+  cargar los demás modos.
 - `scripts/board.py` — la pizarra: SQLite (WAL), solo biblioteca
   estándar de Python. Modo/nivel y cierre registrados, tareas con
   dependencias y alquiler con caducidad (`heartbeat`/`reclaim`),
@@ -84,25 +84,35 @@ hagan falta según los frentes reales, nunca un número fijo.
   acceso MCP a la pizarra (paridad casi completa con el CLI;
   excluidos `serve`/`batch`/`watch`, que son daemon/streaming).
 - `scripts/_escaner.py` — escáner de secretos/PII, fuente única:
-  lo importan `gemini_worker.py`, `pr_review.py` y el `publish` de
+  lo importan `pr_review.py`, `kit_ciego.py` y el `publish` de
   `board.py` (summary/detail/evidence/meta con secreto se rechazan
-  sin imprimir el valor). La carpeta `scripts/` viaja junta; un
+  sin imprimir el valor; sigue detectando claves de cualquier
+  proveedor, incluidas las de Google/Gemini como secreto). La carpeta `scripts/` viaja junta; un
   script suelto sin su hermano `_escaner.py` no es un modo soportado.
   Residuales: mnemonic sin wordlist BIP39 embebida (forma + paradas;
   una lista de vocabulario de 12 palabras minúsculas sin paradas
   puede bloquear) y TOTP base32 pelado exige dígito y ≥8 caracteres
   distintos (sin dígitos y sin etiqueta puede pasar).
-- `scripts/gemini_worker.py`, `scripts/pr_review.py` — segunda mirada
-  con modelos externos gratuitos. Opcionales: necesitan claves/conector
-  propios y solo deben ver código público (ver privacidad en
-  `detail/verificacion.md`;
-  `--public` es una atestación, no un interruptor, y la visibilidad de
-  los remotos se verifica con `gh` antes de enviar: en Gemini, sin
-  remotos o sin `gh` bloquea salvo `--allow-unverified` explícito; en
-  `pr_review.py`, sin remoto GitHub o sin `gh` manda la atestación y
-  la salida lo dice. Privado bloquea siempre en ambos, y el verde de
-  `pr_review.py` exige 2 revisores independientes y refutación
-  independiente).
+- `scripts/pr_review.py` — paquete determinista de revisión pre-PR
+  (diff + unidad envolvente + llamadores + checklist) y un revisor
+  externo gratuito opcional (GLM). Orden 2026-12-20: Gemini
+  retirado, todo lo demás lo hace Muse; `--reviewers gemini` se
+  rechaza antes de construir el paquete o llamar a ningún modelo.
+  Solo debe ver código público (ver privacidad en
+  `detail/verificacion.md`; `--public` es una atestación, no un
+  interruptor, y la visibilidad de los remotos se verifica con
+  `gh` antes de enviar: sin remoto GitHub o sin `gh` manda la
+  atestación y la salida lo dice; privado bloquea siempre). El
+  verde exige 2 revisores independientes y refutación
+  independiente, así que con GLM solo nunca hay verde (exit 3
+  degradado declarado): es red de hallazgos, y la segunda mirada
+  la pone un agente Muse independiente, que puede consumir el
+  mismo paquete con `--dry-run`.
+- `scripts/kit_ciego.py` — kit de reproducción congelado
+  (prueba+control, sha256, lista blanca sin notas del buscador)
+  para que otro agente Muse ciego verifique un finding; la
+  independencia es la ceguera + kit + control, no otra familia
+  de modelos.
 - `manifiesto.json`, `perfiles/`, `skills/` — biblioteca de perfiles
   de agente y skills snapshot versionadas en el repo (ver «Perfiles de
   agente en el plan» más abajo, con ejemplo ejecutable).
@@ -230,8 +240,10 @@ dueño exige `--agent <dueno>` (con su token si tiene hash), o ingesta
 `cost` ajeno o sin `--agent` se rechaza, no se atribuye al dueño en
 silencio. `report` expone `cost_coverage` (% de tareas done/agentes
 con usage) y `next-actions` avisa `coste-cobertura-parcial` si falta;
-residual declarado: si el conector Gemini no devuelve
-`usageMetadata`, `usage=null` y no se inventa un número. Cierre:
+residual declarado: sin usage de la fuente, coste desconocido
+declarado y no se inventa un número (un coste histórico con
+provider=gemini de un run viejo
+se sigue leyendo en `report`: registro, no despacho). Cierre:
 auditar sin findings no cierra vacuo, exige cobertura con
 `close ... --report-coverage '<zonas revisadas>'` junto al informe
 completo (o `meta.coverage` en final-report/disclosure no-finding;
@@ -553,9 +565,10 @@ inmediata, entrega a los afectados y confirmación en su siguiente paso
 (o interrupción si es crítico). La pizarra es SQLite en una máquina;
 agentes en varias máquinas necesitarían otra capa. Las métricas solo
 existen si el líder registra modo, coste y cierre: la herramienta lo
-permite, la disciplina la pone quien la usa. Los revisores externos
-(Gemini/GLM) son opcionales, con cuotas gratuitas que degradan, y nunca
-deben ver código privado. No está publicado en PyPI ni es un paquete instalable: se usa desde
+permite, la disciplina la pone quien la usa. El revisor externo
+(GLM) es opcional, con cuota gratuita que degrada, y nunca debe
+ver código privado; Gemini está retirado (orden 2026-12-20,
+todo Muse) y pedirlo se rechaza. No está publicado en PyPI ni es un paquete instalable: se usa desde
 el repo, tal cual (`python3 scripts/board.py ...`). No hay
 `pyproject.toml` a propósito, para que `pip install .` falle con
 un error claro en vez de instalar un paquete vacío en silencio.

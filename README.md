@@ -67,7 +67,23 @@ hagan falta según los frentes reales, nunca un número fijo.
   secretos ni el token/lease de un agente. Residual: con shell y el mismo uid se pueden leer briefs ajenos o
   la db; es integridad de proceso frente a agentes que usan la CLI,
   no frontera del sistema operativo (detalle en
-  `detail/pizarra.md`).
+  `detail/pizarra.md`). F0 (instrumentación): antes de spawnear
+  cada agente, el coordinador registra la intención con
+  `dispatch-intent <tarea> --agent <nombre> --by <líder>
+  --brief-path <brief>|--brief-hash <sha256> --deliverable <ruta>
+  --deadline <ISO> [--attempt N] [--zone <zona>]
+  [--coordinator-epoch N]` — outbox + evento en una transacción,
+  clave de idempotencia `run:task:attempt` (repetir no duplica;
+  reusar la clave con otro payload es error), epoch de coordinador
+  monótono (menor que el vigente = zombie rechazado), líder
+  autenticado si hay tokens; no spawnea ni asigna owner (`claim`
+  sella `tasks.assigned_at`). `important` sin destinatario ni zona
+  (`--to`/`--topics`/`--files`, incluidos los heredados de la tarea
+  viva) se degrada a `info` con aviso y sin deuda de ack;
+  `critical` sin zona sigue broadcast. `agent --family` nace
+  `muse` (todo Muse). `board.py parte` imprime el parte humano en
+  ≤12 líneas con la fuente de cada cifra; el coste sin filas
+  `usage` es «desconocido», nunca cero.
 - `scripts/enjambre.py` — el lanzador: plan JSON validado
   (`validate`: zonas de escritura disjuntas o con dependencia, revisor
   distinto del autor con `depends` transitivo hasta la tarea revisada,

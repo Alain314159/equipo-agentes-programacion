@@ -167,6 +167,7 @@ no oscilar hasta que una verificacion pase.
 
 **Registrar el mal-enrutado, siempre**: con pizarra, `B publish
 lider mode-change "<de> -> <a>: <evidencia>" --severity important
+--to <afectados> (sin destino/zona degrada a info)
 --meta '{"from":"<de>","to":"<a>/<nivel>","reason":"..."}'`;
 sin pizarra, linea en el informe final (+ memoria si es reutilizable).
 La metrica inicial vs final alimenta el triaje.
@@ -174,9 +175,13 @@ La metrica inicial vs final alimenta el triaje.
 ## Nucleo comun (solo lo que el modo necesite)
 
 - **Pizarra de hechos** si hay >=2 frentes: publicar al descubrir,
-  suscripciones por namespace/archivo, ack solo important/critical,
+  suscripciones por namespace/archivo, ack solo important/critical
+  (important sin destino/zona degrada a info; critical intacto),
   supersedes/reject, reservas, contratos verificados, puerta de
-  evidencia, watcher. Sin frentes independientes no hay pizarra.
+  evidencia, watcher. Antes de cada spawn, `dispatch-intent`
+  registra intencion (outbox run:task:attempt, hash brief,
+  entregable, deadline, epoch); «como vas» = `board.py parte` (<=12 lineas, fuentes; coste desconocido, no cero).
+  Sin frentes independientes no hay pizarra.
 - **Memoria de proyecto**: indice corto cargado, larga buscable en
   Markdown (decisiones/motivo/rechazadas, lecciones) y estado
   recomputado del repo, nunca guardado como verdad. Si se recupera

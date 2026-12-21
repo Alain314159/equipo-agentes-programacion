@@ -126,7 +126,8 @@ _FALLBACK_ENUMS = {
                     "parity-result", "approval", "approval-request",
                     "incident", "mode-change", "integration", "contract",
                     "phase0", "placement", "redemption", "protocol",
-                    "final-report", "security-scope", "poc", "disclosure"},
+                    "final-report", "security-scope", "poc", "disclosure",
+                    "dispatch-intent"},
     "SEVERITIES": {"info", "important", "critical"},
     "CONFIDENCES": {"suspected", "verified"},
     "TASK_STATUSES": {"pending", "running", "blocked", "review",
@@ -307,6 +308,7 @@ TOOLS = [
          "role": _str_schema(MAX_ROLE_CHARS, nonempty=True),
          "topics": _CSV, "files": _CSV,
          "status": _enum(AGENT_STATUSES_ALL),
+         "family": _str_schema(64, nonempty=True),
          "clear_topics": _BOOL, "clear_files": _BOOL, "by": _NONEMPTY},
          ["name", "role"])},
     {"name": "board_agent_status",
@@ -499,6 +501,28 @@ TOOLS = [
                                         nonempty=True),
          "force": _BOOL},
          ["task"])},
+    {"name": "board_parte",
+     "description": "Parte humano del run en texto plano (<=12 lineas, "
+                    "cada cifra con su fuente; coste sin usage = "
+                    "desconocido, nunca cero).",
+     "inputSchema": _schema({})},
+    {"name": "board_dispatch_intent",
+     "description": "Registra la intencion de despacho (outbox) ANTES "
+                    "del spawn: clave run:task:attempt idempotente, "
+                    "hash del brief, entregable, deadline y epoch del "
+                    "coordinador (by lider autenticado). Repetir la "
+                    "misma intencion no duplica.",
+     "inputSchema": _schema({
+         "task": _REQ_STR, "agent": _REQ_STR, "by": _REQ_STR,
+         "attempt": {"type": "integer", "minimum": 1,
+                     "maximum": 1000000},
+         "brief_hash": _str_schema(64, nonempty=True),
+         "brief_path": _NONEMPTY, "deliverable": _REQ_STR,
+         "deadline": _REQ_STR, "zone": _NONEMPTY,
+         "coordinator_epoch": {"type": "integer", "minimum": 0,
+                               "maximum": MAX_SEQ},
+         "by_token": _NONEMPTY},
+        ["task", "agent", "by", "deliverable", "deadline"])},
     {"name": "board_report",
      "description": "Informe del run: tiempos, tokens/coste por "
                     "proveedor, coordinacion, precision de auditoria, "
@@ -606,17 +630,20 @@ _TOOL_TITLES = {
     "board_next_actions": "Proximas acciones",
     "board_remember": "Anotar en memoria", "board_wait": "Esperar avisos",
     "board_cost": "Registrar coste", "board_report": "Informe del run",
+    "board_parte": "Parte humano",
+    "board_dispatch_intent": "Intencion de despacho",
     "board_backup": "Copia de la pizarra",
     "board_restore": "Restaurar pizarra",
     "board_integrity": "Integridad", "board_close": "Cerrar run",
 }
 _READ_ONLY_TOOLS = {"board_snapshot", "board_next_actions",
-                    "board_report", "board_integrity"}
+                    "board_report", "board_integrity", "board_parte"}
 _DESTRUCTIVE_TOOLS = {"board_init", "board_close", "board_backup",
                       "board_restore"}
 _IDEMPOTENT_TOOLS = _READ_ONLY_TOOLS | {"board_ack", "board_ack_all",
                                         "board_release",
-                                        "board_heartbeat"}
+                                        "board_heartbeat",
+                                        "board_dispatch_intent"}
 _OUTPUT_SCHEMA = {
     "type": "object",
     "description": "Objeto JSON de board.py; {items: [...]} si el "
@@ -1199,7 +1226,7 @@ def call_tool(db, name, args, inflight=None):
         _cred("agent_token", "ENJAMBRE_AGENT_TOKEN")
     if t in ("board_agent", "board_agent_status", "board_cost",
              "board_release", "board_backup", "board_restore",
-             "board_claim"):
+             "board_claim", "board_dispatch_intent"):
         _cred("by_token", "ENJAMBRE_BY_TOKEN")
     if t in ("board_task", "board_claim", "board_task_status",
              "board_release", "board_cost"):
@@ -1259,8 +1286,8 @@ def call_tool(db, name, args, inflight=None):
         _add(argv, "--reason", _opt_str(t, args, "reason", nonempty=True))
     elif t == "board_agent":
         _check_args(t, args, ("name", "role", "topics", "files",
-                              "status", "clear_topics", "clear_files",
-                              "by"))
+                              "status", "family", "clear_topics",
+                              "clear_files", "by"))
         argv = ["agent"]
         _add(argv, "--role",
              _req_str(t, args, "role", MAX_ROLE_CHARS))
@@ -1268,6 +1295,8 @@ def call_tool(db, name, args, inflight=None):
         _add(argv, "--files", _opt_csv(t, args, "files"))
         _add(argv, "--status",
              _opt_enum(t, args, "status", AGENT_STATUSES_ALL))
+        _add(argv, "--family",
+             _opt_str(t, args, "family", nonempty=True, max_length=64))
         if _opt_bool(t, args, "clear_topics"):
             argv.append("--clear-topics")
         if _opt_bool(t, args, "clear_files"):
@@ -1473,6 +1502,28 @@ def call_tool(db, name, args, inflight=None):
                       max_length=MAX_COST_WORD_CHARS))
         if _opt_bool(t, args, "force"):
             argv.append("--force")
+        _pos(argv, _req_str(t, args, "task"))
+    elif t == "board_parte":
+        _check_args(t, args, ())
+        argv = ["parte"]
+    elif t == "board_dispatch_intent":
+        _check_args(t, args, ("task", "agent", "by", "attempt",
+                              "brief_hash", "brief_path", "deliverable",
+                              "deadline", "zone", "coordinator_epoch"))
+        argv = ["dispatch-intent"]
+        _add(argv, "--agent", _req_str(t, args, "agent"))
+        _add(argv, "--by", _req_str(t, args, "by"))
+        _add(argv, "--attempt", _opt_int(t, args, "attempt", 1, 1000000))
+        _add(argv, "--brief-hash",
+             _opt_str(t, args, "brief_hash", nonempty=True,
+                      max_length=64))
+        _add(argv, "--brief-path",
+             _opt_str(t, args, "brief_path", nonempty=True))
+        _add(argv, "--deliverable", _req_str(t, args, "deliverable"))
+        _add(argv, "--deadline", _req_str(t, args, "deadline"))
+        _add(argv, "--zone", _opt_str(t, args, "zone", nonempty=True))
+        _add(argv, "--coordinator-epoch",
+             _opt_int(t, args, "coordinator_epoch", 0))
         _pos(argv, _req_str(t, args, "task"))
     elif t == "board_report":
         _check_args(t, args, ())

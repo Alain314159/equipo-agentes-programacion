@@ -275,10 +275,8 @@ class EsquemaFifoTest(H):
     def test_huella_check_default_collate_notnull_fk_unique(self):
         casos = [
             ("check:", board.SCHEMA.replace(
-                "lease_token TEXT, run_id TEXT,"
-                " cost_unknown_reason TEXT);",
-                "lease_token TEXT, run_id TEXT,"
-                " cost_unknown_reason TEXT,"
+                "cost_unknown_reason TEXT,\n  assigned_at TEXT);",
+                "cost_unknown_reason TEXT, assigned_at TEXT,"
                 " CHECK(status<>'done'));")),
             ("column:events.status", board.SCHEMA.replace(
                 "status TEXT NOT NULL DEFAULT 'proposed'",
@@ -313,8 +311,8 @@ class EsquemaFifoTest(H):
         con.execute("PRAGMA writable_schema=ON")
         con.execute(
             "UPDATE sqlite_master SET sql=replace(sql,"
-            "'cost_unknown_reason TEXT)',"
-            "'cost_unknown_reason TEXT, CHECK(status<>''done''))')"
+            "'assigned_at TEXT)',"
+            "'assigned_at TEXT, CHECK(status<>''done''))')"
             " WHERE type='table' AND name='tasks'")
         con.commit(); con.close()
         text, code = self.runb("integrity")

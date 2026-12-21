@@ -554,7 +554,7 @@ class Fix3E10Test(H):
     def test_665_fk_omitida_huerfana_y_deferrable(self):
         self.init()
         self.ok("publish", "ana", "note", "hola",
-                "--severity", "important")
+                "--severity", "important", "--to", "lider")
         bak = self.backup()
         # deliveries sin REFERENCES + huerfana 99999/fantasma.
         path = os.path.join(self.dir, "sinfk.db")
@@ -668,7 +668,7 @@ class Fix3E10Test(H):
     def test_667_unico_ausente_duplicados_e_indice_degradado(self):
         self.init()
         self.ok("publish", "ana", "note", "hola",
-                "--severity", "important")
+                "--severity", "important", "--to", "lider")
         bak = self.backup()
         path = os.path.join(self.dir, "dup.db")
         shutil.copyfile(bak, path)

@@ -517,7 +517,20 @@ FAILURE_EVIDENCE = ("fallaron", "fallo", "fallos", "falla", "fallas",
                     "results pending", "pending results",
                     "no termina de compilar",
                     "no termina de pasar", "compilation failed",
-                    "compile failed", "build failed")
+                    "compile failed", "build failed",
+                    # 705: orden invertido y formas comunes que
+                    # no declaraban (red build, fails to build,
+                    # exploto, nada funciona, non-zero, FAIL:).
+                    # La negacion/resuelto se limpia antes en
+                    # la funcion (712: hasn't failed).
+                    "red build", "red ci", "red suite",
+                    "red tests", "fails to build",
+                    "fail to build", "failed to build",
+                    "wont compile", "wont build",
+                    "exploto", "explotaron", "explota",
+                    "nada funciona", "nothing works",
+                    "non zero", "nonzero", "no esta verde",
+                    "no estan verde", "fail", "fails")
 BUCKETS = {"hacer-ya", "planificar", "vigilar", "no-hacer"}
 VERDICT_TYPES = {"finding", "claim"}
 # Reject retira evidencia/hallazgos; el resto se corrige con supersedes
@@ -1870,7 +1883,26 @@ _CLEAN_FILLER_PHRASES = (
     ("esperando", "contenido"), ("texto", "de", "muestra"),
     ("pendiente", "definir"), ("definir", "luego"),
     ("por", "concretar"), ("a", "concretar"),
-    ("concretar", "luego"), ("pendiente", "de", "concretar"))
+    ("concretar", "luego"), ("pendiente", "de", "concretar"),
+    # 720: diferimiento nuevo ES/EN que pasaba min10
+    # (se completa en la siguiente iteracion, rellenar cuando,
+    # contenido temporal/ejemplo, sample/draft only, details
+    # will follow, content to be supplied...).
+    ("quedan", "detalles", "por", "pulir"),
+    ("detalles", "por", "pulir"), ("por", "pulir"),
+    ("se", "completa", "en", "la", "siguiente", "iteracion"),
+    ("completa", "en", "la", "siguiente"),
+    ("rellenar", "cuando"), ("contenido", "temporal"),
+    ("fill", "this", "in"), ("sample", "content", "only"),
+    ("sample", "content"), ("draft", "only"),
+    ("details", "will", "follow"),
+    ("more", "information", "coming"),
+    ("information", "coming", "at", "a", "later"),
+    ("content", "to", "be", "supplied"),
+    ("a", "completar", "cuando"),
+    ("se", "completara", "cuando", "esten"),
+    ("contenido", "de", "ejemplo"),
+    ("the", "quick", "brown", "fox", "jumps", "over"))
 
 _CLEAN_GENERICOS = {"aqui", "total", "solo", "esto", "es", "un",
              "una", "texto", "contenido", "pagina",
@@ -2110,6 +2142,34 @@ def _clean_text(v, minimum=2, numeric_placeholder=False):
              "saturno", "urano", "neptuno", "pluton"),
             ("mercury", "venus", "earth", "mars", "jupiter",
              "saturn", "uranus", "neptune", "pluto"),
+            # 720: numerales FR/DE/PT/NL y JP/CN/KR
+            # romanizados, NATO, estaciones ES/EN y colores
+            # FR como secuencia de relleno min10.
+            ("un", "deux", "trois", "quatre", "cinq", "six",
+             "sept", "huit", "neuf", "dix"),
+            ("eins", "zwei", "drei", "vier", "funf", "sechs",
+             "sieben", "acht", "neun", "zehn"),
+            ("um", "dois", "tres", "quatro", "cinco", "seis",
+             "sete", "oito", "nove", "dez"),
+            ("een", "twee", "drie", "vier", "vijf", "zes",
+             "zeven", "acht", "negen", "tien"),
+            ("ichi", "ni", "san", "shi", "yon", "go", "roku",
+             "nana", "shichi", "hachi", "kyu", "ju"),
+            ("yi", "er", "san", "si", "wu", "liu", "qi", "ba",
+             "jiu", "shi"),
+            ("hana", "dul", "set", "net", "daseot", "yeoseot",
+             "ilgop", "yeodeol", "ahop", "yeol"),
+            ("alpha", "bravo", "charlie", "delta", "echo",
+             "foxtrot", "golf", "hotel", "india", "juliett",
+             "kilo", "lima", "mike", "november", "oscar",
+             "papa", "quebec", "romeo", "sierra", "tango",
+             "uniform", "victor", "whiskey", "xray", "yankee",
+             "zulu"),
+            ("primavera", "verano", "otono", "invierno"),
+            ("spring", "summer", "autumn", "fall", "winter"),
+            ("rouge", "vert", "bleu", "jaune", "orange",
+             "violet", "rose", "noir", "blanc", "gris",
+             "marron"),
             # griego en su grafia, por su esqueleto confundeable
             ("aaoa", "bnta", "yauua")):
         if len(words) >= 2 and all(w in seq_words for w in words):
@@ -6451,6 +6511,14 @@ def _check_sin_secretos(db, campos, accion="publish"):
     campo identificador (topics/namespace/recipients) se rechaza
     por contexto: el sha va en meta.sha, no en el topic. El
     rechazo nunca imprime el valor."""
+    # 795: meta se valida por tamano/nodos antes de recoger
+    # hojas o escanear, venga de publish o de un llamante
+    # directo con dict (9000 entradas: ~2,4 s de escaneo para
+    # un rechazo por tamano).
+    for _item in campos:
+        if _item[0] == "meta" and isinstance(
+                _item[1], (dict, str)) and _item[1]:
+            parse_meta(_item[1])
     hojas = []  # (campo, texto, generico, es_clave)
     lineas = []
 
@@ -6605,6 +6673,16 @@ def publish(db, author, type_, summary, severity="info",
     _check_clean(summary, "summary")
     _check_clean(detail or "", "detail")
     _check_clean(evidence or "", "evidence")
+    # 795: tamano/nodos/profundidad de meta ANTES de escanear:
+    # una meta de 9000 entradas quemaba ~2,4 s CPU de escaneo
+    # para rechazarse despues por tamano. Se escanea raw_meta
+    # (con reservadas: su valor tampoco entra en claro).
+    raw_meta = parse_meta(meta)
+    meta = strip_reserved(raw_meta)
+    if type_ == "attempt" and "verdict" in raw_meta:
+        meta["verdict"] = raw_meta["verdict"]
+    if type_ in ("placement", "disclosure") and "status" in raw_meta:
+        meta["status"] = raw_meta["status"]
     # 748+788: todos los campos que acaban en la pizarra/
     # snapshot en UNA puerta: topics, files, namespace,
     # destinatarios y meta (claves y valores) tambien; task/
@@ -6618,7 +6696,7 @@ def publish(db, author, type_, summary, severity="info",
         + [("topics", t) for t in (topics or [])]
         + [("files", f) for f in (files or [])]
         + [("recipients", r, False) for r in (recipients or [])]
-        + [("meta", meta or {})], "publish")
+        + [("meta", raw_meta)], "publish")
     if len(topics or []) > MAX_TOPICS_FILES or \
             len(files or []) > MAX_TOPICS_FILES:
         raise SystemExit(
@@ -6713,12 +6791,6 @@ def publish(db, author, type_, summary, severity="info",
             raise SystemExit(
                 f"reply-to #{reply_to} rechazado/superado: no esta"
                 " vigente, responde al evento vigente")
-    raw_meta = parse_meta(meta)
-    meta = strip_reserved(raw_meta)
-    if type_ == "attempt" and "verdict" in raw_meta:
-        meta["verdict"] = raw_meta["verdict"]
-    if type_ in ("placement", "disclosure") and "status" in raw_meta:
-        meta["status"] = raw_meta["status"]
     validate_event(type_, meta, reply_to)
     if type_ in ("finding", "hypothesis") and not _clean_text(
             summary, 2):
@@ -10102,7 +10174,26 @@ def _evidence_declares_failure(evidence):
     'without any failure', 'not a single failure'); doble
     negacion si ('no dejaron de fallar', 'no sin fallos',
     'es falso que no fallaran')."""
+    # 705: marca de fallo ❌/✗ es el sustantivo fallo (la
+    # negacion 'sin ❌' se limpia como 'sin fallo').
+    evidence = re.sub(r"[❌✗✘]", " fallo ",
+                      str(evidence or ""))
     t = _skeleton(evidence).replace("_", " ")
+    # 705: fraccion parcial de paso ('0/42 tests passed',
+    # '41/42 en verde') declara; la completa no. Antes de
+    # perder la barra en la limpieza de clausulas.
+    for _frac in re.finditer(
+            r"\b(\d+)\s*/\s*(\d+)\b[^.;:!?]{0,30}"
+            r"\b(?:passed|pasaron|paso|green|verde|ok)\b", t):
+        if int(_frac.group(1)) < int(_frac.group(2)):
+            return True
+    # Contracciones (705/712): hasn't/won't llegan como
+    # 'hasn t'/'won t' tras perder el apostrofo; unirlas para
+    # que la negacion (hasnt failed) y el fallo (wont compile)
+    # se lean como una palabra.
+    t = re.sub(r"\b(hasn|haven|hadn|didn|doesn|don|won|can|"
+               r"couldn|isn|aren|wasn|weren)(?:'t| t)\b",
+               r"\1t", t)
     # Leet/separadores dentro del token no crean palabra nueva
     # (F2: f4llaron, fallar0n, f a l l a r o n, fall-aron); el
     # guion legitimo (error-free) se conserva como separador.
@@ -10209,11 +10300,17 @@ def _evidence_declares_failure(evidence):
                r"(?:\s+(?:count|total|numero))?"
                r"\s*:\s*(?:ninguno|ninguna|ningun|cero|0|none|zero)"
                r"\b(?!\s+no\b)", " ", t)
+    # 705: 'FAIL: none/0' es negacion; 'FAIL: test_x' declara
+    # por vocabulario en su clausula.
+    t = re.sub(r"\bfails?\s*:\s*"
+               r"(?:ninguno|ninguna|ningun|cero|0|none|zero)"
+               r"\b(?!\s+no\b)", " ", t)
     clauses = re.split(
         r"[.,;:!?]+|\b(?:pero|but|salvo|excepto|aunque|however)\b", t)
     verb = (r"(?:fallaron|fallo|fallan|fallamos|fallaba|fallaban|"
             r"fallaran|fallara|fallase|fallando|"
-            r"fallar|falla|failed|failing|fail|falharam|fallat)")
+            r"fallar|falla|failed|failing|fail|falharam|fallat|"
+            r"exploto|explotaron|explota|explotando)")
     for clause in clauses:
         c = " " + re.sub(r"\s+", " ", clause).strip() + " "
         if not c.strip():
@@ -10257,7 +10354,9 @@ def _evidence_declares_failure(evidence):
                           r"(?:tests?|pruebas?|suite)\b", c) or \
                 re.search(r"\bno\s+pasaron\s*$", c.strip()) or \
                 re.search(r"\b(?:did|does|do)\s+not\s+pass\b|"
-                          r"\bdidn\s+t\s+pass\b|\bnot\s+passing\b|"
+                          r"\bdidn\s+t\s+pass\b|"
+                          r"\b(?:didnt|doesnt|dont)\s+pass\b|"
+                          r"\bnot\s+passing\b|"
                           r"\bno\s+tests?\s+passed\b|"
                           r"\bnone\s+passed\b|"
                           r"\b(?:0|cero|zero)\s+passed\b|"
@@ -10364,6 +10463,35 @@ def _evidence_declares_failure(evidence):
                    " ", c)
         c = re.sub(r"\b" + _resuelto + r"\s+(?:el|la|los|las|"
                    r"the)?\s*" + _nuevo + r"\b", " ", c)
+        # 712: contraccion negada no declara ('hasn't/haven't/
+        # hadn't failed', 'has not failed'); 'wont compile' si
+        # (el verbo limpiado es solo fallar). 'hasnt stopped
+        # failing' sigue declarando por failing suelto.
+        c = re.sub(r"\b(?:hasnt|havent|hadnt|didnt|doesnt|"
+                   r"dont|isnt|arent|wasnt|werent|wont)\s+"
+                   r"(?:ever\s+|yet\s+|been\s+|really\s+)?"
+                   r"(?:failed|failing|fail)\b", " ", c)
+        c = re.sub(r"\b(?:has|have|had)\s+not\s+"
+                   r"(?:ever\s+|yet\s+|been\s+)?"
+                   r"(?:failed|failing|fail)\b", " ", c)
+        # 705: 'fail' idiomatico/tecnico no es el fallo
+        # ('without fail', 'fail safe', 'fail over', 'no fail').
+        c = re.sub(r"\b(?:without|no|sin|never|not)\s+fails?\b"
+                   r"|\bfail\s+(?:safe|over)\b", " ", c)
+        # 705: rojo resuelto/negado no declara ('rojo
+        # corregido y suite verde', 'no quedan rojos'); el
+        # rojo vigente de abajo si.
+        c = re.sub(r"\b(?:roj[oa]s?|red)\s+"
+                   r"(?:(?:build|ci|suite|tests?)\s+)?"
+                   + _resuelto + r"\b", " ", c)
+        c = re.sub(r"\b" + _resuelto + r"\s+(?:el|la|los|las|"
+                   r"the)?\s*(?:roj[oa]s?|red)\b", " ", c)
+        c = re.sub(r"\b(?:no|sin|ningun\w*|cero|zero|0)\s+"
+                   r"(?:quedan|queda|hay|siguen)?\s*"
+                   r"(?:en\s+)?roj[oa]s?\b", " ", c)
+        c = re.sub(r"\b(?:no|nunca|jamas|never)\s+se\s+"
+                   r"(?:cayo|cayeron)\s+"
+                   r"(?:todo|toda|todos|todas)\b", " ", c)
         # 701: codigo de salida no cero y rojo con sujeto en
         # cualquier orden ('exit code 1', 'salio con codigo 1',
         # 'rc=1', 'rojo el CI todavia'). Exit 0 no declara.
@@ -10372,6 +10500,31 @@ def _evidence_declares_failure(evidence):
                      r"exit)\s*[:=]?\s*[1-9]\d*\b", c) or \
                 re.search(r"\broj[oa]s?\b[^.;:!?]{0,25}"
                           r"\b(?:ci|suite|tests?|build)\b", c):
+            return True
+        # 705: cero paso/verde, rojo vigente sin sujeto y
+        # caida total ('0 checks passed', '42 tests, 0 green'
+        # llega por clausulas, 'ningun check paso', 'quedan 3
+        # rojos', 'rojo todavia', 'se cayo todo').
+        if re.search(
+                r"\b(?:0|cero|zero|ningun\w*)\s+"
+                r"(?:checks?|tests?|pruebas?)\s+"
+                r"(?:passed|pasaron|paso|en\s+verde|green|"
+                r"verde)\b"
+                r"|\b(?:0|cero|zero)\s+(?:en\s+)?"
+                r"(?:green|verde)\b"
+                r"|\bningun\w*\s+(?:checks?|tests?|pruebas?)\s+"
+                r"(?:paso|pasaron|passed)\b"
+                r"|\bno\s+(?:esta|estan|es|son)\s+(?:en\s+)?"
+                r"(?:verde|green)\b"
+                r"|\b(?:quedan|queda|hay|siguen|still)\b"
+                r"[^.;:!?]{0,25}\broj[oa]s?\b"
+                r"|\broj[oa]s?\s+(?:todavia|aun)\b"
+                r"|\b(?:todavia|aun|still)\s+(?:en\s+)?"
+                r"roj[oa]s?\b"
+                r"|\bse\s+(?:cayo|cayeron)\s+"
+                r"(?:todo|toda|todos|todas|everything|all)\b"
+                r"|\b(?:todo|toda|everything)\s+se\s+"
+                r"(?:cayo|cayeron|rompio)\b", c):
             return True
         if any(re.search(r"\b" + re.escape(w) + r"\b", c)
                for w in FAILURE_EVIDENCE):

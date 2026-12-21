@@ -229,7 +229,9 @@ class BriefTest(unittest.TestCase):
     def test_598_b_ejecutable_literal_en_bash(self):
         textos, _ = briefs(plan())
         texto = textos["a"]
-        m = re.search(r'B="[^"]+"', texto)
+        # seq 735: B es funcion con rutas citadas, no B="...".
+        m = re.search(r"enjambre_board\(\) \{.*?\}; B=enjambre_board",
+                      texto)
         self.assertIsNotNone(m, texto)
         r = subprocess.run(["bash", "-c", m.group(0) + "; $B --help"],
                            capture_output=True, text=True, timeout=30)

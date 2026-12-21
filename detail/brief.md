@@ -78,8 +78,10 @@ existe en el repo donde haya bubblewrap:
 raiz_permitida=...)` en `scripts/enjambre.py`) devuelve el comando
 envuelto con lectura acotada (solo `/usr`, ficheros declarados de
 `/etc`, `/dev`+`/proc` minimos, `/tmp` privado, zona en
-solo-lectura y escribibles por allowlist de raiz; el home no
-existe dentro), entorno limpio, `--new-session` y
+solo-lectura y escribibles por allowlist de raiz, lectura por
+ancestro rechazada; el home no existe dentro), `/tmp` acotado y
+rlimits de fichero/memoria (lab sin cuota total: residual),
+entorno limpio, `--new-session` y
 `--die-with-parent`, sin red: si `--unshare-net` no funciona en
 esa maquina falla cerrado, salvo `--permitir-red-sin-aislar`
 declarado con aviso; nunca se simula un aislamiento que no
@@ -129,6 +131,16 @@ Plan (objeto JSON):
   por agente (brief+skills+SKILL/detail; tokens ~bytes/4). Si viene
   en el plan es puerta en `validate` y en `launch`; sin el, el
   defecto 81920 solo avisa en brief/registro.
+- `limites` opcional, topes duros por codigo antes de despachar
+  (Capy 2): objeto todo-o-nada `{max_agentes, max_coste_usd,
+  max_tiempo_s}` (enteros positivos; coste numero finito >0).
+  `validate` y `launch` rechazan si los agentes reales superan
+  `max_agentes`, la suma de `coste_estimado_usd` de las tareas
+  supera `max_coste_usd` o el `tiempo_estimado_s` de una tarea
+  supera `max_tiempo_s` por trabajo. Con `limites`, cada tarea
+  declara `coste_estimado_usd` (>=0) y `tiempo_estimado_s`
+  (entero >0): ausente o mal tipado (negativo/bool/string/NaN)
+  es rechazo, nunca limite infinito. Sin `limites` no hay topes.
 - `perfiles_dir` / `skills_dir` opcionales: override de la biblioteca
   (ver arriba; relativos resuelven contra el directorio del plan).
 

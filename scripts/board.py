@@ -53,7 +53,6 @@ import functools
 import stat as _stat
 import math
 import hashlib
-import ipaddress
 import io
 import json
 import os
@@ -65,13 +64,50 @@ import sys
 import threading
 import time
 import unicodedata
-import urllib.parse
 import uuid
 from datetime import datetime, timedelta, timezone
 
 SCHEMA_VERSION = 4
 LEASE_MINUTES = 15
 RESERVATION_TTL_MINUTES = 60
+
+# 805: urllib.parse arrastra ipaddress y costaba ~11 ms CPU de
+# cada spawn CLI solo para quote/unquote en connect y scopes;
+# la canonizacion de URL (rara) lo importa perezoso en norm_url/
+# valid_http_url. Codec percent exacto equivalente a
+# urllib.parse.quote/unquote (utf-8) para los usos calientes.
+_PCT_SAFE = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    "0123456789_.-~")
+
+
+def _pct_quote(text, safe="/"):
+    keep = _PCT_SAFE | frozenset(safe)
+    return "".join(chr(b) if chr(b) in keep else f"%{b:02X}"
+                   for b in str(text).encode("utf-8"))
+
+
+def _pct_unquote(text):
+    raw = bytearray()
+    out = []
+    i = 0
+    text = str(text)
+    while i < len(text):
+        m = re.match(r"%([0-9a-fA-F]{2})", text[i:])
+        if m:
+            raw.append(int(m.group(1), 16))
+            i += 3
+        elif 0xD800 <= ord(text[i]) <= 0xDFFF:
+            # urllib conserva surrogates tal cual al decodificar.
+            out.append(raw.decode("utf-8", "replace"))
+            raw = bytearray()
+            out.append(text[i])
+            i += 1
+        else:
+            raw += text[i].encode("utf-8")
+            i += 1
+    out.append(raw.decode("utf-8", "replace"))
+    return "".join(out)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS run(
@@ -322,6 +358,22 @@ INDEXES = [
      "CREATE INDEX IF NOT EXISTS idx_events_supersedes_run"
      " ON events(run_id, supersedes)"
      " WHERE supersedes IS NOT NULL AND status<>'rejected'"),
+    # 803: context sin suscripciones por ramas indexadas (UNION
+    # de seqs con merge y parada al 21 relevante), no escaneo
+    # O(run) evaluando EXISTS/LIKE/json_each por evento (168 ms
+    # CPU a 60k para 171 B). Entregas del agente en orden de seq
+    # sin sort ni lookup a la tabla, y explicitos del run: parcial
+    # covering con meta, solo eventos con clave recipients (el
+    # mismo literal que exigia el LIKE anterior; la clave con
+    # escape unicode ya quedaba fuera del prefiltro y el chequeo
+    # Python fail-closed decide igual sobre los candidatos).
+    ("idx_deliveries_recipient_event",
+     "CREATE INDEX IF NOT EXISTS idx_deliveries_recipient_event"
+     " ON deliveries(recipient, event_seq)"),
+    ("idx_events_recipients_run",
+     "CREATE INDEX IF NOT EXISTS idx_events_recipients_run"
+     " ON events(run_id, seq, meta)"
+     " WHERE instr(meta,'\"recipients\"')>0"),
     # F0: outbox por tarea/intento y por run/estado (parte/recover).
     ("idx_dispatch_outbox_task",
      "CREATE INDEX IF NOT EXISTS idx_dispatch_outbox_task"
@@ -2463,6 +2515,9 @@ def _parse_ipv4_form(host):
     addr = values[-1]
     for i, v in enumerate(values[:-1]):
         addr += v << (8 * (3 - i))
+    # 805: ipaddress solo para canonizar hosts URL (raro); fuera
+    # del import de cada spawn CLI.
+    import ipaddress
     return str(ipaddress.IPv4Address(addr))
 
 
@@ -2473,7 +2528,7 @@ def _canonical_host(raw):
     corchetes), punto final fuera, etiquetas LDH."""
     if not raw:
         return None
-    host = urllib.parse.unquote(str(raw))
+    host = _pct_unquote(str(raw))
     # lower, no casefold: casefold mapea ß->ss (479)
     host = unicodedata.normalize("NFC", host).strip().lower()
     # 709: separadores de etiqueta IDNA (UTS46): punto ideografico
@@ -2485,6 +2540,7 @@ def _canonical_host(raw):
     if not host or any(c.isspace() for c in host) or "_" in host:
         return None
     if ":" in host:  # IPv6 literal (urlsplit ya quito corchetes)
+        import ipaddress  # 805: perezoso, ver _parse_ipv4_form
         try:
             return "[" + ipaddress.IPv6Address(host).compressed + "]"
         except ValueError:
@@ -2597,6 +2653,7 @@ def norm_url(url, strict=False):
     identificador que '?id=5' (703) y en estricta queda literal
     en la ruta, como variante distinguible.
     URL invalida -> '' en ambas."""
+    import urllib.parse  # 805: perezoso, ver _pct_quote
     if not isinstance(url, str):
         return ""
     u = url.strip()
@@ -2850,6 +2907,7 @@ def _norm_group(g):
 
 
 def valid_http_url(url):
+    import urllib.parse  # 805: perezoso, ver _pct_quote
     if not isinstance(url, str) or any(c.isspace() for c in url.strip()):
         return False
     u = url.strip()
@@ -5102,7 +5160,7 @@ def connect(path, allow_create=False, read_only=False,
         # tocar su journal (624). Si readonly no puede por WAL
         # sin -shm, se valida en la conexion RW antes del WAL.
         if path != ":memory:" and exists and not empty:
-            uri = "file:" + urllib.parse.quote(
+            uri = "file:" + _pct_quote(
                 os.path.abspath(path)) + "?mode=ro"
             try:
                 vdb = sqlite3.connect(uri, uri=True, timeout=5,
@@ -5118,7 +5176,7 @@ def connect(path, allow_create=False, read_only=False,
                         and "readonly" not in str(e).lower():
                     raise
         if read_only and path != ":memory:":
-            uri = "file:" + urllib.parse.quote(
+            uri = "file:" + _pct_quote(
                 os.path.abspath(path)) + "?mode=ro"
             db = sqlite3.connect(uri, uri=True, timeout=5,
                                  isolation_level=None, factory=BoardConn)
@@ -5759,7 +5817,7 @@ def _independence_scope(a, b):
     espacios/unicode en el nombre."""
     pair = sorted((norm_agent(a), norm_agent(b)))
     return "independence:" + ":".join(
-        urllib.parse.quote(p, safe="") for p in pair)
+        _pct_quote(p, safe="") for p in pair)
 
 
 def _parse_independence_scope(scope):
@@ -5773,7 +5831,7 @@ def _parse_independence_scope(scope):
     if len(parts) != 2 or not all(parts):
         return None
     try:
-        pair = tuple(urllib.parse.unquote(p) for p in parts)
+        pair = tuple(_pct_unquote(p) for p in parts)
     except ValueError:
         return None
     if pair[0] == pair[1] or list(pair) != sorted(pair) or any(
@@ -13763,6 +13821,124 @@ def _memory_tail(path, cap_chars=4000):
     return data.decode("utf-8", "replace")[-cap_chars:], None
 
 
+def _context_sin_subs_branches(agent, rid, since, task_id, order):
+    """803: ramas de candidatos de context sin topics/files, cada
+    una seek por indice y en orden de seq (merge con parada al
+    21 relevante en _context_relevant_sin_subs). Superconjunto
+    exacto de las clausulas del prefiltro general cuando no hay
+    suscripciones: entregado, destinatario explicito, broadcast
+    decision/interface-change sin topics/files, o de la tarea.
+    El chequeo Python posterior decide igual que en la via
+    general (explicitos ajenos/no-lista fuera aunque entregado)."""
+    def _vacio(col):
+        return ("NOT EXISTS(SELECT 1 FROM json_each("
+                "CASE WHEN json_valid(" + col + ")"
+                " AND json_type(" + col + ")='array' THEN " + col
+                + " ELSE '[]' END) je WHERE je.type='text'"
+                " AND trim(je.value)<>'')")
+    branches = [
+        ("SELECT event_seq FROM deliveries WHERE recipient=?"
+         " AND event_seq>? ORDER BY event_seq " + order,
+         (agent, since)),
+        ("SELECT seq FROM events WHERE run_id=? AND seq>?"
+         " AND instr(meta,'\"recipients\"')>0 AND json_valid(meta)"
+         " AND json_type(meta,'$._board.recipients')='array'"
+         " AND EXISTS(SELECT 1 FROM json_each("
+         "  json_extract(meta,'$._board.recipients')) je"
+         "  WHERE je.value=?) ORDER BY seq " + order,
+         (rid, since, agent)),
+    ]
+    for tipo in ("decision", "interface-change"):
+        branches.append((
+            "SELECT seq FROM events WHERE run_id=? AND type=?"
+            " AND seq>? AND " + _vacio("topics")
+            + " AND " + _vacio("files") + " ORDER BY seq " + order,
+            (rid, tipo, since)))
+    if task_id:
+        branches.append((
+            "SELECT seq FROM events WHERE task_id=? AND seq>?"
+            " ORDER BY seq " + order, (task_id, since)))
+    return branches
+
+
+def _context_relevant_sin_subs(db, agent, rid, since, ns_key,
+                               task_id, order):
+    """803: relevantes de context sin suscripciones sin escanear
+    el run. Merge de las ramas indexadas en orden de seq, dedup
+    entre ramas y parada al 21 relevante (20 + truncated), con
+    los mismos filtros base (run/seq/status/namespace crudo y
+    normalizado/superado vigente) y el mismo chequeo Python de
+    explicitos que la via general con topics/files vacios:
+    match_any y el overlap de files son falsos sin subs."""
+    if rid is None:
+        return [], False
+    cursors = [db.execute(sql, params) for sql, params in
+               _context_sin_subs_branches(agent, rid, since,
+                                          task_id, order)]
+    try:
+        heads = []
+        for cur in cursors:
+            row = cur.fetchone()
+            heads.append(row[0] if row else None)
+        relevant, truncated = [], False
+        while True:
+            cand = [h for h in heads if h is not None]
+            if not cand:
+                break
+            seq = max(cand) if order == "DESC" else min(cand)
+            for i, cur in enumerate(cursors):
+                if heads[i] == seq:
+                    row = cur.fetchone()
+                    heads[i] = row[0] if row else None
+            e = db.execute(
+                "SELECT seq,namespace,meta,topics,files,task_id,"
+                "type,status,run_id,"
+                " EXISTS(SELECT 1 FROM deliveries d"
+                "  WHERE d.event_seq=events.seq AND d.recipient=?)"
+                "  AS delivered,"
+                " NOT EXISTS(SELECT 1 FROM events s"
+                "  WHERE s.supersedes=events.seq"
+                "  AND s.status<>'rejected'"
+                "  AND (s.run_id=? OR s.run_id IS NULL)) AS vigente"
+                " FROM events WHERE seq=?",
+                (agent, rid, seq)).fetchone()
+            if e is None or e["run_id"] != rid \
+                    or e["status"] == "rejected":
+                continue
+            if e["namespace"] not in (None, "", ns_key):
+                continue
+            e_ns = norm_topic(e["namespace"] or "")
+            if ns_key:
+                if e_ns not in ("", ns_key):
+                    continue
+            elif e_ns:
+                continue
+            routing = meta_of(e).get("_board")
+            explicit = routing.get("recipients") \
+                if isinstance(routing, dict) else None
+            if explicit is not None:
+                if not isinstance(explicit, list):
+                    continue  # fail-closed, igual que via general
+                if agent not in explicit and not e["delivered"]:
+                    continue
+            elif not e["delivered"] and not (
+                    (task_id and e["task_id"] == task_id)
+                    or (e["type"] in {"decision", "interface-change"}
+                        and not jlist(e["topics"])
+                        and not jlist(e["files"]))):
+                continue
+            if not e["vigente"]:
+                continue
+            if len(relevant) >= 20:
+                truncated = True
+                break
+            relevant.append(seq)
+        return relevant, truncated
+    finally:
+        for cur in cursors:
+            cur.close()
+
+
 def cmd_context(db, a):
     """Contexto sin fugas y acotado: sin board_state completo (solo
     run/version/reservas propias), eventos filtrados en SQL por
@@ -13872,7 +14048,19 @@ def cmd_context(db, a):
          f" ORDER BY e.seq {order}")
     qparams = [agent, rid, since, ns_key, rid, *params]
     relevant, truncated = [], False
-    for e in db.execute(q, qparams):
+    if not topics and not files:
+        # 803: sin subs, ramas indexadas con merge y parada
+        # temprana en vez del escaneo O(run) de arriba (la query
+        # general se sigue construyendo, es solo texto; con subs
+        # manda ella porque el LIKE de topics/files no tiene
+        # indice y el prefiltro ya acota por parada temprana).
+        relevant, truncated = _context_relevant_sin_subs(
+            db, agent, rid, since, ns_key,
+            task["id"] if task else None, order)
+        rows = ()
+    else:
+        rows = db.execute(q, qparams)
+    for e in rows:
         e_ns = norm_topic(e["namespace"] or "")
         if ns_key:
             if e_ns not in ("", ns_key):
@@ -16256,7 +16444,7 @@ def _classify_restore_target(install):
     if info["fingerprint"][2] == 0:
         info["kind"] = "empty"
         return info
-    uri = "file:" + urllib.parse.quote(os.path.abspath(install)) \
+    uri = "file:" + _pct_quote(os.path.abspath(install)) \
         + "?mode=ro"
     try:
         vdb = sqlite3.connect(uri, uri=True, timeout=5,
@@ -16362,7 +16550,7 @@ def cmd_restore(db, a):
     tmp = install + ".restore-" + secrets.token_hex(4)
     try:
         # --- Validar el backup en tmp; destino aun no se toca. ---
-        uri = "file:" + urllib.parse.quote(os.path.abspath(src)) \
+        uri = "file:" + _pct_quote(os.path.abspath(src)) \
             + "?mode=ro"
         try:
             sdb = sqlite3.connect(uri, uri=True)

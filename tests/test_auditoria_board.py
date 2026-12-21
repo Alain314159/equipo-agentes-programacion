@@ -1422,12 +1422,17 @@ class Ronda2BoardTest(H):
         self.ok("backup", backup)
         import shutil
         for nombre, ddl in (("sin-verdicts", "DROP TABLE verdicts"),
+                            # 803: el indice de explicitos referencia
+                            # meta y SQLite no deja soltar la columna
+                            # con el; se suelta antes para simular la
+                            # pizarra incompleta anterior al indice.
                             ("sin-meta",
+                             "DROP INDEX idx_events_recipients_run;"
                              "ALTER TABLE events DROP COLUMN meta")):
             copia = os.path.join(self.dir, nombre + ".db")
             shutil.copyfile(backup, copia)
             con = sqlite3.connect(copia)
-            con.execute(ddl); con.commit(); con.close()
+            con.executescript(ddl); con.commit(); con.close()
             text, code = board.run_argv(["--db", copia, "integrity"])
             self.assertNotEqual(code, 0, nombre + text)
             self.bad("restore", copia, "--yes")

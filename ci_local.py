@@ -56,6 +56,8 @@ PESOS = {
     "test_escaner_bloque_comun.py": 4,
     "test_fix2_d06_pr.py": 4,
     "test_fix4_f08.py": 4,
+    # r3 804: sintetica 60k (build ~10 s CPU medido).
+    "test_residual_r3.py": 10,
 }
 # Pesos CPU de hijos (perfil R4 v08, 801) solo para el
 # presupuesto anti-deriva: la CPU suma subprocesos y no es el
@@ -71,6 +73,7 @@ PESOS_CPU = {
     "test_board.py": 6,
     "test_fix2_d06_pr.py": 6,
     "test_fix4_f08.py": 4,
+    "test_residual_r3.py": 11,
 }
 
 

@@ -73,12 +73,10 @@ PATTERNS = {
     ".cpp": [GENERIC_TYPE, r"^[\w:*&<>\s]+\b([^\W\d]\w*)::([^\W\d]\w*)\s*\("],
     ".sh": [r"^([^\W\d]\w*)\s*\(\)\s*\{"],
 }
-PATTERNS[".tsx"] = PATTERNS[".ts"]
-PATTERNS[".jsx"] = PATTERNS[".js"]
-PATTERNS[".mjs"] = PATTERNS[".js"]
-PATTERNS[".h"] = PATTERNS[".c"]
-PATTERNS[".hpp"] = PATTERNS[".cpp"]
-PATTERNS[".cc"] = PATTERNS[".cpp"]
+for _alias, _base in ((".tsx", ".ts"), (".jsx", ".js"), (".mjs", ".js"),
+                      (".h", ".c"), (".hpp", ".cpp"), (".cc", ".cpp")):
+    PATTERNS[_alias] = PATTERNS[_base]
+del _alias, _base
 COMPILED = {ext: [re.compile(p, re.M) for p in pats] for ext, pats in PATTERNS.items()}
 # Misma definicion Unicode que los simbolos y desde 2 chars
 # totales: "Io"/"ñandu" extraibles deben ser referenciables.
@@ -90,7 +88,6 @@ STOP = {"get", "set", "add", "remove", "value", "name", "type", "data",
         "for", "to", "in", "is", "as", "if", "else", "when", "return",
         "class", "fun", "val", "var", "def", "function", "new", "this"}
 _HASH_EXTS = {".py", ".rb", ".sh"}
-_PHP_EXTS = {".php"}
 
 
 _SINGLE_STRING_EXTS = {".py", ".rb", ".sh", ".js", ".ts", ".tsx",
@@ -157,7 +154,7 @@ def strip_comments(text, ext=None):
     find. Un bloque sin cerrar se descarta hasta EOF."""
     ext = (ext or "").lower()
     family = ("hash" if ext in _HASH_EXTS else
-              "all" if ext in _PHP_EXTS or not ext else "c")
+              "all" if ext == ".php" or not ext else "c")
     rx = _TOKEN_RES[family]
     out = []
     pos = 0
@@ -370,6 +367,13 @@ def collect(root, include_tests=False, max_files=MAX_FILES,
     return files
 
 
+def _anota_truncado(stats, reasons):
+    if stats is not None and reasons:
+        stats["truncated"] = True
+        stats["truncation_reasons"] = sorted(
+            set(stats.get("truncation_reasons", [])) | reasons)
+
+
 def pagerank(files, damping=0.85, iterations=50, deadline=None,
              stats=None):
     """Arista A->B si A usa simbolos definidos en B. Devuelve {ruta: score}.
@@ -412,10 +416,7 @@ def pagerank(files, damping=0.85, iterations=50, deadline=None,
                 edges[rel][dest] = edges[rel].get(dest, 0) + w
     n = len(files)
     if not n:
-        if stats is not None and pr_reasons:
-            stats["truncated"] = True
-            stats["truncation_reasons"] = sorted(
-                set(stats.get("truncation_reasons", [])) | pr_reasons)
+        _anota_truncado(stats, pr_reasons)
         return {}
     totals = {src: sum(dests.values()) for src, dests in edges.items()}
     rank = {rel: 1.0 / n for rel in files}
@@ -438,10 +439,7 @@ def pagerank(files, damping=0.85, iterations=50, deadline=None,
         rank = new
         if delta < 1e-9:
             break
-    if stats is not None and pr_reasons:
-        stats["truncated"] = True
-        stats["truncation_reasons"] = sorted(
-            set(stats.get("truncation_reasons", [])) | pr_reasons)
+    _anota_truncado(stats, pr_reasons)
     return rank
 
 _UNSAFE = re.compile(r"[\x00-\x1f\x7f-\x9f`]")
@@ -491,11 +489,8 @@ def render(root, files, rank, budget, truncated=False):
         used += len(line)
         shown += 1
     omitted = sum(1 for r in ordered if files[r][0]) - shown
-    tails = []
-    if omitted > 0:
-        tails.append(f"({omitted} archivos mas omitidos por presupuesto)\n")
-    if tail:
-        tails.append(tail)
+    tails = ([f"({omitted} archivos mas omitidos por presupuesto)\n"]
+             if omitted > 0 else []) + ([tail] if tail else [])
     for t_ in tails:
         if used + len(t_) <= budget:
             lines.append(t_)

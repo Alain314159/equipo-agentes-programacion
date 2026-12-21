@@ -112,7 +112,7 @@ class EscanerResidualTest(unittest.TestCase):
         for texto in (f"api key: {S}",
                       '{"type":"apiKey","name":"X-API-Key",'
                       f'"in":"header","value":"{S}"}}',
-                      f'password: "revocada por seguridad"'):
+                      'password: "revocada por seguridad"'):
             self.assertTrue(bloquea(texto), texto[:70])
 
 

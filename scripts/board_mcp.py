@@ -499,6 +499,55 @@ TOOLS = [
                                         nonempty=True),
          "force": _BOOL},
          ["task"])},
+    {"name": "board_dispatch_plan",
+     "description": "Push por clases (kind:perfil): cuantas tareas "
+                    "ready hay por clase y cuantos agentes spawnear "
+                    "(ceil ready/tareas_por_agente acotado por zonas "
+                    "disjuntas, menos vivos en la clase). Solo lectura.",
+     "inputSchema": _schema({
+         "clase": _CSV,
+         "tareas_por_agente": {"type": "integer", "minimum": 1,
+                               "maximum": 20},
+         "max_agentes": {"type": "integer", "minimum": 0,
+                         "maximum": 500}})},
+    {"name": "board_claim_next",
+     "description": "Pull dentro de la clase: reclama la siguiente "
+                    "tarea ready de la clase y reserva su zona en la "
+                    "misma transaccion; task:null si no hay (bucle "
+                    "del brief hasta max_tareas, defecto 3). Review: "
+                    "el autor excluido nunca la reclama.",
+     "inputSchema": _schema({
+         "agent": _REQ_STR, "clase": _NONEMPTY, "kind": _NONEMPTY,
+         "perfil": _NONEMPTY,
+         "max_tareas": {"type": "integer", "minimum": 0,
+                        "maximum": 20},
+         "ttl_min": {"type": "number", "minimum": MIN_TTL_MIN,
+                     "maximum": MAX_TTL_MIN},
+         "robar": _BOOL, "paralelo": _BOOL},
+        ["agent"])},
+    {"name": "board_dispatch_intent",
+     "description": "Outbox de despacho: registra la intencion de "
+                    "spawn (agente, clase/tarea, entregable, "
+                    "deadline) ANTES de spawnear, firmada por el "
+                    "lider (by/by_token).",
+     "inputSchema": _schema({
+         "agent": _REQ_STR, "by": _NONEMPTY, "by_token": _NONEMPTY,
+         "clase": _NONEMPTY, "task": _NONEMPTY,
+         "entregable": _NONEMPTY, "zona": _CSV,
+         "brief_hash": _NONEMPTY,
+         "deadline_min": {"type": "number", "minimum": 1,
+                          "maximum": 1440}},
+        ["agent"])},
+    {"name": "board_recover",
+     "description": "Recuperacion tras muerte del coordinador, "
+                    "solo dry_run: cruza pizarra con entregables en "
+                    "disco y propone acciones sin mutar (spawn-"
+                    "unknown, entregable completo/parcial, lease "
+                    "caducado, cuarentena por intentos).",
+     "inputSchema": _schema({
+         "dry_run": {"type": "boolean", "const": True},
+         "entregables_dir": _NONEMPTY, "ahora": _NONEMPTY},
+        ["dry_run"])},
     {"name": "board_report",
      "description": "Informe del run: tiempos, tokens/coste por "
                     "proveedor, coordinacion, precision de auditoria, "
@@ -557,6 +606,7 @@ TOKEN_TOOLS = {"board_agent", "board_agent_status", "board_publish",
                "board_answer", "board_heartbeat", "board_context",
                "board_cost", "board_close", "board_task",
                "board_reclaim", "board_remember",
+               "board_claim_next", "board_dispatch_intent",
                # 608/612: init --force-new y wait tambien exigen
                # la credencial del lider/agente si tiene hash
                "board_init", "board_wait",
@@ -609,9 +659,14 @@ _TOOL_TITLES = {
     "board_backup": "Copia de la pizarra",
     "board_restore": "Restaurar pizarra",
     "board_integrity": "Integridad", "board_close": "Cerrar run",
+    "board_dispatch_plan": "Plan de despacho",
+    "board_claim_next": "Reclamar siguiente de la clase",
+    "board_dispatch_intent": "Intencion de despacho",
+    "board_recover": "Recuperacion (dry-run)",
 }
 _READ_ONLY_TOOLS = {"board_snapshot", "board_next_actions",
-                    "board_report", "board_integrity"}
+                    "board_report", "board_integrity",
+                    "board_dispatch_plan", "board_recover"}
 _DESTRUCTIVE_TOOLS = {"board_init", "board_close", "board_backup",
                       "board_restore"}
 _IDEMPOTENT_TOOLS = _READ_ONLY_TOOLS | {"board_ack", "board_ack_all",
@@ -1199,7 +1254,7 @@ def call_tool(db, name, args, inflight=None):
         _cred("agent_token", "ENJAMBRE_AGENT_TOKEN")
     if t in ("board_agent", "board_agent_status", "board_cost",
              "board_release", "board_backup", "board_restore",
-             "board_claim"):
+             "board_claim", "board_dispatch_intent"):
         _cred("by_token", "ENJAMBRE_BY_TOKEN")
     if t in ("board_task", "board_claim", "board_task_status",
              "board_release", "board_cost"):
@@ -1474,6 +1529,65 @@ def call_tool(db, name, args, inflight=None):
         if _opt_bool(t, args, "force"):
             argv.append("--force")
         _pos(argv, _req_str(t, args, "task"))
+    elif t == "board_dispatch_plan":
+        _check_args(t, args, ("clase", "tareas_por_agente",
+                              "max_agentes"))
+        argv = ["dispatch-plan"]
+        _add(argv, "--clase", _opt_csv(t, args, "clase"))
+        _add(argv, "--tareas-por-agente",
+             _opt_int(t, args, "tareas_por_agente", 1, 20))
+        _add(argv, "--max-agentes",
+             _opt_int(t, args, "max_agentes", 0, 500))
+    elif t == "board_claim_next":
+        _check_args(t, args, ("agent", "clase", "kind", "perfil",
+                              "max_tareas", "ttl_min", "robar",
+                              "paralelo"))
+        argv = ["claim-next"]
+        _add(argv, "--clase", _opt_str(t, args, "clase",
+                                       nonempty=True))
+        _add(argv, "--kind", _opt_str(t, args, "kind",
+                                      nonempty=True))
+        _add(argv, "--perfil", _opt_str(t, args, "perfil",
+                                        nonempty=True))
+        _add(argv, "--max-tareas",
+             _opt_int(t, args, "max_tareas", 0, 20))
+        _add(argv, "--ttl-min", _opt_number(
+            t, args, "ttl_min", MIN_TTL_MIN, MAX_TTL_MIN))
+        if _opt_bool(t, args, "robar"):
+            argv.append("--robar")
+        if _opt_bool(t, args, "paralelo"):
+            argv.append("--paralelo")
+        _pos(argv, _req_str(t, args, "agent"))
+    elif t == "board_dispatch_intent":
+        _check_args(t, args, ("agent", "by", "by_token", "clase",
+                              "task", "entregable", "zona",
+                              "brief_hash", "deadline_min"))
+        argv = ["dispatch-intent"]
+        _add(argv, "--by", _opt_str(t, args, "by", nonempty=True))
+        _add(argv, "--clase", _opt_str(t, args, "clase",
+                                       nonempty=True))
+        _add(argv, "--task", _opt_str(t, args, "task",
+                                      nonempty=True))
+        _add(argv, "--entregable",
+             _opt_str(t, args, "entregable", nonempty=True))
+        _add(argv, "--zona", _opt_csv(t, args, "zona"))
+        _add(argv, "--brief-hash",
+             _opt_str(t, args, "brief_hash", nonempty=True))
+        _add(argv, "--deadline-min", _opt_number(
+            t, args, "deadline_min", 1, 1440))
+        _pos(argv, _req_str(t, args, "agent"))
+    elif t == "board_recover":
+        _check_args(t, args, ("dry_run", "entregables_dir",
+                              "ahora"))
+        if not _opt_bool(t, args, "dry_run"):
+            raise InvalidParams(
+                f"{t}: 'dry_run' debe ser true (recover no muta)",
+                {"tool": t, "argument": "dry_run"})
+        argv = ["recover", "--dry-run"]
+        _add(argv, "--entregables-dir",
+             _opt_str(t, args, "entregables_dir", nonempty=True))
+        _add(argv, "--ahora", _opt_str(t, args, "ahora",
+                                       nonempty=True))
     elif t == "board_report":
         _check_args(t, args, ())
         argv = ["report"]

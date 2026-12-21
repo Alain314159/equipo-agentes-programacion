@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """fix4-f13: kit de reproduccion congelado, verificador ciego.
 
-Leccion Capy 1: el verificador es de otra familia y solo ve la
-prueba (codigo/entrada/comando/esperado) junto a su control, nunca
-las notas ni el razonamiento del buscador. La puerta rechaza kit
+Leccion Capy 1: el verificador (otro agente Muse ciego desde
+g10, Gemini retirado) solo ve la prueba
+(codigo/entrada/comando/esperado) junto a su control, nunca las
+notas ni el razonamiento del buscador. La puerta rechaza kit
 contaminado aunque se recalcule el hash.
 """
 import copy
@@ -219,14 +220,16 @@ class CongelacionYPuertaTest(unittest.TestCase):
             kit_ciego._ESCANER = original
 
 
-class OtraFamiliaTest(unittest.TestCase):
-    def test_familia_contraria(self):
-        self.assertEqual(kit_ciego.familia_verificadora("claude"),
-                         "gemini")
-        self.assertEqual(kit_ciego.familia_verificadora("Muse"),
-                         "gemini")
-        self.assertEqual(kit_ciego.familia_verificadora("Gemini"),
-                         "claude")
+class VerificadorClaudeTest(unittest.TestCase):
+    def test_verificador_siempre_claude(self):
+        # g10: nada despacha a Gemini; verifica un agente Muse
+        # ciego sea quien sea el buscador ("gemini" solo vale
+        # como registro historico de un run viejo).
+        for buscador in ("claude", "Muse", "anthropic",
+                         "Gemini", "google"):
+            self.assertEqual(
+                kit_ciego.familia_verificadora(buscador),
+                "claude", buscador)
         with self.assertRaises(ValueError):
             kit_ciego.familia_verificadora("desconocida")
 

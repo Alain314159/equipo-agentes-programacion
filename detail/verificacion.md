@@ -8,13 +8,13 @@
   fail-fast; lint fuera del camino critico o acotado al diff.
 - Caducidad: versiones, modelos y backtests de este detail son
   foto de 2026-12-17/20; re-comprobar antes de usarlos (Robolectric/
-  SDK, Gemini 3 Flash Preview y el backtest pueden haber cambiado).
+  SDK y el backtest pueden haber cambiado).
 - Robolectric 4.18.1 en rama verify del fork, SDK fijado 36: UI Android
   sin emulador ni telefono. Roborazzi para screenshots (estable sobre
   Robolectric, AGP 9); Paparazzi descartado (solo alpha). No anadir
   dependencias a PR upstream solo para verificar.
 - **Privacidad y `--public`**: `--public` es una atestacion del llamador
-  de que el codigo puede salir a servicios externos (Google/Z.ai), no un
+  de que el codigo puede salir a servicios externos (Z.ai), no un
   interruptor de conveniencia, y donde se puede comprobar no basta sola:
   las herramientas verifican la visibilidad de los remotos con `gh`
   antes de enviar (detalle por herramienta abajo). Solo se pasa si el
@@ -22,31 +22,35 @@
   codigo; ante la duda, no se pasa y se usa revision propia. Nunca
   salen credenciales, datos personales ni codigo privado, aunque el
   diff los toque de pasada: si el paquete los incluye, se para y se
-  avisa. La misma regla aplica a Gemini y a cualquier revisor externo,
+  avisa. La misma regla aplica a GLM y a cualquier revisor externo,
   con o sin flag.
 - Revision pre-PR gratuita (replica de Greptile, cuya CLI local es de
   pago: el plan gratis no la incluye): `scripts/pr_review.py --repo R
   --base REF --head REF --public`. Paquete determinista (diff + unidad
-  envolvente + llamadores a 1 salto + checklist de bordes), dos
-  revisores gratuitos independientes (Gemini + GLM) con hallazgos JSON
-  falsables, deduplicacion y refutacion cruzada; exit 2 si quedan
-  P1/P2 confirmados/inciertos, exit 3 degradado (nunca "limpio").
-  `verde=true` exige 2 revisores independientes distintos, refutacion
-  independiente completa, revision limpia y parseable y CI verde
-  verificable (`--ci-evidence`); un solo revisor o `--no-refute` nunca
-  dan verde. SOLO repos publicos (el codigo sale a Google/Z.ai):
+  envolvente + llamadores a 1 salto + checklist de bordes) y un
+  revisor externo gratuito (GLM) con hallazgos JSON falsables y
+  deduplicacion; exit 2 si quedan P1/P2, exit 3 degradado (nunca
+  "limpio"). Orden 2026-12-20: Gemini retirado, todo lo demas lo
+  hace Muse; `--reviewers gemini` se rechaza antes de construir el
+  paquete o llamar a ningun modelo. `verde=true` exige 2 revisores
+  independientes distintos, refutacion independiente completa,
+  revision limpia y parseable y CI verde verificable
+  (`--ci-evidence`); un solo revisor o `--no-refute` nunca dan
+  verde, asi que con GLM solo este script ya no da verde: es red
+  de hallazgos y la segunda mirada independiente la pone un agente
+  Muse ciego/fresco (puede consumir el paquete con `--dry-run`).
+  SOLO repos publicos (el codigo sale a Z.ai):
   exige `--public` y verifica con `gh` todos los remotos GitHub y que
   el commit head consta publicado en un remoto publico; privado
   bloquea siempre, no verificable con `gh` bloquea salvo
   `--allow-unverified` explicito (que nunca autoriza un privado ni un
   head sin publicar), y sin remoto GitHub o sin `gh` manda la
   atestacion y la salida lo dice sin fingir verificado. Privado =
-  revision Muse/Gemini prohibida, solo revisor independiente propio. Ningun PR nuevo sin pasar este
-  pipeline y corregir/refutar sus P1/P2 (orden de Alain 2026-12-17).
-  Residuales: inyeccion en pixeles de imagen sin OCR no se detecta
-  (solo texto incrustado; lo cubre `--public`); `--out` existente
+  revision externa prohibida, solo revisor independiente propio.
+  Ningun PR nuevo sin pasar este pipeline y corregir/refutar sus
+  P1/P2 (orden de Alain 2026-12-17). Residuales: `--out` existente
   sin `--force` falla temprano, antes de llamar a modelos, en
-  `gemini_worker.py` y `pr_review.py`. Escaner (`_escaner.py`):
+  `pr_review.py`. Escaner (`_escaner.py`, fuente unica):
   mnemonic sin wordlist BIP39 embebida (forma + paradas; lista de
   vocabulario de 12 minusculas sin paradas puede bloquear) y TOTP
   base32 pelado exige digito y >=8 distintos (sin digitos ni
@@ -56,12 +60,12 @@
   Leccion 2026-12-17: Greptile cazo P1 que la revision propia no vio
   (recreacion de actividad, landscape sin scroll, shuffle que saltaba
   el filtro, fuente grande); ese checklist vive en pr_review.py.
-  Backtest ciego 2026-12-17 (PR #355-361, 11 hallazgos Greptile):
+- Backtest ciego 2026-12-17 (PR #355-361, 11 hallazgos Greptile,
+  foto historica con el revisor externo de entonces, hoy retirado):
   5/11 por corrida, union de dos corridas 6/11, falsos positivos
-  por encima de 3; GLM gratuito caido (429/timeout en las 7) y
-  Gemini 3 Flash Preview con cuota RPM/TPM que degrada a modelo
-  debil (exit 3, nunca "limpio"). NO cumple aun >=8/11: es red
-  adicional, no sustituye revision independiente ni Greptile en PR.
+  por encima de 3; GLM gratuito caido (429/timeout en las 7).
+  NO cumple >=8/11: es red adicional, no sustituye revision
+  independiente Muse ni Greptile en PR.
 - **Verificador Muse ciego (Capy 1)**: un finding con repro
   declarada lo verifica otro agente Muse sin notas del buscador
   (nada despacha a Gemini; limitacion: misma familia, la
@@ -94,8 +98,9 @@
 - Property-based solo donde hay ley enunciable; mutation acotado a diff
   o nocturno, nunca por commit; cobertura como puerta global nunca.
 - Imports nuevos contrastados con patrones del repo antes de CI.
-- Fallo de CI se clasifica antes de reintentar (Gemini ci-classify);
-  un frente rojo no para a los demas.
+- Fallo de CI se clasifica antes de reintentar (agente Muse
+  clasifica el log contra el diff); un frente rojo no para a los
+  demas.
 - Tecnologias del nucleo: SQLite/Python/socket unix/worktrees/GitHub
   Actions/ripgrep; cambiar solo con agentes en varias maquinas.
 - LangGraph/CrewAI y similares: **robar patrones, no adoptar**. Valen

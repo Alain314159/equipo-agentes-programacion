@@ -21,6 +21,8 @@ import pr_review as pr
 
 
 def finding(**kw):
+    # sources=["gemini"]: autor historico de un run viejo; GLM
+    # puede refutarlo, pero gemini ya no despacha (g10).
     base = {"file": "A.kt", "line": 10, "severity": "P1",
             "title": "export lost on recreation",
             "scenario": "picker open rotation loses pending export",
@@ -110,7 +112,7 @@ class Refutacion137Test(unittest.TestCase):
 
         with mock.patch.object(pr, "call_model", side_effect=fake):
             info = pr.refute(findings, "## Unidades envolventes (codigo en head, con numeros)\n## A.kt\n9: guarda\n10: acusado\n", 10)
-        self.assertEqual(calls, [pr.GLM])  # gemini (autor) no se llama
+        self.assertEqual(calls, [pr.GLM])  # solo GLM refuta
         self.assertEqual(findings[0]["verdict"], "uncertain")
         self.assertTrue(info["glm"]["degradado"])
         self.assertFalse(info["glm"]["parse_ok"])
@@ -141,7 +143,7 @@ class Refutacion137Test(unittest.TestCase):
 
     def test_ambos_autores_o_no_seleccionado_no_llama(self):
         for sources, reviewers in ((["gemini", "glm"], None),
-                                   (["gemini"], ["gemini"])):
+                                   (["glm"], ["glm"])):
             findings = [finding(sources=sources)]
             with mock.patch.object(pr, "call_model") as call:
                 info = pr.refute(findings, "pkg", 10,
@@ -150,6 +152,12 @@ class Refutacion137Test(unittest.TestCase):
             self.assertEqual(findings[0]["verdict"], "uncertain")
             self.assertTrue(
                 info["sin-refutador-independiente"]["degradado"])
+        # g10: gemini como refutador se rechaza, no se ignora.
+        with mock.patch.object(pr, "call_model") as call:
+            with self.assertRaises(ValueError):
+                pr.refute([finding()], "pkg", 10,
+                          reviewers=["gemini"])
+            call.assert_not_called()
 
 
 class Descartados138Test(unittest.TestCase):
@@ -412,7 +420,7 @@ class Verde143Test(unittest.TestCase):
         return ctx.exception.code, json.loads(out.getvalue()), review
 
     def test_un_revisor_o_duplicado_no_verde(self):
-        for reviewers in ("gemini", "gemini,gemini"):
+        for reviewers in ("glm", "glm,glm"):
             code, result, review = self.run_main(
                 ["--reviewers", reviewers])
             self.assertEqual(code, 3, reviewers)
@@ -424,12 +432,17 @@ class Verde143Test(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertFalse(result["verde"])
 
-    def test_dos_revisores_refutacion_y_ci_si_verde(self):
+    def test_solo_glm_nunca_verde_aunque_limpio_y_ci(self):
+        # g10: verde sigue exigiendo 2 revisores independientes;
+        # con GLM como unico externo el script sale degradado
+        # (exit 3) aunque todo salga limpio. La puerta no se
+        # rebaja a un revisor.
         code, result, review = self.run_main([])
-        self.assertEqual(code, 0)
-        self.assertTrue(result["verde"])
-        self.assertTrue(result["refutacion_completa"])
-        self.assertEqual(review.call_count, 2)
+        self.assertEqual(code, 3)
+        self.assertFalse(result["verde"])
+        self.assertTrue(any("2 revisores" in m
+                            for m in result["motivos_no_verde"]))
+        self.assertEqual(review.call_count, 1)
 
 
 class Redaccion198Test(unittest.TestCase):
@@ -547,14 +560,14 @@ class Dedup199Test(unittest.TestCase):
         self.assertEqual(out[0]["verdict"], "rejected")
         self.assertTrue(info["glm"]["parse_ok"])
 
-    def test_main_p1_identico_tres_muestras_rechazado_verde(self):
+    def test_main_p1_repetido_rechazado_dedup(self):
         p1 = finding(
             title="export lost",
             scenario=" ".join(f"palabra{i}" for i in range(300)))
 
         def fake_review(name, script, pkg, files, timeout):
             found = [dict(p1) for _ in range(3)] \
-                if name == "gemini" else []
+                if name == "glm" else []
             return pr.ReviewResult(
                 (name, found, 0.1, None, True, False, 0), 0, {})
 
@@ -586,8 +599,10 @@ class Dedup199Test(unittest.TestCase):
                 pr.main()
         result = json.loads(out.getvalue())
         self.assertEqual(result["tras_dedup"], 1)
-        self.assertEqual(ctx.exception.code, 0)
-        self.assertTrue(result["verde"])
+        # P1 refutado con evidencia, pero un solo revisor
+        # externo (g10): degradado, nunca verde.
+        self.assertEqual(ctx.exception.code, 3)
+        self.assertFalse(result["verde"])
 
 
 class Visibilidad200Test(unittest.TestCase):
@@ -598,13 +613,29 @@ class Visibilidad200Test(unittest.TestCase):
                     "ssh://git@ssh.github.com:443/o/r.git",
                     "git@GitHub.com:o/r.git",
                     "https://WWW.GITHUB.COM/o/r",
-                    "www.github.com/o/r",
+                    "ssh://git@github.com:22/o/r.git",
+                    "git://github.com/o/r",
+                    "https://github.com./o/r",
+                    "git@github.com.:o/r",
                     "git@ssh.github.com:o/r"):
             self.assertEqual(pr.parse_github_remote(url), "o/r", url)
+        # g10: puerta de transportes heredada del worker
+        # retirado, sin rebajarla: ruta desnuda/file/ftp/http no
+        # son el repo que gh verificaria.
         for url in ("https://github.com.evil.com/o/r",
                     "https://www.github.com.evil.com/o/r",
+                    "https://notgithub.com/o/r",
+                    "https://evilgithub.com/o/r",
+                    "https://evil.com/github.com/o/r",
+                    "https://api.github.com/o/r",
                     "https://evilwww.github.com/o/r",
                     "git@notgithub.com:o/r",
+                    "github.com/o/r",
+                    "www.github.com/o/r",
+                    "github.com./o/r",
+                    "file://github.com/o/r",
+                    "ftp://github.com/o/r",
+                    "http://github.com/o/r",
                     "https://github.com@evil.com/o/r"):
             self.assertIsNone(pr.parse_github_remote(url), url)
 
@@ -666,7 +697,7 @@ class Ci201Test(unittest.TestCase):
                 self.assertEqual(ci["estado"], "verde-no-verificable")
 
 class HostsGithubTest(unittest.TestCase):
-    """parse_github_remote propio de cada script (no es del escaner): se queda en cada auditoria."""
+    """parse_github_remote de pr_review (no es del escaner)."""
 
     _MOD = pr
 
@@ -679,7 +710,6 @@ class HostsGithubTest(unittest.TestCase):
                     "https://GITHUB.COM/o/r",
                     "https://github.com./o/r",
                     "git@github.com.:o/r",
-                    "github.com./o/r",
                     "git@ssh.github.com:o/r"):
             self.assertEqual(
                 self._MOD.parse_github_remote(url), "o/r", url)
@@ -690,6 +720,14 @@ class HostsGithubTest(unittest.TestCase):
                     "https://github.com.evil.com/o/r",
                     "https://www.github.com.evil.com/o/r",
                     "git@notgithub.com:o/r",
+                    # g10: ruta desnuda/file/ftp/http no son el
+                    # repo que gh verificaria (puerta heredada
+                    # del worker retirado, sin rebajarla).
+                    "github.com/o/r",
+                    "github.com./o/r",
+                    "file://github.com/o/r",
+                    "ftp://github.com/o/r",
+                    "http://github.com/o/r",
                     "https://github.com@evil.com/o/r"):
             self.assertIsNone(
                 self._MOD.parse_github_remote(url), url)

@@ -11,10 +11,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
-import gemini_worker as gw
 import pr_review as pr
 
 SCRIPTS = os.path.join(os.path.dirname(__file__), "..", "scripts")
@@ -25,7 +23,7 @@ FAKE_PASS = "s3cr3t-" + "value-123456"
 
 class ScanTest(unittest.TestCase):
     def assert_kind(self, text, kind, secret=None):
-        for mod in (gw, pr):
+        for mod in (pr,):
             findings = mod.scan_secrets(text)
             self.assertIn(kind, [f["tipo"] for f in findings],
                           f"{mod.__name__}: {text[:40]!r} -> {findings}")
@@ -82,7 +80,7 @@ class ScanTest(unittest.TestCase):
         ]
         for text in clean:
             with self.subTest(text=text):
-                self.assertEqual(gw.scan_secrets(text), [])
+                self.assertEqual(pr.scan_secrets(text), [])
                 self.assertEqual(pr.scan_secrets(text), [])
 
     def test_line_numbers(self):
@@ -110,57 +108,6 @@ class RedactTest(unittest.TestCase):
         redacted, _ = pr.redact_secrets(text)
         self.assertNotIn("SECRETO", redacted)
         self.assertIn("resto", redacted)
-
-
-class GeminiGateTest(unittest.TestCase):
-    def test_require_public(self):
-        with self.assertRaises(gw.PrivacyBlocked):
-            gw.require_public(False, "review")
-        gw.require_public(True, "review")  # no lanza
-
-    def test_call_gemini_blocks_before_network(self):
-        boom = AssertionError("no debe llamar al conector")
-        with mock.patch.object(gw.subprocess, "run", side_effect=boom):
-            with self.assertRaises(gw.PrivacyBlocked):
-                gw.call_gemini("hola")  # sin --public
-            with self.assertRaises(gw.PrivacyBlocked) as ctx:
-                gw.call_gemini(f"clave {FAKE_SK}", public=True)
-            self.assertNotIn(FAKE_SK, str(ctx.exception))
-
-    def test_public_flag_both_positions(self):
-        p = gw.build_parser()
-        a = p.parse_args(["--public", "ask", "--prompt-file", "x"])
-        self.assertTrue(a.public)
-        a = p.parse_args(["ask", "--prompt-file", "x", "--public"])
-        self.assertTrue(a.public)
-        a = p.parse_args(["ask", "--prompt-file", "x"])
-        self.assertFalse(a.public)
-
-    def run_cli(self, args, prompt_text):
-        with tempfile.NamedTemporaryFile(
-                "w", suffix=".txt", delete=False) as fh:
-            fh.write(prompt_text)
-            path = fh.name
-        try:
-            return subprocess.run(
-                [sys.executable,
-                 os.path.join(SCRIPTS, "gemini_worker.py")]
-                + [x.replace("{P}", path) for x in args],
-                capture_output=True, text=True, timeout=60)
-        finally:
-            os.unlink(path)
-
-    def test_cli_without_public_blocked(self):
-        r = self.run_cli(["ask", "--prompt-file", "{P}"], "hola")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("--public", r.stderr)
-
-    def test_cli_with_public_but_secret_blocked(self):
-        r = self.run_cli(["--public", "ask", "--prompt-file", "{P}"],
-                         f"revisa esto {FAKE_GHP}")
-        self.assertNotEqual(r.returncode, 0)
-        self.assertNotIn(FAKE_GHP, r.stdout + r.stderr)
-        self.assertIn("privacidad", r.stderr)
 
 
 class FakeRunner:
@@ -193,7 +140,7 @@ class VisibilityTest(unittest.TestCase):
     def test_public_verified(self):
         runner = FakeRunner(json.dumps(
             {"visibility": "PUBLIC", "isPrivate": False}))
-        for mod in (pr, gw):
+        for mod in (pr,):
             out = self.verify(mod, runner)
             self.assertEqual(out["estado"], "verificada-publica")
         self.assertEqual(runner.calls[0][:4],
@@ -202,7 +149,7 @@ class VisibilityTest(unittest.TestCase):
     def test_private_blocks_even_with_allow_unverified(self):
         runner = FakeRunner(json.dumps(
             {"visibility": "PRIVATE", "isPrivate": True}))
-        for mod in (pr, gw):
+        for mod in (pr,):
             with self.assertRaises(mod.PrivacyBlocked):
                 self.verify(mod, runner, allow=True)
 

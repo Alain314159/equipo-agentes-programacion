@@ -53,9 +53,8 @@ PESOS = {
     "test_auditoria_mcp.py": 8,
     "test_board_mcp.py": 8,
     "test_board.py": 6,
-    "test_fix_c08_gemini.py": 5,
     "test_escaner_bloque_comun.py": 4,
-    "test_fix2_d06_gemini_pr.py": 4,
+    "test_fix2_d06_pr.py": 4,
     "test_fix4_f08.py": 4,
 }
 # Pesos CPU de hijos (perfil R4 v08, 801) solo para el
@@ -70,8 +69,7 @@ PESOS_CPU = {
     "test_escaner_bloque_comun.py": 7,
     "test_board_restore_serve.py": 6,
     "test_board.py": 6,
-    "test_fix_c08_gemini.py": 6,
-    "test_fix2_d06_gemini_pr.py": 6,
+    "test_fix2_d06_pr.py": 6,
     "test_fix4_f08.py": 4,
 }
 

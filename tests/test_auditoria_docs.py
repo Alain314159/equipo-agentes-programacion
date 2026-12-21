@@ -212,7 +212,7 @@ class SkillCargaProgresivaTest(unittest.TestCase):
             self.assertIn("detail/modo-%s.md" % modo, nucleo)
             with open(detail, encoding="utf-8") as fh:
                 self.assertIn("## Modo ", fh.read())
-        for comun in ("brief", "pizarra", "verificacion", "gemini"):
+        for comun in ("brief", "pizarra", "verificacion"):
             self.assertTrue(os.path.exists(
                 os.path.join(ROOT, "detail", "%s.md" % comun)), comun)
             self.assertIn("detail/%s.md" % comun, nucleo)
@@ -359,7 +359,7 @@ class DocsDivergenciasR3Test(unittest.TestCase):
                           "no-success con trabajo vivo",
                           "task-status done --cost-unknown-reason",
                           "cost_coverage", "coste-cobertura-parcial",
-                          "usagemetadata", "usage=null",
+                          "coste desconocido", "no se inventa",
                           "enjambre_lease_token", "sin_tareas_abiertas",
                           "artefacto pendiente",
                           "integracion_profunda"):
@@ -419,7 +419,7 @@ class DocsDivergenciasR3Test(unittest.TestCase):
             (("detail", "pizarra.md"), "sin_tareas_abiertas"),
             (("detail", "modo-auditar.md"), "0-10"),
             (("README.md",), "cost_coverage"),
-            (("README.md",), "usagemetadata"),
+            (("README.md",), "coste desconocido"),
         )
         for partes, marca in pares:
             self.assertIn(marca, self._doc(*partes), (partes, marca))

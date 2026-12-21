@@ -1,12 +1,13 @@
 """Fuente unica del escaner + corpus.
 
-fix3-e01 (seq 507): el bloque duplicado byte a byte en
-gemini_worker.py y pr_review.py se extrajo a
-scripts/_escaner.py; ambos scripts importan de el (la copia
-suelta sin hermano deja de ser diseno). Este test comprueba
-la identidad de importacion (mismas funciones, mismo modulo)
-y ejecuta el corpus contra la fuente unica y contra ambos
-scripts con el mismo oraculo.
+fix3-e01 (seq 507): el bloque duplicado byte a byte en dos
+scripts se extrajo a scripts/_escaner.py (g10: el worker externo
+se retiro y el escaner se quedo, fuente unica para pr_review,
+board y kit_ciego). Este test comprueba la identidad de
+importacion (mismas funciones, mismo modulo), ejecuta el corpus
+contra la fuente unica y contra pr_review con el mismo oraculo,
+y conserva las formas reales/residuales del escaneo que vivian
+en la auditoria del worker retirado.
 """
 import base64
 import importlib.util
@@ -30,10 +31,13 @@ def _cargar(nombre):
     return modulo
 
 
-GW = _cargar("gemini_worker")
 PR = _cargar("pr_review")
 ESCANER = sys.modules["_escaner"]
-MODULOS = (GW, PR)
+MODULOS = (PR,)
+
+
+def tipos(text):
+    return [f["tipo"] for f in ESCANER.scan_secrets(text)]
 
 BLOQUEADOS = [
     # Nombre entero / frases / tallos pegados / vocabulario
@@ -405,10 +409,190 @@ LEGITIMOS = [
 ]
 
 
+class ScannerFormasRealesTest(unittest.TestCase):
+    """Seq 32: formas reales que antes pasaban con scan_secrets=[]."""
+
+    def test_tokens_de_proveedor(self):
+        casos = [
+            ("x='sk_live_" + "A1" * 20 + "'", "clave-stripe"),
+            ("x='rk_live_" + "B2" * 20 + "'", "clave-stripe"),
+            ("x='whsec_" + "C3" * 20 + "'", "clave-stripe"),
+            ("bot='123456789:AA" + "B" * 33 + "'", "token-telegram"),
+            ("x='SG." + "A" * 22 + "." + "B" * 43 + "'",
+             "clave-sendgrid"),
+            ("x='npm_" + "A" * 36 + "'", "token-npm"),
+            ("x='hf_" + "A" * 34 + "'", "token-huggingface"),
+            ("x='sbp_" + "a" * 40 + "'", "token-supabase"),
+            ("x='sb_secret_" + "b" * 30 + "'", "token-supabase"),
+        ]
+        for texto, tipo in casos:
+            with self.subTest(tipo=tipo):
+                self.assertIn(tipo, tipos(texto))
+
+    def test_password_sin_comillas_solo_letras(self):
+        self.assertIn("secreto-asignado",
+                      tipos("password = correcthorsebatterystaple"))
+        self.assertIn("secreto-asignado",
+                      tipos("DB_PASSWORD=sololetraslargas"))
+        self.assertIn("secreto-asignado",
+                      tipos("password: otraclavesincomillas"))
+
+    def test_referencias_de_codigo_no_bloquean(self):
+        for texto in ('password = os.environ["DB_PASSWORD"]',
+                      "token = get_token()",
+                      "api_key = settings.API_KEY",
+                      "password = miPassword",
+                      "token = getToken",
+                      "password: String",
+                      "tokenizer = 'un valor cualquiera largo'",
+                      "secretary = 'un valor cualquiera largo'"):
+            with self.subTest(texto=texto):
+                self.assertEqual(ESCANER.scan_secrets(texto), [])
+
+    def test_placeholder_solo_valor_completo(self):
+        # Contener "Fake"/"EXAMPLE" como subcadena no exime.
+        self.assertIn("secreto-asignado",
+                      tipos('password = "Fake!RealPass123"'))
+        self.assertIn("secreto-asignado", tipos(
+            'aws_secret_access_key = '
+            '"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"'))
+        self.assertIn("clave-stripe", tipos(
+            "key = 'sk_" "live_51H7exampleFakeNotReal1234567890abcd'"))
+        # Valor completo placeholder si exime.
+        for texto in ('api_key = "example-placeholder-key"',
+                      'secret = "changeme"',
+                      'api_key = "your-api-key-here"',
+                      'token = "${API_TOKEN}"',
+                      'password = "insert-password-here"'):
+            with self.subTest(texto=texto):
+                self.assertEqual(ESCANER.scan_secrets(texto), [])
+
+    def test_secret_key_base_y_hex_generico(self):
+        self.assertIn("secreto-asignado",
+                      tipos('secret_key_base = "' + "a1" * 32 + '"'))
+        self.assertIn("hex-largo",
+                      tipos('signing = "' + "ab12" * 16 + '"'))
+        # SHA de git (40) y checksum etiquetado no bloquean.
+        self.assertEqual(ESCANER.scan_secrets("commit " + "ab12" * 10), [])
+        self.assertEqual(
+            ESCANER.scan_secrets("sha256: " + "ab12" * 16), [])
+
+    def test_pii_sin_palabra_persona(self):
+        self.assertIn("email-sensible", tipos(
+            "contacto: maria.perez@" + "empresa.cu para facturas"))
+        self.assertIn("telefono-sensible",
+                      tipos("llama al +53 6123 4567 manana"))
+        hallazgos = tipos(
+            "Paciente: Juan Perez, nacido 1990-01-01, "
+            "direccion Calle 27 #123")
+        self.assertIn("nombre-sensible", hallazgos)
+        self.assertIn("fecha-nacimiento", hallazgos)
+        self.assertIn("direccion-sensible", hallazgos)
+
+    def test_email_de_rol_y_ejemplo_no_es_pii(self):
+        for texto in ('soporte = "ayuda@empresa.com"',
+                      'contacto = "info@empresa.com"',
+                      'usuario = "ana@example.com"'):
+            with self.subTest(texto=texto):
+                self.assertEqual(ESCANER.scan_secrets(texto), [])
+
+    def test_iban_con_digito_de_control(self):
+        self.assertIn("iban", tipos(
+            "cuenta ES91 2100 0418 4502 0005 1332"))
+        # Mismo IBAN con un digito cambiado: mod-97 invalido.
+        self.assertNotIn("iban", tipos(
+            "cuenta ES91 2100 0418 4502 0005 1333"))
+
+class ScannerResidualSeq175Test(unittest.TestCase):
+    """Seq 175: residuales que seguian con scan_secrets=[]."""
+
+    def test_iban_minusculas_y_mixto(self):
+        iban = "es91" + " 2100 0418 4502 0005 1332"
+        self.assertIn("iban", tipos("cuenta " + iban))
+        self.assertIn("iban", tipos(
+            "cuenta " + iban.replace(" ", "")))          # compacto
+        self.assertIn("iban", tipos(
+            "cuenta " + iban.replace(" ", "-").title()
+            + " para pagar"))                            # guiones+mixto
+        self.assertIn("iban", tipos("cuenta " + iban + " para pagar"))
+        # Mod-97 invalido en minusculas sigue sin bloquear.
+        self.assertNotIn("iban", tipos("cuenta " + iban[:-1] + "3"))
+
+    def test_nombre_y_direccion_sin_etiqueta(self):
+        nombre = "Juan " + "Perez Garcia"
+        direccion = "Calle " + "Mayor 5, 28013 Madrid"
+        self.assertIn("nombre-y-direccion",
+                      tipos(nombre + ", " + direccion))
+        self.assertIn("nombre-y-direccion",
+                      tipos(direccion + ", " + nombre))
+        # Cada parte sola no es PII de una persona.
+        self.assertEqual(ESCANER.scan_secrets(nombre + " vino ayer"), [])
+        self.assertEqual(
+            ESCANER.scan_secrets("la " + direccion.split(",")[0]
+                            + " es peatonal"), [])
+
+    def test_placeholder_con_digitos_o_simbolos_bloquea(self):
+        for texto in ('password = "test' + '123456"',
+                      'password = "changeme' + '123!"',
+                      'password = "example-key' + '-1"',
+                      'password = "111' + '111"'):
+            with self.subTest(texto=texto):
+                self.assertIn("secreto-asignado", tipos(texto))
+        # Placeholder puro y email de rol siguen pasando.
+        for texto in ('password = "your-password-here"',
+                      'api_key = "example-placeholder-key"',
+                      'secret = "changeme"',
+                      'soporte = "ayuda@empresa.com"',
+                      'contacto = "info@empresa.com"'):
+            with self.subTest(texto=texto):
+                self.assertEqual(ESCANER.scan_secrets(texto), [])
+
+    def test_password_corta(self):
+        self.assertIn("secreto-asignado", tipos('password = "a1b2c"'))
+        self.assertIn("secreto-asignado", tipos("password = abc1234"))
+        self.assertIn("secreto-asignado", tipos("password = abc123"))
+        # Tipos anotados y referencias no bloquean con el umbral nuevo.
+        for texto in ("password: string", "password: String",
+                      "token: number", "password = getpass()",
+                      "password = getpass",
+                      "fun login(password: String, token: String) {}"):
+            with self.subTest(texto=texto):
+                self.assertEqual(ESCANER.scan_secrets(texto), [])
+
+    def test_tarjeta_luhn(self):
+        visa = "4111" + " 1111 1111 1111"
+        self.assertIn("tarjeta", tipos("tarjeta " + visa))
+        self.assertIn("tarjeta", tipos(visa.replace(" ", "-")))
+        self.assertIn("tarjeta", tipos(visa.replace(" ", "")))
+        self.assertIn("tarjeta", tipos("3782" + " 822463 10005"))
+        # Luhn invalido, pedido y timestamp no bloquean.
+        self.assertNotIn("tarjeta", tipos(visa[:-1] + "2"))
+        self.assertEqual(ESCANER.scan_secrets("pedido 1234567812345678"),
+                         [])
+        self.assertEqual(ESCANER.scan_secrets("ts 1735689600000"), [])
+
+    def test_dni_nie_letra_de_control(self):
+        self.assertIn("dni", tipos("dni " + "12345678" + "Z"))
+        self.assertIn("dni", tipos("12345678" + "-z"))
+        self.assertIn("dni", tipos("nie " + "X1234567" + "L"))
+        # Letra incorrecta: limite declarado, no bloquea.
+        self.assertNotIn("dni", tipos("12345678" + "A"))
+
+    def test_hex40_solo_con_etiqueta_de_secreto(self):
+        hex40 = "ab12" * 10
+        self.assertIn("hex40-etiquetado", tipos("clave: " + hex40))
+        self.assertIn("hex40-etiquetado",
+                      tipos("token de firma " + hex40))
+        # Sin etiqueta puede ser un SHA de git: limite declarado.
+        self.assertEqual(ESCANER.scan_secrets("commit " + hex40), [])
+        self.assertEqual(ESCANER.scan_secrets(hex40), [])
+        self.assertEqual(ESCANER.scan_secrets("hash " + hex40), [])
+
+
 class IdentidadBloqueTest(unittest.TestCase):
     def test_fuente_unica_importacion(self):
         # Sin bloque duplicado en ningun script...
-        for nombre in ("gemini_worker", "pr_review", "board"):
+        for nombre in ("pr_review", "board", "kit_ciego"):
             texto = (RAIZ / "scripts" / (nombre + ".py")
                      ).read_text()
             self.assertNotIn("ESCANER-COMUN-INICIO", texto)
@@ -452,11 +636,11 @@ class CorpusCruzadoTest(unittest.TestCase):
 class CorpusEspejoTest(unittest.TestCase):
     """Seq 350-353, 455, 579-591 y 642-658: MISMO corpus.
 
-    Antes este corpus vivia duplicado en
-    test_auditoria_gemini.py y test_auditoria_pr_review.py.
+    Antes este corpus vivia duplicado en dos auditorias.
     Los datos viven una sola vez en tests/corpus_secretos.py
     (e08) y se ejecutan aqui contra la fuente unica _escaner.py
-    (e01; el test de identidad de arriba cubre gw/pr). Secretos
+    (e01; el test de identidad de arriba cubre pr_review).
+    Secretos
     falsos por concatenacion; el valor no debe salir ni en
     redact ni en los hallazgos.
     """

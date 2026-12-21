@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Kit de reproduccion congelado para verificador ciego (fix4-f13).
 
-Sin Gemini (orden 2026-12-20): verifica otro agente Muse ciego, sin
-las notas ni el razonamiento de quien lo encontro: solo la prueba.
-Limitacion declarada: es la misma familia de modelos; la
+Sin Gemini (orden 2026-12-20, g10): verifica otro agente Muse
+ciego, sin las notas ni el razonamiento de quien lo encontro: solo
+la prueba. Limitacion declarada: es la misma familia de modelos; la
 independencia viene de la ceguera, el kit congelado y el control
 negativo, no de otra familia. Este modulo construye ese kit.
 `scripts/evidencia.py` lo completa con reproduccion en lab sin red,
@@ -45,19 +45,21 @@ disfrazado dentro de un campo permitido (p. ej. un comentario en el
 codigo que cuente la hipotesis) mas alla de los marcadores
 explicitos. Quien declara la repro no debe pegar notas en el codigo.
 
-Punto de integracion (NO conectado aqui a proposito: gemini_worker,
-pr_review y enjambre son de otros clusters; los conecta el
-integrador):
+Punto de integracion (conectado en enjambre.py kit-ciego):
 
 1. Al cerrar un finding con repro declarada, el orquestador llama
    ``kit = construir_kit(finding)`` y publica su ``kit["sha256"]``
    en la pizarra (meta) junto al veredicto que se pida.
-2. ``prompt_verificador_ciego(kit)`` pasa la puerta y devuelve el
-   texto a enviar SOLO al agente Muse verificador. El prompt lleva
-   el kit y nada del buscador: ni su familia, ni sus notas.
-   (``familia_verificadora``/``prompt_verificador`` quedan como
-   legado de la etapa con familia contraria; el flujo nuevo no
-   despacha a Gemini.)
+2. ``familia_verificadora(familia_buscador)`` valida la familia del
+   buscador y devuelve "claude" siempre (g10: nada despacha a
+   Gemini; "gemini"/"google" solo valen como registro historico de
+   quien encontro el finding en un run viejo; familia desconocida
+   levanta ValueError: no se adivina).
+3. ``prompt_verificador_ciego(kit)`` (flujo nuevo, g04) y
+   ``prompt_verificador(kit, familia_buscador)`` (valida antes la
+   familia) pasan la puerta y devuelven el texto a enviar SOLO al
+   agente Muse verificador ciego. El prompt lleva el kit y nada
+   del buscador: ni su familia, ni sus notas.
 4. El veredicto solo cuenta si el verificador reproduce la prueba
    Y el control se comporta como su esperado; si el control tambien
    "falla", la prueba no discrimina y el finding queda no concluyente.
@@ -124,11 +126,13 @@ _RESPALDO = [
         r"[A-Za-z0-9_\-./+]{12,}")),
 ]
 
+# Familias conocidas del buscador. "gemini"/"google" quedan solo
+# como registro historico (runs viejos); el verificador es siempre
+# un agente Muse ciego (g10, nada despacha a Gemini).
 _FAMILIAS = {
     "claude": "claude", "anthropic": "claude", "muse": "claude",
     "gemini": "gemini", "google": "gemini",
 }
-_CONTRARIA = {"claude": "gemini", "gemini": "claude"}
 
 
 class KitContaminado(ValueError):
@@ -485,20 +489,26 @@ def exigir_kit_limpio(kit, exigir_escaner_existente=False):
     return resultado
 
 
-# --- verificador de otra familia --------------------------------------
+# --- verificador Muse ciego ------------------------------------------
 
 def familia_verificadora(familia_buscador):
-    """La familia contraria; desconocida -> ValueError (no adivinar)."""
+    """Familia del verificador: "claude" siempre (g10).
+
+    Valida que la familia del buscador sea conocida ("gemini" solo
+    como registro historico); desconocida -> ValueError, no se
+    adivina. Nunca devuelve "gemini": nada despacha a Gemini, el
+    verificador es otro agente Muse ciego.
+    """
     familia = _FAMILIAS.get(str(familia_buscador).strip().lower())
     if familia is None:
         raise ValueError(
             f"familia del buscador desconocida: {familia_buscador!r}; "
             "la independencia del verificador no se adivina")
-    return _CONTRARIA[familia]
+    return "claude"
 
 
 def prompt_verificador(kit, familia_buscador):
-    """Texto ciego para el worker de la otra familia.
+    """Texto ciego para el agente Muse verificador.
 
     Pasa la puerta antes de generar nada. No incluye la familia ni
     ningun dato del buscador: solo el kit congelado y la tarea.
@@ -570,7 +580,7 @@ def _leer_json(ruta):
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Kit de reproduccion congelado para verificador "
-                    "ciego de otra familia.")
+                    "Muse ciego.")
     sub = parser.add_subparsers(dest="comando_cli", required=True)
     p_build = sub.add_parser("build", help="finding JSON -> kit JSON")
     p_build.add_argument("--in", dest="entrada", default="-")

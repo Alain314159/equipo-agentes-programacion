@@ -557,6 +557,7 @@ LEGACY_MIGRATABLE_COLUMNS = {
     ("agent_topics", "since_seq"), ("agent_files", "since_seq"),
     ("usage", "idempotency_key"), ("agents", "token_hash"),
     ("tasks", "cost_unknown_reason"),
+    ("run", "cost_unknown_reason"),
 }
 SCHEMA_TABLES = {"run", "agents", "tasks", "events", "deliveries",
                  "reservations", "agent_topics", "agent_files", "agent_seen",
@@ -3182,6 +3183,21 @@ def _norm_dflt(value):
     return v
 
 
+def _sql_code(sql):
+    """CREATE TABLE sin literales, comentarios ni identificadores
+    citados: las palabras clave de la huella (AUTOINCREMENT,
+    DEFERRABLE, COLLATE) solo cuentan como codigo, no dentro de
+    un DEFAULT '...' o un nombre citado (761)."""
+    text = sql or ""
+    text = re.sub(r"--[^\n]*", " ", text)
+    text = re.sub(r"/\*.*?\*/", " ", text, flags=re.DOTALL)
+    text = re.sub(r"'(?:[^']|'')*'", "''", text)
+    text = re.sub(r'"(?:[^"]|"")*"', '""', text)
+    text = re.sub(r"`[^`]*`", "``", text)
+    text = re.sub(r"\[[^\]]*\]", "[]", text)
+    return text
+
+
 def _check_exprs(sql):
     """Expresiones CHECK de un CREATE TABLE, normalizadas."""
     out = []
@@ -3258,7 +3274,7 @@ def _expected_schema():
                 tables[t] = {"cols": cols, "fks": fks, "wr": wr,
                              "checks": set(_check_exprs(sql)),
                              "autoinc": bool(re.search(
-                                 r"\bAUTOINCREMENT\b", sql or "",
+                                 r"\bAUTOINCREMENT\b", _sql_code(sql),
                                  re.IGNORECASE)),
                              "sql": sql}
             indexes = {}
@@ -3372,20 +3388,22 @@ def _schema_problems_uncached(db):
                     f"check:{t}:{expr[:80]}")
         for expr in want["checks"] - got_checks:
             problems["missing_checks"].append(f"check:{t}:{expr[:80]}")
+        code = _sql_code(table_sql.get(t))
         if want["autoinc"] and not re.search(
-                r"\bAUTOINCREMENT\b", table_sql.get(t) or "",
-                re.IGNORECASE):
+                r"\bAUTOINCREMENT\b", code, re.IGNORECASE):
             problems["missing_autoincrement"].append(t)
-        if re.search(r"\bDEFERRABLE\b", table_sql.get(t) or "",
-                     re.IGNORECASE) and not re.search(
-                r"\bNOT\s+DEFERRABLE\b", table_sql.get(t) or "",
-                re.IGNORECASE):
-            # foreign_key_list no muestra DEFERRABLE: sin esto una
-            # FK diferida (huerfanos hasta el COMMIT) era invisible.
+        # 761: DEFERRABLE se juzga por FK, no por tabla: quitar
+        # cada NOT DEFERRABLE y si queda un DEFERRABLE suelto esa
+        # FK es diferida (foreign_key_list no lo muestra y el
+        # huerfano solo fallaria en el COMMIT). La regex de tabla
+        # entera lo enmascaraba si otra FK era NOT DEFERRABLE.
+        if re.search(r"\bDEFERRABLE\b",
+                     re.sub(r"\bNOT\s+DEFERRABLE\b", " ", code,
+                            flags=re.IGNORECASE),
+                     re.IGNORECASE):
             problems["bad_objects"].append(f"fk-deferrable:{t}")
         for m in re.finditer(
-                r"\bCOLLATE\s+[\"\[\'`]?(\w+)",
-                table_sql.get(t) or "", re.IGNORECASE):
+                r"\bCOLLATE\s+(\w+)", code, re.IGNORECASE):
             if m.group(1).upper() != "BINARY":
                 problems["bad_objects"].append(
                     f"collate:{t}:{m.group(1).upper()}")
@@ -3565,7 +3583,8 @@ def _rebuild_tables(db):
     # sqlite_sequence: la copia siembra max(pk); restaurar el
     # maximo historico si era mayor (ids borrados no se reutilizan).
     for t, old_seq in seqs.items():
-        if t not in SCHEMA_TABLES:
+        if t not in SCHEMA_TABLES or not isinstance(old_seq, int) \
+                or old_seq <= 0:
             continue
         row = db.execute("SELECT seq FROM sqlite_sequence"
                          " WHERE name=?", (t,)).fetchone()
@@ -3573,13 +3592,139 @@ def _rebuild_tables(db):
             if old_seq:
                 db.execute("INSERT INTO sqlite_sequence(name,seq)"
                            " VALUES(?,?)", (t, old_seq))
-        elif row[0] < old_seq:
+        elif not isinstance(row[0], int) or row[0] < old_seq:
             db.execute("UPDATE sqlite_sequence SET seq=?"
                        " WHERE name=?", (old_seq, t))
 
 
+def _normalize_legacy_data(db):
+    """765: vocabulario y referencias de pizarras pre-uv3 que la
+    migracion de esquema dejaba con integrity no-ok permanente
+    (backup/restore imposibles tras migrar). Solo corre en la
+    migracion desde uv<SCHEMA_VERSION: una pizarra actual con
+    estos valores es corrupcion y integrity la sigue marcando.
+    - confidence confirmed->verified, supported->suspected.
+    - type blocked->blocker, fix->delivery (meta.legacy_type
+      conserva el tipo original).
+    - finding/claim verified/rejected pre-verdicts: el veredicto
+      vivia en meta (verdict/verifier/verdict_reason/...); se
+      sintetiza la fila verdicts desde esa meta. Sin meta que lo
+      sostenga no se inventa un veredicto: vuelve a proposed,
+      re-verificable.
+    - autores/referencias a agentes nunca registrados (la
+      publicacion legada no exigia registro): agente legado
+      'done' para que la FK deje de ser huerfana sin borrar
+      eventos. Nombre invalido no se siembra: queda marcado.
+    - token_hash '' -> NULL (sin token)."""
+    db.execute("UPDATE events SET confidence='verified'"
+               " WHERE confidence='confirmed'")
+    db.execute("UPDATE events SET confidence='suspected'"
+               " WHERE confidence='supported'")
+    for old_type, new_type in (("blocked", "blocker"),
+                               ("fix", "delivery")):
+        for seq, meta_raw in db.execute(
+                "SELECT seq,meta FROM events WHERE type=?",
+                (old_type,)).fetchall():
+            try:
+                meta = json.loads(meta_raw) if meta_raw else {}
+            except (ValueError, TypeError):
+                meta = None
+            if isinstance(meta, dict) and "legacy_type" not in meta:
+                meta["legacy_type"] = old_type
+                db.execute(
+                    "UPDATE events SET type=?,meta=? WHERE seq=?",
+                    (new_type, json.dumps(meta, allow_nan=False),
+                     seq))
+            else:
+                db.execute("UPDATE events SET type=? WHERE seq=?",
+                           (new_type, seq))
+    if "token_hash" in _cols(db, "agents"):
+        db.execute("UPDATE agents SET token_hash=NULL"
+                   " WHERE token_hash=''")
+    # Verdicts desde meta legada.
+    for seq, status, ts, meta_raw in db.execute(
+            "SELECT seq,status,ts,meta FROM events"
+            " WHERE type IN ('finding','claim')"
+            " AND status IN ('verified','rejected')").fetchall():
+        want = "confirmed" if status == "verified" else "rejected"
+        if db.execute(
+                "SELECT 1 FROM verdicts WHERE event_seq=?"
+                " AND status=?", (seq, want)).fetchone():
+            continue
+        try:
+            meta = json.loads(meta_raw) if meta_raw else {}
+        except (ValueError, TypeError):
+            meta = {}
+        if not isinstance(meta, dict):
+            meta = {}
+        entry = None
+        history = meta.get("verdict_history")
+        if isinstance(history, list) and history and \
+                isinstance(history[-1], dict):
+            entry = history[-1]
+        verdict = meta.get("verdict") or (entry or {}).get("status")
+        verifier = meta.get("verifier") or (entry or {}).get("by")
+        reason = meta.get("verdict_reason") or \
+            (entry or {}).get("reason")
+        if verdict == want and isinstance(verifier, str) \
+                and verifier.strip() and isinstance(reason, str) \
+                and reason.strip():
+            final_sev = meta.get("final_severity") or \
+                (entry or {}).get("final_severity")
+            if final_sev not in FINAL_SEVERITIES:
+                final_sev = None
+            at = meta.get("verdict_at") or (entry or {}).get("at")
+            if not isinstance(at, str) or not at:
+                at = ts
+            evidence = meta.get("verdict_evidence") or \
+                (entry or {}).get("evidence") or ""
+            db.execute(
+                "INSERT INTO verdicts(event_seq,by_agent,status,"
+                "final_severity,reason,evidence,ts)"
+                " VALUES(?,?,?,?,?,?,?)",
+                (seq, verifier, want, final_sev, reason,
+                 evidence if isinstance(evidence, str) else "",
+                 at))
+        elif status == "verified" or not db.execute(
+                "SELECT rejected_by FROM events WHERE seq=?",
+                (seq,)).fetchone()[0]:
+            # Sin veredicto que lo sostenga: no se inventa.
+            db.execute("UPDATE events SET status='proposed'"
+                       " WHERE seq=?", (seq,))
+    # Agentes legados para referencias huerfanas a agents(name).
+    run = db.execute(
+        "SELECT created_at FROM run WHERE id=1").fetchone()
+    created = run[0] if run and isinstance(run[0], str) \
+        and run[0] else now()
+    refs = [("events", "author"), ("deliveries", "recipient"),
+            ("reservations", "owner"), ("tasks", "owner"),
+            ("agent_topics", "agent"), ("agent_files", "agent"),
+            ("agent_seen", "agent"), ("usage", "agent"),
+            ("verdicts", "by_agent")]
+    missing = set()
+    for table, col in refs:
+        if col not in _cols(db, table):
+            continue
+        for (name,) in db.execute(
+                f"SELECT DISTINCT {col} FROM {table}"
+                f" WHERE {col} IS NOT NULL AND {col} NOT IN"
+                " (SELECT name FROM agents)"):
+            missing.add(name)
+    for name in sorted(missing, key=str):
+        if not isinstance(name, str) or not name.strip() \
+                or len(name) > MAX_AGENT_NAME_CHARS \
+                or _has_controls(name):
+            continue
+        db.execute(
+            "INSERT OR IGNORE INTO agents(name,role,topics,files,"
+            "status,created_at) VALUES(?,'legado','[]','[]',"
+            "'done',?)", (name, created))
+
+
 def _migrate(db):
     """Migracion aditiva idempotente; dentro de BEGIN IMMEDIATE."""
+    legacy = db.execute(
+        "PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION
     for stmt in SCHEMA.split(";"):
         if stmt.strip():
             db.execute(stmt)
@@ -3592,6 +3737,8 @@ def _migrate(db):
         db.execute("UPDATE events SET status='verified'"
                    " WHERE confidence='verified' AND status='proposed'")
     _rebuild_tables(db)
+    if legacy:
+        _normalize_legacy_data(db)
     # Suscripciones: union JSON legado + normalizadas, conservando
     # since_seq de las que ya existian.
     _old_topics, _old_files = {}, {}
@@ -3811,30 +3958,55 @@ def _norun_with_data(db):
 
 
 def _sequence_problems(db):
-    """sqlite_sequence por detras del maximo de una tabla
-    AUTOINCREMENT (666): el proximo insert reutilizaria un id."""
+    """sqlite_sequence sana (666/763): cada fila de tabla
+    AUTOINCREMENT con seq entero >=0 y >= maximo (por detras
+    reutilizaria ids); seq NULL/texto/real/<=0, filas duplicadas
+    o de tablas ajenas son corrupcion declarada, nunca un
+    TypeError sin capturar al comparar."""
     tables = _tables(db)
     if "sqlite_sequence" not in tables:
         return []
+    if set(_cols(db, "sqlite_sequence")) != {"name", "seq"}:
+        return ["sequence:sqlite_sequence:columnas ajenas"]
     try:
-        seqs = {r[0]: r[1] for r in db.execute(
-            "SELECT name,seq FROM sqlite_sequence")}
-    except sqlite3.Error:
-        return []
+        rows = db.execute(
+            "SELECT name,seq FROM sqlite_sequence").fetchall()
+    except sqlite3.Error as e:
+        return [f"sequence:sqlite_sequence:ilegible:{e}"]
+    autoinc = {"events": "seq", "deliveries": "id",
+               "usage": "id", "verdicts": "id"}
     table_sql = {r[0]: r[1] for r in db.execute(
         "SELECT name,sql FROM sqlite_master WHERE type='table'")}
     out = []
-    for t, pk in (("events", "seq"), ("deliveries", "id"),
-                  ("usage", "id"), ("verdicts", "id")):
+    seqs = {}
+    for name, seq in rows:
+        if not isinstance(name, str) or name not in autoinc:
+            out.append(f"sequence:{name!r}:tabla ajena")
+            continue
+        if name in seqs:
+            out.append(f"sequence:{name}:fila duplicada")
+            continue
+        seqs[name] = seq
+        # seq=0 con la tabla vacia es estado legado real (filas
+        # sembradas por reconstrucciones antiguas); seq<0 o
+        # seq<maximo si es corrupcion.
+        if not isinstance(seq, int) or isinstance(seq, bool) \
+                or seq < 0:
+            out.append(f"sequence:{name}:seq={seq!r} no entero >=0")
+    for t, pk in autoinc.items():
         if t not in tables or pk not in _cols(db, t):
             continue
         if not re.search(r"\bAUTOINCREMENT\b",
-                         table_sql.get(t) or "", re.IGNORECASE):
+                         _sql_code(table_sql.get(t)),
+                         re.IGNORECASE):
             continue
         top = db.execute(
             f"SELECT COALESCE(MAX({pk}),0) FROM {t}").fetchone()[0]
-        if top and seqs.get(t, 0) < top:
-            out.append(f"sequence:{t}:seq={seqs.get(t)}<max={top}")
+        seq = seqs.get(t)
+        if top and isinstance(seq, int) and seq < top:
+            out.append(f"sequence:{t}:seq={seq}<max={top}")
+        elif top and t not in seqs:
+            out.append(f"sequence:{t}:sin fila con max={top}")
     return out
 
 
@@ -10472,7 +10644,22 @@ def cmd_watch(db, a):
     quedarse ciego en el inodo viejo; si la nueva aun no abre se
     emite board-unavailable una vez y se reintenta hasta el
     deadline. El deadline se comprueba tambien drenando el
-    backlog (cada 50 filas), no solo entre lotes."""
+    backlog (cada 50 filas), no solo entre lotes.
+    758: restore in-place (mismo inodo y run) a un seq menor
+    dejaba el cursor por encima del contador y los eventos
+    nuevos nunca se emitian: se vigilan el contador
+    sqlite_sequence y la huella del ultimo evento escaneado;
+    regresion o linaje distinto emite board-replaced y reemite
+    desde seq 0. La cabecera se lee con un fd persistente
+    (pread, nunca open/close por iteracion): cerrar cualquier
+    fd del archivo suelta los locks POSIX del proceso sobre el
+    y la conexion WAL quedaba viendo el contenido viejo para
+    siempre tras el restore (causa raiz de 758). Ninguna
+    Row/cursor sobrevive a la iteracion y el snapshot de
+    lectura se cierra antes de dormir. 767: reemplazo
+    valido-SQLite pero no pizarra
+    (connect siempre falla) sale con error a los 10 s igual que
+    la cabecera no-SQLite, no reintenta para siempre."""
     _valid_seconds(a.seconds)
     if a.since:
         _valid_seq(a.since, "--since")
@@ -10492,116 +10679,207 @@ def cmd_watch(db, a):
 
     inode = _inode() if path and path != ":memory:" else None
     unavailable = False
+    unavailable_since = None
     corrupt_since = None
     replaced_announced = None
-    while True:
-        if deadline and time.time() >= deadline:
-            return
-        if inode is not None:
-            # Ventana de restore: archivo truncado/corrupto o
-            # ausente antes del reemplazo. Consultar el inodo
-            # viejo ahi muere malformed; se espera con aviso.
+    tail_fp = None  # huella del ultimo evento escaneado (758)
+    rows = r = x = None  # ninguna Row sobrevive a la iteracion
+
+    def _release_snapshot():
+        with contextlib.suppress(Exception):
+            db.execute("ROLLBACK")
+
+    header_fd = None
+    if inode is not None:
+        with contextlib.suppress(OSError):
+            header_fd = os.open(path, os.O_RDONLY)
+
+    def _header_ok():
+        nonlocal header_fd
+        if header_fd is None:
             try:
-                with open(path, "rb") as f:
-                    header_ok = f.read(16) == b"SQLite format 3\x00"
+                header_fd = os.open(path, os.O_RDONLY)
             except OSError:
-                header_ok = False
-            if not header_ok:
-                if corrupt_since is None:
-                    corrupt_since = time.time()
-                    _emit(json.dumps(
-                        {"event": "board-unavailable", "db": path,
-                         "error": "archivo ausente o no SQLite"
-                                  " (restore en curso?)"},
-                        ensure_ascii=False))
-                if time.time() - corrupt_since > 10:
-                    raise SystemExit(
-                        f"watch: la pizarra {path} lleva 10 s"
-                        " ausente/corrupta; se sale en vez de"
-                        " esperar para siempre")
-                time.sleep(delay)
-                delay = min(delay * 1.5, 0.5)
-                continue
-            corrupt_since = None
-        if inode is not None and _inode() != inode:
-            if replaced_announced != _inode():
-                replaced_announced = _inode()
-                _emit(json.dumps(
-                    {"event": "board-replaced", "db": path},
-                    ensure_ascii=False))
-            with contextlib.suppress(Exception):
-                db.close()
-            try:
-                db = connect(path)
-            except SystemExit as e:
-                if not unavailable:
-                    _emit(json.dumps(
-                        {"event": "board-unavailable", "db": path,
-                         "error": str(e)}, ensure_ascii=False))
-                    unavailable = True
-                if deadline and time.time() >= deadline:
-                    return
-                time.sleep(delay)
-                delay = min(delay * 1.5, 0.5)
-                continue
-            unavailable = False
-            replaced_announced = None
-            inode = _inode()
-            rid = None
-            started = False
-            last = 0
-            delay = 0.05
-        run = current_run(db)
-        new_rid = run["run_id"] if run else None
-        if started and new_rid != rid:
-            _emit(json.dumps(
-                {"event": "run-changed", "old_run_id": rid,
-                 "run_id": new_rid}, ensure_ascii=False))
-            last = 0
-        rid = new_rid
-        started = True
-        if rid is not None:
-            rows = db.execute(
-                "SELECT * FROM events WHERE seq>? AND run_id=?"
-                " ORDER BY seq LIMIT 500", (last, rid)).fetchall()
-            if rows:
-                delay = 0.05
-                marks = ",".join("?" * len(rows))
-                delivered = {}
-                for x in db.execute(
-                        "SELECT event_seq,recipient FROM deliveries"
-                        f" WHERE event_seq IN ({marks})",
-                        [r["seq"] for r in rows]):
-                    recip = x["recipient"]
-                    if isinstance(recip, bytes):
-                        recip = recip.decode("utf-8", "replace")
-                    delivered.setdefault(x["event_seq"], []).append(
-                        recip)
-                for i, r in enumerate(rows):
-                    if deadline and i % 50 == 0 \
-                            and time.time() >= deadline:
-                        return
-                    last = r["seq"]
-                    if a.important_only and r["severity"] not in (
-                            "important", "critical"):
-                        continue
-                    d = _public_event(r)
-                    d["delivered_to"] = delivered.get(r["seq"], [])
-                    _emit(json.dumps(d, ensure_ascii=False,
-                                     allow_nan=False,
-                                     default=str))
-                if len(rows) == 500:
-                    continue
-            if run and run["finished_at"]:
-                _emit(json.dumps(
-                    {"event": "run-closed", "run_id": rid,
-                     "outcome": run["outcome"]},
-                    ensure_ascii=False))
+                return False
+        try:
+            return os.pread(header_fd, 16, 0) == \
+                b"SQLite format 3\x00"
+        except OSError:
+            return False
+    try:
+        while True:
+            if deadline and time.time() >= deadline:
                 return
-        if deadline and time.time() >= deadline:
-            return
-        time.sleep(delay)
-        delay = min(delay * 1.5, 0.5)  # backoff sin novedades
+            if inode is not None and _inode() == inode:
+                # Ventana de restore: archivo truncado/corrupto en el
+                # mismo inodo. Consultarlo ahi muere malformed; se
+                # espera con aviso. Cabecera por fd persistente:
+                # open/close por iteracion soltaba los locks POSIX
+                # del proceso y cegaba la conexion WAL (758).
+                if not _header_ok():
+                    if corrupt_since is None:
+                        corrupt_since = time.time()
+                        _emit(json.dumps(
+                            {"event": "board-unavailable", "db": path,
+                             "error": "archivo ausente o no SQLite"
+                                      " (restore en curso?)"},
+                            ensure_ascii=False))
+                    if time.time() - corrupt_since > 10:
+                        raise SystemExit(
+                            f"watch: la pizarra {path} lleva 10 s"
+                            " ausente/corrupta; se sale en vez de"
+                            " esperar para siempre")
+                    _release_snapshot()
+                    time.sleep(delay)
+                    delay = min(delay * 1.5, 0.5)
+                    continue
+                corrupt_since = None
+            if inode is not None and _inode() != inode:
+                if replaced_announced != _inode():
+                    replaced_announced = _inode()
+                    _emit(json.dumps(
+                        {"event": "board-replaced", "db": path},
+                        ensure_ascii=False))
+                with contextlib.suppress(Exception):
+                    db.close()
+                if header_fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(header_fd)
+                    header_fd = None
+                try:
+                    db = connect(path)
+                except SystemExit as e:
+                    if not unavailable:
+                        _emit(json.dumps(
+                            {"event": "board-unavailable", "db": path,
+                             "error": str(e)}, ensure_ascii=False))
+                        unavailable = True
+                        unavailable_since = time.time()
+                    if deadline and time.time() >= deadline:
+                        return
+                    if unavailable_since is not None and \
+                            time.time() - unavailable_since > 10:
+                        raise SystemExit(
+                            f"watch: la pizarra {path} lleva 10 s"
+                            " reemplazada por algo que no abre como"
+                            f" pizarra ({e}); se sale en vez de"
+                            " reintentar para siempre")
+                    _release_snapshot()
+                    time.sleep(delay)
+                    delay = min(delay * 1.5, 0.5)
+                    continue
+                unavailable = False
+                unavailable_since = None
+                replaced_announced = None
+                inode = _inode()
+                rid = None
+                started = False
+                last = 0
+                tail_fp = None
+                delay = 0.05
+            run_row = current_run(db)
+            new_rid = run_row["run_id"] if run_row else None
+            run_finished = run_row["finished_at"] if run_row else None
+            run_outcome = run_row["outcome"] if run_row else None
+            del run_row
+            if started and new_rid != rid:
+                _emit(json.dumps(
+                    {"event": "run-changed", "old_run_id": rid,
+                     "run_id": new_rid}, ensure_ascii=False))
+                last = 0
+                tail_fp = None
+            rid = new_rid
+            started = True
+            if rid is not None and last > 0:
+                # 758: regresion in-place. El contador por debajo del
+                # cursor significa que los proximos seq caeran bajo el
+                # cursor (invisibles); la huella distinta en seq=last
+                # significa otro linaje aunque el contador alcance.
+                regressed = False
+                try:
+                    counter_rows = db.execute(
+                        "SELECT seq FROM sqlite_sequence"
+                        " WHERE name='events'").fetchall()
+                    counter = counter_rows[0][0] if counter_rows \
+                        else db.execute(
+                            "SELECT COALESCE(MAX(seq),0) FROM events"
+                        ).fetchall()[0][0]
+                    del counter_rows
+                    if isinstance(counter, int) and counter < last:
+                        regressed = True
+                    elif tail_fp is not None:
+                        tail_rows = db.execute(
+                            "SELECT seq,ts,author,type,summary"
+                            " FROM events WHERE seq=? AND run_id=?",
+                            (last, rid)).fetchall()
+                        if not tail_rows or \
+                                tuple(tail_rows[0]) != tail_fp:
+                            regressed = True
+                        del tail_rows
+                except sqlite3.Error:
+                    regressed = False
+                if regressed:
+                    _emit(json.dumps(
+                        {"event": "board-replaced", "db": path,
+                         "reason": "restore in-place o regresion de seq"
+                                   f" (cursor {last})"},
+                        ensure_ascii=False))
+                    last = 0
+                    tail_fp = None
+            if rid is not None:
+                rows = db.execute(
+                    "SELECT * FROM events WHERE seq>? AND run_id=?"
+                    " ORDER BY seq LIMIT 500", (last, rid)).fetchall()
+                if rows:
+                    delay = 0.05
+                    marks = ",".join("?" * len(rows))
+                    delivered = {}
+                    for x in db.execute(
+                            "SELECT event_seq,recipient FROM deliveries"
+                            f" WHERE event_seq IN ({marks})",
+                            [r["seq"] for r in rows]):
+                        recip = x["recipient"]
+                        if isinstance(recip, bytes):
+                            recip = recip.decode("utf-8", "replace")
+                        delivered.setdefault(x["event_seq"], []).append(
+                            recip)
+                    for i, r in enumerate(rows):
+                        if deadline and i % 50 == 0 \
+                                and time.time() >= deadline:
+                            return
+                        last = r["seq"]
+                        tail_fp = (r["seq"], r["ts"], r["author"],
+                                   r["type"], r["summary"])
+                        if a.important_only and r["severity"] not in (
+                                "important", "critical"):
+                            continue
+                        d = _public_event(r)
+                        d["delivered_to"] = delivered.get(r["seq"], [])
+                        _emit(json.dumps(d, ensure_ascii=False,
+                                         allow_nan=False,
+                                         default=str))
+                    full = len(rows) == 500
+                    rows = r = x = None
+                    if full:
+                        _release_snapshot()
+                        continue
+                if run_finished:
+                    _emit(json.dumps(
+                        {"event": "run-closed", "run_id": rid,
+                         "outcome": run_outcome},
+                        ensure_ascii=False))
+                    return
+            if deadline and time.time() >= deadline:
+                return
+            rows = r = x = None
+            _release_snapshot()
+            time.sleep(delay)
+            delay = min(delay * 1.5, 0.5)  # backoff sin novedades
+
+    finally:
+        if header_fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(header_fd)
 
 def stuck_actions(db):
     """Atascados del run vigente: repeticiones recientes de agente
@@ -11503,6 +11781,32 @@ _DATA_ENUMS = [
     ("run", "mode", MODES),
     ("run", "level", LEVELS),
     ("run", "outcome", OUTCOMES),
+    # 769: ack_impact inventado no es un ack; ''/NULL = pendiente
+    # o legado sin impacto, superado/rechazado los escribe la
+    # propia pizarra al superseder/rechazar.
+    ("deliveries", "ack_impact",
+     {"", "no-afecta", "ajusto", "bloqueado", "superado",
+      "rechazado"}),
+]
+# Listas JSON cuyos elementos son siempre textos (769): topics=
+# [1,2] parsea como lista pero rompe suscripciones/fanout.
+_DATA_JSON_STR_LIST = {
+    ("agents", "topics"), ("agents", "files"),
+    ("tasks", "depends_on"), ("tasks", "files"),
+    ("events", "topics"), ("events", "files"),
+    ("run", "modes_visited"),
+}
+# Columnas marca temporal (769): ''/NULL legado vale (defaults de
+# migracion), un texto no ISO ('ayer') no.
+_DATA_TS = [
+    ("run", "created_at"), ("run", "finished_at"),
+    ("agents", "created_at"), ("agents", "heartbeat_at"),
+    ("tasks", "created_at"), ("tasks", "started_at"),
+    ("tasks", "finished_at"), ("tasks", "lease_expires_at"),
+    ("events", "ts"), ("deliveries", "created_at"),
+    ("deliveries", "ack_at"), ("reservations", "created_at"),
+    ("reservations", "expires_at"), ("usage", "ts"),
+    ("verdicts", "ts"),
 ]
 _DATA_JSON = [
     ("agents", "topics", list), ("agents", "files", list),
@@ -11621,6 +11925,10 @@ def _data_problems(db):
             if not isinstance(parsed, kind) and not (
                     kind is list and isinstance(parsed, str)):
                 bad += 1
+            elif isinstance(parsed, list) and \
+                    (t, col) in _DATA_JSON_STR_LIST and any(
+                        not isinstance(x, str) for x in parsed):
+                bad += 1
         if bad:
             add(f"json:{t}.{col}:{bad} filas no {kind.__name__} JSON")
     # Rangos: coste/tokens/contadores nunca negativos ni infinitos.
@@ -11670,9 +11978,129 @@ def _data_problems(db):
             n = count(f"SELECT COUNT(*) FROM {t} WHERE {pk}<=0")
             if n:
                 add(f"rango:{t}.{pk}:{n} filas <=0")
+    # 769: referencias y formatos que la huella FK no ve.
+    # token_hash: sha256 hex o nada ('' legado = sin token); un
+    # 'zz' deja al agente inautenticable para siempre en silencio.
+    if "token_hash" in cols.get("agents", set()):
+        bad = 0
+        for (value,) in db.execute(
+                "SELECT token_hash FROM agents"
+                " WHERE token_hash IS NOT NULL AND token_hash<>''"):
+            if not isinstance(value, str) or not re.fullmatch(
+                    r"[0-9a-f]{64}", value):
+                bad += 1
+        if bad:
+            add(f"formato:agents.token_hash:{bad} filas no sha256")
+    # Marcas temporales ISO parseables.
+    for t, col in _DATA_TS:
+        if col not in cols.get(t, set()):
+            continue
+        bad = 0
+        try:
+            values = db.execute(
+                f"SELECT {col} FROM {t} WHERE {col} IS NOT NULL"
+                f" AND {col}<>''").fetchall()
+        except sqlite3.Error:
+            continue
+        for (value,) in values:
+            if not isinstance(value, str):
+                bad += 1
+                continue
+            try:
+                datetime.fromisoformat(
+                    value.replace("Z", "+00:00"))
+            except ValueError:
+                bad += 1
+        if bad:
+            add(f"formato:{t}.{col}:{bad} filas no ISO")
+    # depends_on fantasma/autorreferencia y ciclos de
+    # depends_on/parent_id: deps_done y el arbol de tareas los
+    # dan por no-hechos para siempre sin decir por que.
+    if {"id", "depends_on"} <= cols.get("tasks", set()):
+        task_ids = {r[0] for r in db.execute("SELECT id FROM tasks")}
+        ghost = 0
+        dep_graph = {}
+        for tid, raw in db.execute(
+                "SELECT id,depends_on FROM tasks"):
+            try:
+                deps = json.loads(raw) if raw else []
+            except (ValueError, TypeError):
+                continue
+            if isinstance(deps, str):
+                deps = [deps]
+            if not isinstance(deps, list):
+                continue
+            dep_graph[tid] = [d for d in deps
+                              if isinstance(d, str) and d in task_ids]
+            ghost += sum(1 for d in deps
+                         if not isinstance(d, str)
+                         or d not in task_ids)
+        if ghost:
+            add(f"huerfano:tasks.depends_on:{ghost} referencias")
+        cyclic = _cyclic_nodes(dep_graph)
+        if cyclic:
+            add(f"ciclo:tasks.depends_on:{len(cyclic)} tareas")
+        if "parent_id" in cols["tasks"]:
+            parent_graph = {
+                tid: [par] for tid, par in db.execute(
+                    "SELECT id,parent_id FROM tasks"
+                    " WHERE parent_id IS NOT NULL")
+                if par in task_ids}
+            cyclic = _cyclic_nodes(parent_graph)
+            if cyclic:
+                add(f"ciclo:tasks.parent_id:{len(cyclic)} tareas")
+    # run_id fantasma: filas creadas durante el run vigente pero
+    # con otro run_id son invisibles en toda vista del run. Las
+    # de runs anteriores (ts anterior a la creacion del vigente)
+    # son historia legitima y no se marcan.
+    if {"run_id", "created_at"} <= cols.get("run", set()):
+        run = db.execute(
+            "SELECT run_id,created_at FROM run WHERE id=1"
+        ).fetchone()
+        if run and run[0] and isinstance(run[1], str):
+            for t, ts_col in (("events", "ts"),
+                              ("tasks", "created_at"),
+                              ("usage", "ts")):
+                if {"run_id", ts_col} <= cols.get(t, set()):
+                    n = count(
+                        f"SELECT COUNT(*) FROM {t}"
+                        " WHERE run_id IS NOT NULL AND run_id<>?"
+                        f" AND {ts_col}>=?", (run[0], run[1]))
+                    if n:
+                        add(f"run-id-fantasma:{t}:{n} filas"
+                            " invisibles en el run vigente")
     for msg in _sequence_problems(db):
         add(msg)
     return problems
+
+
+def _cyclic_nodes(graph):
+    """Nodos que estan en un ciclo dirigido (DFS iterativo)."""
+    state = {}  # 1=en pila, 2=hecho
+    cyclic = set()
+    for root in graph:
+        if state.get(root):
+            continue
+        stack = [(root, iter(graph.get(root, ())))]
+        path = [root]
+        state[root] = 1
+        while stack:
+            node, it = stack[-1]
+            advanced = False
+            for nxt in it:
+                if state.get(nxt) == 1:
+                    cyclic.update(path[path.index(nxt):])
+                elif not state.get(nxt):
+                    state[nxt] = 1
+                    path.append(nxt)
+                    stack.append((nxt, iter(graph.get(nxt, ()))))
+                    advanced = True
+                    break
+            if not advanced:
+                state[node] = 2
+                stack.pop()
+                path.pop()
+    return cyclic
 
 
 def _integrity(db):
@@ -12087,10 +12515,14 @@ def cmd_restore(db, a):
                         "backup sin fila run pero con datos: no se"
                         " restaura huerfanando el run borrado")
                 data_problems = _data_problems(sdb)
-                if data_problems:
+                if data_problems and version >= SCHEMA_VERSION:
                     # 665-668: huerfanos/duplicados/datos corruptos
                     # se rechazan ANTES de migrar el tmp (la
                     # migracion ya no deduplica ni lava nada).
+                    # 765: un backup legado (uv<actual) puede traer
+                    # vocabulario/autores pre-migracion; se juzga
+                    # tras migrar+normalizar el tmp, con la misma
+                    # integrity completa de abajo como puerta.
                     raise SystemExit(
                         "backup con datos corruptos:"
                         f" {data_problems}; no se restaura,"

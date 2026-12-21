@@ -380,8 +380,13 @@ class CicloRunTest(H):
         self.bad("close", "--outcome", "success", "--force",
                  "--reason", "x", "--agent", "lider")
         # lider done firma la correccion a success si cumple
+        # 743: tras cierre tampoco hay force-new anonimo; el
+        # lider done firma el run nuevo (legado: por nombre)
+        self.bad("init", "--objective", "otro", "--mode",
+                 "arreglar", "--force-new")
         self.ok("init", "--objective", "otro", "--mode", "arreglar",
-                "--force-new")
+                "--force-new", "--agent", "lider",
+                "--reason", "run nuevo tras cierre")
         self.ok("task", "t1", "--title", "mismo id otro run")
         self.ok("claim", "t1", "ana")
 

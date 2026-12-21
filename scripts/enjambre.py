@@ -1811,26 +1811,12 @@ def _board_modulo():
 def board(db, *args, env=None):
     # argparse escribe usage en stderr real al fallar: se captura para
     # que el error salga solo por el SystemExit de aqui.
-    # 615: credenciales por entorno, nunca en argv (visible en
-    # /proc si esto pasa a subproceso); sin env se limpian las
-    # heredadas para no autenticar con el token de otro agente.
-    claves = ("ENJAMBRE_AGENT_TOKEN", "ENJAMBRE_BY_TOKEN",
-              "ENJAMBRE_LEASE_TOKEN")
-    previas = {k: os.environ.get(k) for k in claves}
-    try:
-        for k in claves:
-            os.environ.pop(k, None)
-        if env:
-            os.environ.update(env)
-        with contextlib.redirect_stderr(io.StringIO()):
-            salida, codigo = _board_modulo().run_argv(
-                list(args), default_db=db)
-    finally:
-        for k, v in previas.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+    # 615/739: credenciales presentadas por llamada (cred_env),
+    # nunca en argv ni heredadas del entorno del proceso: sin
+    # env, ninguna credencial autentica la llamada.
+    with contextlib.redirect_stderr(io.StringIO()):
+        salida, codigo = _board_modulo().run_argv(
+            list(args), default_db=db, cred_env=dict(env or {}))
     if codigo:
         # Sin volcar args enteros (title/meta pueden ser grandes): basta
         # el comando y la salida de la pizarra, truncada.
@@ -2089,7 +2075,7 @@ _ENV_PELIGROSAS = {
     "XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY", "GNUPGHOME"}
 _ENV_SECRETO_RE = re.compile(
     r"token|secret|passw|credential|api_?key|access_?key|"
-    r"private_?key|_key($|_)|session|cookie|bearer|(^|_)auth($|_)",
+    r"private|_key($|_)|session|cookie|bearer|(^|_)auth($|_)",
     re.IGNORECASE)
 
 
@@ -2309,6 +2295,10 @@ def comando_solo_lectura(argv, escribibles=(), red=False,
     for nombre in ("LANG", "TERM", "TZ"):
         if os.environ.get(nombre):
             cmd += ["--setenv", nombre, os.environ[nombre]]
+    # 744: --setenv pone el VALOR en argv de bwrap (visible en
+    # /proc): ningun nombre de secreto entra, ni heredado ni
+    # en env_extra, en cualquier caso (api_token tambien);
+    # _motivo_env_invalido une la lista de f05 con la de 744.
     for nombre in heredar_env or ():
         motivo = _motivo_env_invalido(nombre)
         if motivo:
@@ -2962,7 +2952,10 @@ def launch(p, db, out, plan_dir=None):
             "%Y%m%dT%H%M%S")
         dest = (f"{db_abs}.bak-auto-launch-{stamp}-"
                 f"{secrets.token_hex(3)}")
-        board(db_abs, "backup", dest)
+        # 747: backup en pizarra con tokens firma el
+        # coordinador con su credencial (fuera de argv).
+        board(db_abs, "backup", dest, "--by", coord,
+              env={"ENJAMBRE_BY_TOKEN": agent_tokens[coord]})
         backup_info["backup"] = dest
         import glob as _glob
         autos = sorted(_glob.glob(db_abs + ".bak-auto-*"),

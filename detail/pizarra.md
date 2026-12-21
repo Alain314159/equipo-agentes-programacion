@@ -24,7 +24,7 @@ registra a cada agente con `--by <lider>` + `ENJAMBRE_BY_TOKEN`
 `next-actions` (`agente-sin-token`). Residual: mismo uid lee
 briefs/db; integridad de proceso, no frontera OS.
 Re-registro/promocion: `warning`; cambiar a otro exige `--by` lider
-autenticado. `lease_token`/`token_hash` nunca en salidas.
+autenticado. `lease_token`/`token_hash` nunca en salidas ni por nombre.
 
 Publicar al descubrir. Un archivo, un dueno (caliente: unico).
 Conflicto semantico no lo caza git: puerta tras cada integracion =
@@ -35,7 +35,7 @@ por problema, tema comun solo para solapes.
 
 | Comando | Cuando |
 |---|---|
-| `init --mode --level [--force-new]` / `close --outcome` | enrutado y cierre; init no pisa run activo/cerrado, tras close no se muta; sobre activo: `init --force-new --agent <lider> --reason '<motivo>'` + `ENJAMBRE_AGENT_TOKEN` del lider si hay tokens (planned no firma; sobre cerrado no se exige), reactiva a todo `done` (`agents_reactivated`, planned sigue: re-marcar con agent-status); close deja `<db>.bak-auto-close-<ts>-<hex>` (launch `bak-auto-launch`, rotacion 3 `.bak-auto-*`), linea en `runs.jsonl` junto a la db y roster a `done` (`agents_reconciled_done`; con tareas vivas, `agents_still_active`); fallo de backup/registro se declara sin deshacer el cierre; auditar sin findings: `close --report-coverage '<zonas>'` con el informe (o `meta.coverage`; check `cobertura_o_findings`); re-cierre solo `close --force --reason '<motivo>' --agent <lider>`; no-success con trabajo vivo exige `--agent <lider>` + `--reason` (anonimo solo sin trabajo vivo) |
+| `init --mode --level [--force-new]` / `close --outcome` | enrutado y cierre; init no pisa run activo/cerrado, tras close no se muta; activo/cerrado: `init --force-new --agent <lider> --reason '<motivo>'` + `ENJAMBRE_AGENT_TOKEN` del lider si hay tokens (planned no firma), reactiva a todo `done` (`agents_reactivated`, planned sigue: re-marcar con agent-status); close deja `<db>.bak-auto-close-<ts>-<hex>` (launch `bak-auto-launch`, rotacion 3 `.bak-auto-*`), linea en `runs.jsonl` junto a la db y roster a `done` (`agents_reconciled_done`; con tareas vivas, `agents_still_active`); fallo de backup/registro se declara sin deshacer el cierre; auditar sin findings: `close --report-coverage '<zonas>'` con el informe (o `meta.coverage`; check `cobertura_o_findings`); re-cierre solo `close --force --reason '<motivo>' --agent <lider>`; no-success con trabajo vivo exige `--agent <lider>` + `--reason` (anonimo solo sin trabajo vivo) |
 | `ENJAMBRE_BY_TOKEN=<token-lider> agent <nombre> --role <rol> [--mint-token\|--token-hash <sha256>\|--rotate-token --by <lider>]` / `agent-status <nombre> planned\|active\|done [--by <lider>]` | registrar y cambiar estado (done = sin entregas nuevas; reactivar recupera backfill); token e identidad arriba |
 | `task/claim/task-status` | montar trabajo y repartir |
 | `publish lider mode-change --meta {from,to,reason}` | reclasificacion; solo lider/coordinador, `from` = vigente, seguridad nunca expres, puertas de modos visitados siguen al cerrar |
@@ -50,13 +50,13 @@ por problema, tema comun solo para solapes.
 | `reserve <agente> --files <rutas> [--task <id>] [--ttl-min N]` / `release [--task <id>]` (credencial `ENJAMBRE_LEASE_TOKEN=<lease>` o `--by <lider>` con `ENJAMBRE_BY_TOKEN`, por entorno) | dueno unico por zona; liberar reservas de tarea viva exige fencing: lease vigente de esa tarea o `--by` lider ajeno autenticado; por nombre sin eso se rechaza |
 | `heartbeat <agente> [--token <lease>]` / `reclaim [--by <agente>] [--task <id>]` / `next-actions` | alquiler 15 min: heartbeat sin `--token` con tarea viva no renueva, `ok:false` (mira `ok`, no exit); reclaim sin `--task` todas las caducadas |
 | `snapshot [--findings\|--audit\|--research\|--attempts\|--zones\|--campaign\|--security]` / `watch` / `report` / `cost` | estado por vista, vigilancia (`watch` tras reemplazo: `board-replaced`, reemite desde seq 0), metricas y coste |
-| `backup <ruta> [--force]` / `restore <ruta> --yes` / `integrity` | copia validada (no respalda corrupta; destino existente `--force`, nunca la propia db), restauracion validada antes de tocar destino (`--yes`, aprieta a 0600) e integridad (sale 1 si no ok) |
+| `backup <ruta> [--force] --by <lider>` / `restore <ruta> --yes --by <lider>` / `integrity` | copia validada (no respalda corrupta; destino existente `--force`, nunca la propia db), restauracion validada antes de tocar destino (`--yes`, aprieta a 0600) e integridad (sale 1 si no ok); con tokens lider autenticado (restore: manda destino; legado igual) |
 | `publish delivery/approval/approval-request/incident --meta {...}` | desplegar: ver approval estructurada abajo y `detail/modo-desplegar.md` |
 | `publish measurement/attempt --meta {...}` / `parity-result --meta {...}` / `phase0 --meta {...}` | puertas de optimizar/datos, refactorizar y crear: formato exacto en el detail de cada modo |
 | `cost <tarea\|-> --idempotency-key K [--force]` / `close --input-tokens ...` | `cost` = **incremento** (reintento seguro con `--idempotency-key`, unica por run; sin clave, duplicado exacto en 120 s tampoco cuenta, `--force` para gasto legitimo identico); `close --input-tokens` declara el **total**. Autoria: `--agent <dueno>` (con su token), ingesta `--by <lider>` (`ENJAMBRE_BY_TOKEN` si tiene hash) o `ENJAMBRE_LEASE_TOKEN=<lease>` (vale tras done); ajeno o sin `--agent` con dueno se rechaza, no se atribuye en silencio |
 | `ENJAMBRE_BY_TOKEN=<token-lider> enjambre.py --db <db> --by <lider> ingest-usage uso.jsonl` | usage real del runtime (filas {agent,task,provider,model,input,output,session}, idempotente por session); orden real de argumentos, `--by` lider. `task-status done --cost-unknown-reason '<motivo>'`; `report.cost_coverage` + aviso `coste-cobertura-parcial`; Gemini sin `usageMetadata` -> `usage=null`, no se inventa |
-| `serve --socket` / `--socket` / `batch` | muchos agentes sin arranque por comando; socket muerto se borra a mano (indistinguible de bind sin listen) |
-| `remember '<texto>' [--by <agente>] [--path <ruta>]` | leccion a memoria del proyecto |
+| `serve --socket` / `--socket` / `batch` | muchos agentes sin arranque por comando; socket muerto se borra a mano (indistinguible de bind sin listen); credencial por peticion, no del entorno |
+| `remember '<texto>' [--by <agente>] [--path <ruta>]` | leccion a memoria; con tokens autor autenticado, ruta ajena solo lider, 0600 |
 | `scripts/board_mcp.py` (MCP stdio) | paridad casi completa (`board_<comando>`); excluidos `serve`/`batch`/`watch` |
 
 **Approval estructurada, nunca prosa.** `meta.scope`:

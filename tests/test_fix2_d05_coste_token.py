@@ -93,7 +93,9 @@ class CosteTest(Base):
                  "--input-tokens", "100")
         out = self.ok("cost", "t1", "--input-tokens", "100",
                       "--lease-token", c["lease_token"],
-                      "--idempotency-key", f"t1-ana-{c['lease_token']}")
+                      # 748: la clave se guarda; nunca lleva el
+                      # lease (credencial) dentro
+                      "--idempotency-key", "t1-ana-coste-1")
         self.assertEqual(out["agent"], "ana")
         self.assertEqual(self.ok("report")["cost_coverage"]["tasks_pct"],
                          100.0)

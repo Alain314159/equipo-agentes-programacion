@@ -3418,7 +3418,7 @@ class Ronda6BoardTest(H):
         self.assertEqual(nombres["z01"]["role"], "verificador")
         self.assertEqual(nombres["z03"]["role"], "impl")
         ev = self.ok("publish", "lider", "note", "aviso importante",
-                     "--severity", "important")
+                     "--severity", "important", "--to", "z01,z03")
         self.assertIn(ev["seq"], [x["event_seq"] for x in
                                   self.ok("inbox", "z01")])
         self.assertIn(ev["seq"], [x["event_seq"] for x in

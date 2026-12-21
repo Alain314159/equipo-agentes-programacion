@@ -316,13 +316,19 @@ class RecoverSimulacro(Base):
         # intencion sin spawn: fantasma nunca reclamada ni activa
         self.ok("agent", "fantasma", "--role", "impl",
                 "--status", "planned")
-        intent = self.ok("dispatch-intent", "fantasma", "--by",
-                         "lider", "--clase", "write:constructor",
-                         "--deadline-min", "1")
+        # forma canonica F0/g01 (outbox): tarea+brief-hash+
+        # deliverable+deadline ISO; recover la lee del outbox
+        intent = self.ok("dispatch-intent", "t-pending",
+                         "--agent", "fantasma", "--by", "lider",
+                         "--brief-hash", "a" * 64,
+                         "--deliverable", "pendiente.md",
+                         "--deadline", futuro(1))
         self.assertEqual(intent["attempt"], 1)
         # intencion con spawn vivo: ana ya trabaja, no re-despachar
-        self.ok("dispatch-intent", "ana", "--by", "lider",
-                "--task", "t-completa", "--deadline-min", "1")
+        self.ok("dispatch-intent", "t-completa", "--agent", "ana",
+                "--by", "lider", "--brief-hash", "b" * 64,
+                "--deliverable", "completa.md",
+                "--deadline", futuro(1))
         antes = (self.sql("SELECT state_version FROM run"),
                  self.sql("SELECT id,status,owner FROM tasks"
                           " ORDER BY id"),
@@ -404,6 +410,26 @@ class RecoverSimulacro(Base):
                          ["t-rota"])
         self.assertIn("tope de 3 intentos",
                       cuarentena[0]["motivo"])
+
+
+    def test_recover_lee_intencion_legada_note(self):
+        # Forma g02 pre-integracion: note con meta.dispatch_intent
+        # (sin outbox). recover debe seguir leyendola.
+        self.tarea("t-legada", files="src/l.py")
+        self.ok("agent", "fantasma2", "--role", "impl",
+                "--status", "planned")
+        self.ok("publish", "lider", "note", "intencion legada",
+                "--meta", json.dumps({"dispatch_intent": {
+                    "agent": "fantasma2", "task": "t-legada",
+                    "clase": "write:constructor",
+                    "entregable": "legada.md",
+                    "deadline": futuro(1), "attempt": 1,
+                    "ref": "run:t-legada:fantasma2:1"}}))
+        rec = self.ok("recover", "--dry-run", "--ahora", futuro(2))
+        self.assertTrue(any(
+            a["agent"] == "fantasma2"
+            and "spawn-unknown" in a["motivo"]
+            for a in rec["acciones"]), rec)
 
 
 class BriefBucle(unittest.TestCase):

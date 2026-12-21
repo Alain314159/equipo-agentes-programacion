@@ -6,7 +6,11 @@ al publicar se crean entregas para los agentes suscritos a esos
 temas/archivos (important/critical) o para destinatarios explicitos
 (cualquier severidad, incluida info). Solo biblioteca estandar.
 Uso: board.py --db <ruta> <comando> ...  (init primero, con --mode)
-Todos los comandos imprimen JSON (excepto snapshot/context en markdown).
+Todos los comandos imprimen JSON (excepto snapshot/context/parte
+en texto). F0: dispatch-intent registra la intencion de despacho
+(outbox) ANTES del spawn; parte es el resumen humano <=12 lineas;
+important sin destinatario ni zona (topics/files) se degrada a
+info con aviso (critical intacto); agents.family nace 'muse'.
 
 Modelo de identidad: launch acuña un token por agente (32 bytes,
 solo sha256 en agents.token_hash, migracion aditiva) y lo entrega
@@ -71,14 +75,16 @@ CREATE TABLE IF NOT EXISTS run(
   state_version INTEGER NOT NULL DEFAULT 0,
   modes_visited TEXT NOT NULL DEFAULT '[]',
   close_history TEXT NOT NULL DEFAULT '[]',
-  reconciled_seq INTEGER NOT NULL DEFAULT 0);
+  reconciled_seq INTEGER NOT NULL DEFAULT 0,
+  coordinator_epoch INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS agents(
   name TEXT PRIMARY KEY, role TEXT NOT NULL,
   topics TEXT NOT NULL DEFAULT '[]', files TEXT NOT NULL DEFAULT '[]',
   status TEXT NOT NULL DEFAULT 'active', heartbeat_at TEXT,
   created_at TEXT NOT NULL,
   last_seen_seq INTEGER NOT NULL DEFAULT 0,
-  backfill_from_seq INTEGER NOT NULL DEFAULT 0, token_hash TEXT);
+  backfill_from_seq INTEGER NOT NULL DEFAULT 0, token_hash TEXT,
+  family TEXT NOT NULL DEFAULT 'muse');
 CREATE TABLE IF NOT EXISTS tasks(
   id TEXT PRIMARY KEY, title TEXT NOT NULL, detail TEXT DEFAULT '',
   owner TEXT REFERENCES agents(name),
@@ -94,7 +100,8 @@ CREATE TABLE IF NOT EXISTS tasks(
   parent_id TEXT REFERENCES tasks(id),
   meta TEXT NOT NULL DEFAULT '{}',
   reopens INTEGER NOT NULL DEFAULT 0,
-  lease_token TEXT, run_id TEXT, cost_unknown_reason TEXT);
+  lease_token TEXT, run_id TEXT, cost_unknown_reason TEXT,
+  assigned_at TEXT);
 CREATE TABLE IF NOT EXISTS events(
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   ts TEXT NOT NULL, author TEXT NOT NULL REFERENCES agents(name),
@@ -148,6 +155,21 @@ CREATE TABLE IF NOT EXISTS verdicts(
   by_agent TEXT NOT NULL REFERENCES agents(name),
   status TEXT NOT NULL, final_severity TEXT, reason TEXT NOT NULL,
   evidence TEXT DEFAULT '', ts TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS dispatch_outbox(
+  idempotency_key TEXT PRIMARY KEY,
+  run_id TEXT, task_id TEXT NOT NULL REFERENCES tasks(id),
+  attempt INTEGER NOT NULL CHECK(attempt>=1),
+  agent TEXT NOT NULL, coordinator TEXT,
+  coordinator_epoch INTEGER NOT NULL DEFAULT 0
+    CHECK(coordinator_epoch>=0),
+  brief_hash TEXT NOT NULL, brief_path TEXT,
+  deliverable TEXT NOT NULL, deadline_at TEXT NOT NULL,
+  zone TEXT,
+  status TEXT NOT NULL DEFAULT 'intended'
+    CHECK(status IN ('intended','spawn-unknown','claimed','done',
+                     'superseded')),
+  created_at TEXT NOT NULL,
+  event_seq INTEGER REFERENCES events(seq));
 """
 
 INDEXES = [
@@ -247,6 +269,13 @@ INDEXES = [
      "CREATE INDEX IF NOT EXISTS idx_events_supersedes_run"
      " ON events(run_id, supersedes)"
      " WHERE supersedes IS NOT NULL AND status<>'rejected'"),
+    # F0: outbox por tarea/intento y por run/estado (parte/recover).
+    ("idx_dispatch_outbox_task",
+     "CREATE INDEX IF NOT EXISTS idx_dispatch_outbox_task"
+     " ON dispatch_outbox(task_id, attempt)"),
+    ("idx_dispatch_outbox_run",
+     "CREATE INDEX IF NOT EXISTS idx_dispatch_outbox_run"
+     " ON dispatch_outbox(run_id, status)"),
 ]
 
 EVENT_TYPES = {"discovery", "blocker", "question", "decision",
@@ -256,7 +285,7 @@ EVENT_TYPES = {"discovery", "blocker", "question", "decision",
                "approval", "approval-request", "incident", "mode-change",
                "integration", "contract", "phase0", "placement",
                "redemption", "protocol", "final-report", "security-scope",
-               "poc", "disclosure"}
+               "poc", "disclosure", "dispatch-intent"}
 SEVERITIES = {"info", "important", "critical"}
 CONFIDENCES = {"suspected", "verified"}
 TASK_STATUSES = {"pending", "running", "blocked", "review", "done", "failed"}
@@ -581,6 +610,12 @@ MIGRATION_COLUMNS = [
     ("agent_topics", "topic", "TEXT NOT NULL DEFAULT ''"),
     ("agent_files", "pattern", "TEXT NOT NULL DEFAULT ''"),
     ("agent_seen", "agent", "TEXT NOT NULL DEFAULT ''"),
+    # F0 aditivo (uv sigue 3, como token_hash): family nace muse
+    # en filas viejas, assigned_at NULL = asignacion no registrada,
+    # epoch 0 = coordinador inicial sin relevo declarado.
+    ("agents", "family", "TEXT NOT NULL DEFAULT 'muse'"),
+    ("tasks", "assigned_at", "TEXT"),
+    ("run", "coordinator_epoch", "INTEGER NOT NULL DEFAULT 0"),
 ]
 # Columnas minimas de una pizarra legada reconocible.
 CORE_COLUMNS = {
@@ -605,10 +640,12 @@ LEGACY_MIGRATABLE_COLUMNS = {
     ("usage", "idempotency_key"), ("agents", "token_hash"),
     ("tasks", "cost_unknown_reason"),
     ("run", "cost_unknown_reason"),
+    ("agents", "family"), ("tasks", "assigned_at"),
+    ("run", "coordinator_epoch"),
 }
 SCHEMA_TABLES = {"run", "agents", "tasks", "events", "deliveries",
                  "reservations", "agent_topics", "agent_files", "agent_seen",
-                 "usage", "verdicts"}
+                 "usage", "verdicts", "dispatch_outbox"}
 
 
 def jlist(s):
@@ -3006,6 +3043,12 @@ def _event_recipients(db, e, subs, ignore_backfill_from=False):
     if e["severity"] == "info":
         return set()
     topics, files = jlist(e["topics"]), jlist(e["files"])
+    if e["severity"] == "important" and not topics and not files:
+        # F0: important sin destinatario ni zona se degrada a info
+        # al publicar; el historico equivalente no crea entregas
+        # nuevas en backfill/migracion (las ya creadas no se tocan).
+        # Critical sin zona sigue broadcast intacto.
+        return set()
     out = set()
     # 679: indice de suscripciones literales (backfill/migracion
     # sobre 60k eventos x 201 agentes x 32 topics era el grueso de
@@ -3395,15 +3438,22 @@ def _legacy_migratable_gaps(db, version):
     if version == 2:
         bad_cols = {(t, c) for t, cols in miss_c.items() for c in cols} \
             - LEGACY_MIGRATABLE_COLUMNS
-        return (not miss_t and not bad_cols), miss_t, miss_c
+        # F0: dispatch_outbox es tabla aditiva posterior; su
+        # ausencia en una pizarra vieja migra (se crea vacia).
+        return (set(miss_t) <= {"dispatch_outbox"}
+                and not bad_cols), miss_t, miss_c
     if version == SCHEMA_VERSION:
-        # Columna aditiva posterior a uv actual (idempotency_key):
+        # Columna/tabla aditiva posterior a uv actual
+        # (idempotency_key, F0 family/assigned_at/epoch/outbox):
         # su ausencia migra; cualquier otro hueco sigue rechazado.
         bad_cols = {(t, c) for t, cols in miss_c.items() for c in cols} \
             - {("usage", "idempotency_key"),
                ("agents", "token_hash"),
-               ("tasks", "cost_unknown_reason")}
-        return (not miss_t and not bad_cols), miss_t, miss_c
+               ("tasks", "cost_unknown_reason"),
+               ("agents", "family"), ("tasks", "assigned_at"),
+               ("run", "coordinator_epoch")}
+        return (set(miss_t) <= {"dispatch_outbox"}
+                and not bad_cols), miss_t, miss_c
     return (not miss_t and not miss_c), miss_t, miss_c
 
 
@@ -5367,6 +5417,16 @@ def validate_event(type_, meta, reply_to):
                 "evento approval-request: meta.expires fecha ISO"
                 f" valida si viene, maximo"
                 f" {MAX_APPROVAL_HORIZON_DAYS} dias desde hoy")
+    elif type_ == "dispatch-intent":
+        # Solo lo escribe dispatch-intent (outbox); publish directo
+        # se rechaza en publish(). Meta completa o no vale.
+        _req_str(meta, type_, "idempotency_key", "agent",
+                 "brief_hash", "deliverable", "deadline_at")
+        if not re.fullmatch(r"[0-9a-f]{64}",
+                            str(meta["brief_hash"]).strip()):
+            raise SystemExit(
+                "evento dispatch-intent: meta.brief_hash sha256"
+                " hex de 64 obligatorio")
     elif type_ == "incident":
         if meta.get("state") not in {"open", "mitigated", "resolved"}:
             raise SystemExit("evento incident: meta.state debe ser "
@@ -6041,6 +6101,10 @@ def publish(db, author, type_, summary, severity="info",
         _check_agent_token(db, author, agent_token)
     if type_ not in EVENT_TYPES:
         raise SystemExit(f"tipo invalido: {type_} (validos: {sorted(EVENT_TYPES)})")
+    if type_ == "dispatch-intent" and not _internal:
+        raise SystemExit(
+            "dispatch-intent no se publica a mano: usa el comando"
+            " dispatch-intent (escribe outbox + evento en una txn)")
     if severity not in SEVERITIES:
         raise SystemExit(f"severidad invalida: {severity}")
     if confidence not in CONFIDENCES:
@@ -6134,6 +6198,32 @@ def publish(db, author, type_, summary, severity="info",
                 validate_patterns(files, "file")
         elif len(live) > 1:
             ambiguous_live = [r["id"] for r in live]
+    if severity == "important" and supersedes is not None \
+            and not recipients and not topics and not files:
+        # Reemplazo sin zona propia: hereda la audiencia del
+        # original (topics/files o destinatarios entregados), no
+        # degrada ni rebroadcast: llega a quien ya lo recibio.
+        old_ev = db.execute(
+            "SELECT topics,files FROM events WHERE seq=? AND run_id=?",
+            (supersedes, run["run_id"])).fetchone()
+        if old_ev:
+            topics = norm_topics(jlist(old_ev["topics"]))
+            files = norm_files(jlist(old_ev["files"]))
+            if not topics and not files:
+                recipients = sorted({r[0] for r in db.execute(
+                    "SELECT recipient FROM deliveries"
+                    " WHERE event_seq=?", (supersedes,))})
+    degraded_from = None
+    if severity == "important" and not recipients \
+            and not topics and not files:
+        # F0 (a08): important sin destinatario ni zona era
+        # broadcast a todo activo y deuda de ack para todos
+        # (97,2% de entregas). Se degrada a info con aviso;
+        # dirigido (recipients/topics/files, incl. files
+        # heredados de la tarea) conserva important y critical
+        # sin zona sigue broadcast intacto.
+        degraded_from = "important"
+        severity = "info"
     reply_event = None
     if reply_to is not None:
         reply_event = require_event(db, reply_to, "reply-to")
@@ -6440,7 +6530,9 @@ def publish(db, author, type_, summary, severity="info",
             "delivered_to": delivered,
             "author_lead": bool(is_lead(author_row)),
             **({"inherited_task": True} if inherited_task else {}),
-            **({"dedup": dedup_huella} if dedup_huella else {})}
+            **({"dedup": dedup_huella} if dedup_huella else {}),
+            **({"degraded_from": degraded_from}
+               if degraded_from else {})}
         if approval_stamp is not None:
             stored_meta["_board"]["approval_object"] = approval_stamp
         cur = db.execute(
@@ -6490,7 +6582,15 @@ def publish(db, author, type_, summary, severity="info",
     result = {"seq": seq, "delivered_to": delivered, "severity": severity,
               "status": status, "meta": meta, "routing": routing,
               "task_id": task_id, "inherited_task": inherited_task,
-              "run_id": run["run_id"]}
+              "run_id": run["run_id"],
+              **({"degraded_from": degraded_from}
+                 if degraded_from else {})}
+    if degraded_from:
+        warnings.append(
+            "important sin destinatario ni zona (topics/files):"
+            " degradado a info, sin entregas ni deuda de ack;"
+            " para exigir ack pasa --to, --topics o --files"
+            " (critical no se degrada)")
     if ambiguous_live:
         warnings.append(
             f"publish sin --task con {len(ambiguous_live)} tareas"
@@ -6546,6 +6646,10 @@ def _archive_task_ids(db, old_run_id):
                    " WHERE task_id=?", (new_id, old_id))
         db.execute("UPDATE usage SET task_id=? WHERE task_id=?",
                    (new_id, old_id))
+        if "dispatch_outbox" in _tables(db):
+            db.execute(
+                "UPDATE dispatch_outbox SET task_id=?"
+                " WHERE task_id=?", (new_id, old_id))
         db.execute("UPDATE tasks SET parent_id=? WHERE parent_id=?",
                    (new_id, old_id))
         db.execute("UPDATE tasks SET id=? WHERE id=?",
@@ -8469,6 +8573,14 @@ def cmd_agent(db, a):
             "estado de agente invalido: planned | active | done"
             " (done = alias de agent-status <nombre> done)")
     a.name, a.role = _validate_agent_name_role(a.name, a.role)
+    # F0: familia del modelo (muse por defecto; nunca se asume
+    # otra). Sin --family al re-registrar se conserva la guardada.
+    family = str(getattr(a, "family", None) or "").strip().casefold()
+    if family and not re.fullmatch(
+            r"[a-z0-9][a-z0-9._-]{0,63}", family):
+        raise SystemExit(
+            "family invalida: token [a-z0-9][a-z0-9._-]*"
+            " (p. ej. muse); sin --family nace/conserva muse")
     if len(csv(a.topics)) > MAX_AGENT_SUBS or \
             len(csv(a.files)) > MAX_AGENT_SUBS:
         raise SystemExit(
@@ -8481,7 +8593,8 @@ def cmd_agent(db, a):
     # etiqueta. Un 64hex que no casa con ningun token sigue
     # siendo un nombre legitimo (cota de longitud).
     _check_sin_secretos(
-        db, [("name", a.name, False), ("role", a.role)]
+        db, [("name", a.name, False), ("role", a.role),
+             ("family", family, False)]
         + [("topics", t) for t in norm_topics(csv(a.topics))]
         + [("files", f) for f in norm_files(csv(a.files))],
         "agent")
@@ -8529,9 +8642,15 @@ def cmd_agent(db, a):
             set(norm_topics(jlist(existing["topics"]))) != set(topics)
             or set(norm_files(jlist(existing["files"])))
             != set(files)))
+        if not family:
+            family = (existing["family"]
+                      if existing and "family" in existing.keys()
+                      and existing["family"] else "muse")
         changing = bool(existing and (
             _norm_word(existing["role"] or "") != _norm_word(a.role)
-            or existing["status"] != a.status or subs_change))
+            or existing["status"] != a.status or subs_change
+            or (existing["family"] if "family" in existing.keys()
+                else "muse") != family))
         other_leads = [r for r in db.execute("SELECT * FROM agents")
                        if norm_agent(r["name"]) != norm_agent(name)
                        and is_lead(r)]
@@ -8638,17 +8757,19 @@ def cmd_agent(db, a):
                 " registrado (autorizado por lider autenticado)")
         db.execute(
             "INSERT INTO agents(name,role,topics,files,status,"
-            "heartbeat_at,created_at,token_hash,backfill_from_seq)"
+            "heartbeat_at,created_at,token_hash,backfill_from_seq,"
+            "family)"
             " VALUES(?,?,?,?,?,?,?,?,"
-            "(SELECT COALESCE(MAX(seq),0) FROM events))"
+            "(SELECT COALESCE(MAX(seq),0) FROM events),?)"
             " ON CONFLICT(name) DO UPDATE SET role=excluded.role,"
             " topics=excluded.topics, files=excluded.files,"
             " status=excluded.status,"
             " heartbeat_at=excluded.heartbeat_at,"
+            " family=excluded.family,"
             " token_hash=COALESCE(excluded.token_hash,"
             " agents.token_hash)",
             (name, a.role.strip(), json.dumps(topics), json.dumps(files),
-             a.status, now(), now(), token_hash))
+             a.status, now(), now(), token_hash, family))
         _set_subscriptions(db, name, topics, files,
                            new_agent=existing is None)
         backfilled = _backfill_deliveries(
@@ -8662,6 +8783,7 @@ def cmd_agent(db, a):
             " la identidad es etiqueta y next-actions lo marca"
             " agente-sin-token")
     result = {"ok": True, "agent": name, "status": a.status,
+              "family": family,
               "topics": topics, "files": files, "backfilled": backfilled}
     if minted:
         result["agent_token"] = minted
@@ -9111,12 +9233,12 @@ def cmd_claim(db, a):
                     db, owner, a.task) if owner and \
                     norm_agent(owner) != norm_agent(agent) else 0
                 cur = db.execute(
-                    "UPDATE tasks SET owner=?,"
+                    "UPDATE tasks SET owner=?,assigned_at=?,"
                     "started_at=COALESCE(started_at,?),"
                     "lease_expires_at=?,lease_token=?"
                     " WHERE id=? AND status=? AND owner IS ?"
                     " AND lease_token IS ?",
-                    (agent, now(), lease_until(), token, a.task,
+                    (agent, now(), now(), lease_until(), token, a.task,
                      status, owner, task["lease_token"]))
                 if not cur.rowcount:
                     raise SystemExit(
@@ -9149,11 +9271,12 @@ def cmd_claim(db, a):
         new_status = status if status in ("blocked", "review") \
             else "running"
         cur = db.execute(
-            "UPDATE tasks SET owner=?,status=?,started_at=COALESCE(started_at,?),"
+            "UPDATE tasks SET owner=?,assigned_at=?,status=?,"
+            "started_at=COALESCE(started_at,?),"
             "lease_expires_at=?,lease_token=?,finished_at=NULL"
             " WHERE id=? AND status=? AND owner IS ?"
             " AND lease_token IS ?",
-            (agent, new_status, now(), lease_until(), token,
+            (agent, now(), new_status, now(), lease_until(), token,
              a.task, status, owner, task["lease_token"]))
         if not cur.rowcount:
             raise SystemExit(f"tarea {a.task} cambio durante el claim")
@@ -9752,6 +9875,7 @@ def cmd_task_status(db, a):
         if a.status == "pending":  # solo desde failed
             cur = db.execute(
                 "UPDATE tasks SET status='pending',owner=NULL,"
+                "assigned_at=NULL,"
                 "lease_token=NULL,lease_expires_at=NULL,finished_at=NULL,"
                 "evidence='',result='',reopens=reopens+1 WHERE id=?"
                 " AND status='failed'", (a.task,))
@@ -10261,10 +10385,11 @@ def cmd_reclaim(db, a):
                 released += _release_task_reservations(
                     db, task["owner"], task["id"])
                 cur = db.execute(
-                    "UPDATE tasks SET owner=?,started_at=COALESCE(started_at,?),"
+                    "UPDATE tasks SET owner=?,assigned_at=?,"
+                    "started_at=COALESCE(started_at,?),"
                     "lease_expires_at=?,lease_token=?"
                     " WHERE id=? AND lease_token IS ?",
-                    (by, now(), lease_until(), token, task["id"],
+                    (by, now(), now(), lease_until(), token, task["id"],
                      task["lease_token"]))
                 if cur.rowcount:
                     claimed.append(task["id"])
@@ -10273,7 +10398,8 @@ def cmd_reclaim(db, a):
                 released += _release_task_reservations(
                     db, task["owner"], task["id"])
                 cur = db.execute(
-                    "UPDATE tasks SET owner=NULL,status='pending',"
+                    "UPDATE tasks SET owner=NULL,assigned_at=NULL,"
+                    "status='pending',"
                     "lease_expires_at=NULL,lease_token=NULL"
                     " WHERE id=? AND lease_token IS ?",
                     (task["id"], task["lease_token"]))
@@ -10767,64 +10893,6 @@ def _auto_review_task(db, task, owner, run):
             "clase": _clase_str("review", perfil)}
 
 
-def cmd_dispatch_intent(db, a):
-    """Outbox de despacho: intencion ANTES del spawn (agente,
-    clase/tarea, entregable esperado, deadline). Si el coordinador
-    muere entre intencion y spawn, recover lo clasifica
-    spawn-unknown y se re-despacha sin duplicado vivo (el claim
-    CAS impide dos duenos). Evento note con meta.dispatch_intent:
-    sin esquema nuevo."""
-    run = require_open_run(db, "dispatch-intent")
-    lider = _require_authenticated_leader(
-        db, a.by, getattr(a, "by_token", None),
-        "dispatch-intent")["name"]
-    agente = str(a.agent or "").strip()
-    if not agente or _has_controls(agente):
-        raise SystemExit("dispatch-intent exige nombre de agente")
-    kind, perfil = _parse_clase(a.clase)
-    if not a.task and not kind:
-        raise SystemExit(
-            "dispatch-intent exige --task o --clase <kind>[:<perfil>]")
-    if a.task:
-        require_task_run(db, a.task, run)
-    deadline_min = a.deadline_min
-    if not _finite_number(deadline_min) or deadline_min < 1 \
-            or deadline_min > 24 * 60:
-        raise SystemExit("--deadline-min finito entre 1 y 1440")
-    validate_patterns(norm_files(csv(a.zona)), "file")
-    if a.brief_hash and not re.fullmatch(r"[0-9a-fA-F]{7,64}",
-                                         a.brief_hash.strip()):
-        raise SystemExit("--brief-hash debe ser hex de 7 a 64")
-    previas = 0
-    clase_txt = _clase_str(kind, perfil) if kind else None
-    for e in _vigente_events(db, "note"):
-        intent = meta_of(e).get("dispatch_intent")
-        if isinstance(intent, dict) \
-                and norm_agent(intent.get("agent") or "") \
-                == norm_agent(agente) \
-                and intent.get("task") == a.task \
-                and intent.get("clase") == clase_txt:
-            previas += 1
-    intento = previas + 1
-    destino = a.task or _clase_str(kind, perfil)
-    clave = f"{run['run_id']}:{destino}:{agente}:{intento}"
-    intent = {"agent": agente, "task": a.task,
-              "clase": _clase_str(kind, perfil) if kind else None,
-              "kind": kind, "perfil": perfil,
-              "entregable": a.entregable or None,
-              "zona": csv(a.zona), "brief_hash": a.brief_hash or None,
-              "deadline": _plus_minutes(deadline_min),
-              "attempt": intento, "ref": clave, "by": lider}
-    resultado = publish(
-        db, lider, "note",
-        f"dispatch-intent {agente} {destino} intento {intento}",
-        meta={"dispatch_intent": intent}, task_id=a.task)
-    out({"ok": True, "seq": resultado["seq"], "key": clave,
-         "agent": agente, "task": a.task,
-         "clase": intent["clase"], "attempt": intento,
-         "deadline": intent["deadline"]})
-
-
 def _entregable_estado(ruta, meta, base):
     """completo|parcial|ausente|sin-declarar cruzando disco.
     Completo: existe, no vacio y (si se declara) sha256/min_bytes
@@ -10859,9 +10927,12 @@ def _entregable_estado(ruta, meta, base):
 
 
 def _dispatch_intents(db, run=None):
-    """Intenciones vigentes (note/dispatch-intent con meta),
-    ultima por clave. Tolerante a la forma de F0: tipo propio o
-    meta plana con agent/task/entregable/deadline."""
+    """Intenciones vigentes para recover, forma canonica F0/g01
+    (tabla dispatch_outbox + evento dispatch-intent con meta plana:
+    agent/deliverable/deadline_at/idempotency_key) y forma legada
+    g02 (evento note con meta.dispatch_intent: agent/task/clase/
+    entregable/deadline/ref). Una clave, una intencion: el outbox
+    manda sobre su evento espejo."""
     superseded = _superseded_seqs(db)
     por_clave = {}
     rid = run["run_id"] if run else None
@@ -10881,21 +10952,34 @@ def _dispatch_intents(db, run=None):
         agente = intent.get("agent") or intent.get("agente")
         if not agente:
             continue
-        clave = intent.get("ref") or intent.get("key") or \
-            f"seq:{e['seq']}"
+        clave = intent.get("idempotency_key") or intent.get("ref") \
+            or intent.get("key") or f"seq:{e['seq']}"
         por_clave[clave] = {"seq": e["seq"], "ts": e["ts"],
                             "agent": agente,
                             "task": intent.get("task")
                             or intent.get("tarea") or e["task_id"],
                             "clase": intent.get("clase"),
                             "entregable": intent.get("entregable")
+                            or intent.get("deliverable")
                             or intent.get("artifact")
                             or intent.get("path"),
-                            "deadline": intent.get("deadline"),
+                            "deadline": intent.get("deadline")
+                            or intent.get("deadline_at"),
                             "attempt": intent.get("attempt")
                             or intent.get("intento")}
+    if "dispatch_outbox" in _tables(db):
+        for r in db.execute(
+                "SELECT * FROM dispatch_outbox"
+                " WHERE (run_id = ? OR run_id IS NULL)"
+                " AND status NOT IN ('done','superseded')"
+                " ORDER BY attempt", (rid,)):
+            por_clave[r["idempotency_key"]] = {
+                "seq": r["event_seq"] or 0, "ts": r["created_at"],
+                "agent": r["agent"], "task": r["task_id"],
+                "clase": None, "entregable": r["deliverable"],
+                "deadline": r["deadline_at"],
+                "attempt": r["attempt"]}
     return list(por_clave.values())
-
 
 def cmd_recover(db, a):
     """recover --dry-run: cruza pizarra con entregables en disco y
@@ -13996,6 +14080,399 @@ def cmd_report(db, a):
 
 
 
+def cmd_dispatch_intent(db, a):
+    """F0 outbox: intencion de despacho ANTES del spawn, en una
+    txn (fila dispatch_outbox + evento dispatch-intent info).
+    Clave de idempotencia run:task:attempt: repetir la misma
+    intencion devuelve la existente sin duplicar evento; reusar
+    la clave con otro payload es error. Epoch de coordinador
+    monotono en run.coordinator_epoch: un epoch menor que el
+    vigente es un coordinador zombie y se rechaza; uno mayor
+    declara el relevo. No spawnea ni asigna owner: eso sigue
+    siendo del coordinador (spawn) y del agente (claim, que
+    sella assigned_at)."""
+    run = require_open_run(db, "registrar intencion de despacho")
+    leader = _require_authenticated_leader(
+        db, getattr(a, "by", None), getattr(a, "by_token", None),
+        "dispatch-intent")
+    task = require_task_run(db, a.task, run)
+    if task["status"] == "done":
+        raise SystemExit(
+            f"tarea {task['id']} done: no se registra intencion"
+            " de despacho sobre trabajo cerrado")
+    agent_raw = str(getattr(a, "agent", "") or "").strip()
+    _validate_agent_name_role(agent_raw, "agente")
+    agent_row = find_agent(db, agent_raw)
+    agent = agent_row["name"] if agent_row else agent_raw
+    attempt = getattr(a, "attempt", None)
+    if attempt is not None and (
+            isinstance(attempt, bool) or not isinstance(attempt, int)
+            or not (1 <= attempt <= 1000000)):
+        raise SystemExit("--attempt entero entre 1 y 1000000")
+    epoch = getattr(a, "coordinator_epoch", None)
+    if epoch is not None and (
+            isinstance(epoch, bool) or not isinstance(epoch, int)
+            or not (0 <= epoch <= MAX_SEQ)):
+        raise SystemExit("--coordinator-epoch entero >=0")
+    brief_hash = str(getattr(a, "brief_hash", "") or "").strip().casefold()
+    brief_path = str(getattr(a, "brief_path", "") or "").strip() or None
+    if brief_path:
+        if _has_controls(brief_path) or len(brief_path) > MAX_TITLE_CHARS:
+            raise SystemExit("--brief-path ruta de una linea valida")
+        h = hashlib.sha256()
+        try:
+            with open(brief_path, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1048576), b""):
+                    h.update(chunk)
+        except OSError as e:
+            raise SystemExit(f"--brief-path ilegible: {brief_path}: {e}")
+        file_hash = h.hexdigest()
+        if brief_hash and brief_hash != file_hash:
+            raise SystemExit(
+                "--brief-hash no casa con el sha256 de --brief-path:"
+                " la intencion ata el brief exacto, no uno parecido")
+        brief_hash = file_hash
+    if not re.fullmatch(r"[0-9a-f]{64}", brief_hash):
+        raise SystemExit(
+            "dispatch-intent exige --brief-hash sha256 hex de 64"
+            " o --brief-path legible del que calcularlo")
+    deliverable = str(getattr(a, "deliverable", "") or "").strip()
+    if not _visible_text(deliverable) or _has_controls(deliverable) \
+            or len(deliverable) > MAX_TITLE_CHARS:
+        raise SystemExit(
+            "--deliverable ruta del entregable esperado, una linea")
+    zone = str(getattr(a, "zone", "") or "").strip() or None
+    if zone and (_has_controls(zone) or len(zone) > MAX_TITLE_CHARS):
+        raise SystemExit("--zone zona/worktree de una linea valida")
+    deadline_dt = _expiry_dt(getattr(a, "deadline", ""))
+    if deadline_dt is None:
+        raise SystemExit("--deadline fecha/datetime ISO valido obligatorio")
+    if deadline_dt <= datetime.now(timezone.utc):
+        raise SystemExit(
+            "--deadline ya vencido: una intencion nace con plazo"
+            " futuro o no nace")
+    if deadline_dt > datetime.now(timezone.utc) + timedelta(
+            days=MAX_APPROVAL_HORIZON_DAYS):
+        raise SystemExit(
+            f"--deadline a mas de {MAX_APPROVAL_HORIZON_DAYS} dias:"
+            " plazo no creible para un frente")
+    deadline_at = deadline_dt.astimezone(timezone.utc).isoformat(
+        timespec="milliseconds")
+    _check_sin_secretos(
+        db, [("agent", agent, False), ("deliverable", deliverable),
+             ("zone", zone or ""), ("brief_path", brief_path or "")],
+        "dispatch-intent")
+    if attempt is not None:
+        # Replay idempotente frecuente: sin txn ni state_version.
+        # La carrera la sigue cerrando el rechequeo bajo write_txn.
+        key0 = f"{run['run_id']}:{task['id']}:{attempt}"
+        prev = db.execute(
+            "SELECT * FROM dispatch_outbox WHERE idempotency_key=?",
+            (key0,)).fetchone()
+        if prev and prev["task_id"] == task["id"] \
+                and prev["agent"] == agent \
+                and prev["brief_hash"] == brief_hash \
+                and prev["deliverable"] == deliverable \
+                and prev["deadline_at"] == deadline_at \
+                and (prev["zone"] or None) == zone:
+            out({"ok": True, "idempotent": True,
+                 "idempotency_key": key0, "task": task["id"],
+                 "attempt": attempt, "agent": prev["agent"],
+                 "coordinator": prev["coordinator"],
+                 "coordinator_epoch": prev["coordinator_epoch"],
+                 "brief_hash": prev["brief_hash"],
+                 "brief_path": prev["brief_path"],
+                 "deliverable": prev["deliverable"],
+                 "deadline_at": prev["deadline_at"],
+                 "zone": prev["zone"], "status": prev["status"],
+                 "event_seq": prev["event_seq"],
+                 "run_id": run["run_id"]})
+            return
+    with write_txn(db):
+        run_now = require_open_run(db, "registrar intencion de despacho")
+        if run_now["run_id"] != run["run_id"]:
+            raise SystemExit("el run cambio durante dispatch-intent")
+        leader = _require_authenticated_leader(
+            db, leader["name"], getattr(a, "by_token", None),
+            "dispatch-intent")
+        task = require_task_run(db, task["id"], run_now)
+        if task["status"] == "done":
+            raise SystemExit(f"tarea {task['id']} done: sin despacho")
+        if attempt is None:
+            row = db.execute(
+                "SELECT COALESCE(MAX(attempt),0)+1 n"
+                " FROM dispatch_outbox WHERE run_id=? AND task_id=?",
+                (run_now["run_id"], task["id"])).fetchone()
+            attempt = row["n"]
+        key = f"{run_now['run_id']}:{task['id']}:{attempt}"
+        existing = db.execute(
+            "SELECT * FROM dispatch_outbox WHERE idempotency_key=?",
+            (key,)).fetchone()
+        if existing:
+            same = (
+                existing["task_id"] == task["id"]
+                and existing["agent"] == agent
+                and existing["brief_hash"] == brief_hash
+                and existing["deliverable"] == deliverable
+                and existing["deadline_at"] == deadline_at
+                and (existing["zone"] or None) == zone)
+            if not same:
+                raise SystemExit(
+                    f"clave de idempotencia {key} ya registrada con"
+                    " otro payload (agente/brief/entregable/deadline/"
+                    "zona): un intento nuevo lleva attempt nuevo, no"
+                    " reescribe la intencion")
+            out({"ok": True, "idempotent": True,
+                 "idempotency_key": key, "task": task["id"],
+                 "attempt": attempt, "agent": existing["agent"],
+                 "coordinator": existing["coordinator"],
+                 "coordinator_epoch": existing["coordinator_epoch"],
+                 "brief_hash": existing["brief_hash"],
+                 "brief_path": existing["brief_path"],
+                 "deliverable": existing["deliverable"],
+                 "deadline_at": existing["deadline_at"],
+                 "zone": existing["zone"],
+                 "status": existing["status"],
+                 "event_seq": existing["event_seq"],
+                 "run_id": run_now["run_id"]})
+            return
+        current_epoch = run_now["coordinator_epoch"] \
+            if "coordinator_epoch" in run_now.keys() else 0
+        current_epoch = current_epoch or 0
+        if epoch is None:
+            epoch = current_epoch
+        elif epoch < current_epoch:
+            raise SystemExit(
+                f"coordinator_epoch {epoch} < vigente"
+                f" {current_epoch}: coordinador zombie fenceado;"
+                " el sucesor despacha con el epoch vigente o mayor")
+        elif epoch > current_epoch:
+            db.execute(
+                "UPDATE run SET coordinator_epoch=? WHERE id=1",
+                (epoch,))
+        meta = {"idempotency_key": key, "agent": agent,
+                "attempt": attempt, "coordinator": leader["name"],
+                "coordinator_epoch": epoch,
+                "brief_hash": brief_hash, "brief_path": brief_path,
+                "deliverable": deliverable,
+                "deadline_at": deadline_at, "zone": zone}
+        stored = dict(meta)
+        stored["_board"] = {
+            "routing": "info-sin-destinatarios", "recipients": None,
+            "delivered_to": [], "author_lead": True}
+        cur = db.execute(
+            "INSERT INTO events(ts,author,type,severity,confidence,"
+            "summary,detail,evidence,topics,files,task_id,supersedes,"
+            "status,reply_to,namespace,meta,run_id,location_norm)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (now(), leader["name"], "dispatch-intent", "info",
+             "verified",
+             _one_line(f"dispatch-intent {key} -> {agent}", 500),
+             "", "", "[]", "[]", task["id"], None, "verified",
+             None, None, json.dumps(stored, allow_nan=False),
+             run_now["run_id"], None))
+        seq = cur.lastrowid
+        db.execute(
+            "INSERT INTO dispatch_outbox(idempotency_key,run_id,"
+            "task_id,attempt,agent,coordinator,coordinator_epoch,"
+            "brief_hash,brief_path,deliverable,deadline_at,zone,"
+            "status,created_at,event_seq)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (key, run_now["run_id"], task["id"], attempt, agent,
+             leader["name"], epoch, brief_hash, brief_path,
+             deliverable, deadline_at, zone, "intended", now(), seq))
+        db.execute("UPDATE run SET reconciled_seq=? WHERE id=1", (seq,))
+    out({"ok": True, "idempotent": False, "idempotency_key": key,
+         "task": task["id"], "attempt": attempt, "agent": agent,
+         "coordinator": leader["name"], "coordinator_epoch": epoch,
+         "brief_hash": brief_hash, "brief_path": brief_path,
+         "deliverable": deliverable, "deadline_at": deadline_at,
+         "zone": zone, "status": "intended", "event_seq": seq,
+         "run_id": run["run_id"]})
+
+
+def _parte_dur(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 90:
+        return f"{seconds} s"
+    if seconds < 5400:
+        return f"{seconds // 60} min"
+    return f"{seconds / 3600:.1f}".replace(".", ",") + " h"
+
+
+def _parte_text(db):
+    """F0 vista humana: <=12 lineas, consultas agregadas ligeras
+    (sin report/snapshot enteros), cada cifra con su fuente entre
+    parentesis. Coste sin usage = desconocido, nunca cero."""
+    run = require_run(db)
+    rid = run["run_id"]
+    ahora = datetime.now(timezone.utc)
+    ahora_iso = ahora.isoformat(timespec="milliseconds")
+    t = db.execute(
+        "SELECT COUNT(*) total,"
+        " COALESCE(SUM(status='done'),0) done,"
+        " COALESCE(SUM(status='pending'),0) pending,"
+        " COALESCE(SUM(status='failed'),0) failed,"
+        " COALESCE(SUM(status IN ('running','blocked','review')"
+        "   AND (lease_expires_at IS NULL"
+        "        OR lease_expires_at>=?)),0) live,"
+        " COALESCE(SUM(status='running'"
+        "   AND (lease_expires_at IS NULL"
+        "        OR lease_expires_at>=?)),0) live_running,"
+        " COALESCE(SUM(status='blocked'"
+        "   AND (lease_expires_at IS NULL"
+        "        OR lease_expires_at>=?)),0) live_blocked,"
+        " COALESCE(SUM(status='review'"
+        "   AND (lease_expires_at IS NULL"
+        "        OR lease_expires_at>=?)),0) live_review,"
+        " COALESCE(SUM(status='blocked'),0) blocked,"
+        " COALESCE(SUM(status IN ('running','blocked','review')"
+        "   AND lease_expires_at IS NOT NULL"
+        "   AND lease_expires_at<?),0) expired"
+        " FROM tasks WHERE run_id=?",
+        (ahora_iso, ahora_iso, ahora_iso, ahora_iso, ahora_iso,
+         rid)).fetchone()
+    fcounts = {"confirmed": 0, "rejected": 0, "uncertain": 0,
+               "pending": 0}
+    for r in db.execute(
+            "SELECT CASE WHEN e.status='rejected' THEN 'rejected'"
+            " WHEN e.status='verified' THEN 'confirmed'"
+            " WHEN json_valid(e.meta)"
+            "  AND json_extract(e.meta,'$.verdict')='uncertain'"
+            "  THEN 'uncertain' ELSE 'pending' END k,"
+            " COUNT(*) c FROM events e"
+            " WHERE e.run_id=? AND e.type='finding'"
+            " AND (e.status='rejected' OR NOT EXISTS("
+            "  SELECT 1 FROM events s WHERE s.supersedes=e.seq"
+            "  AND s.status<>'rejected'"
+            "  AND (s.run_id=? OR s.run_id IS NULL)))"
+            " GROUP BY k", (rid, rid)):
+        fcounts[r["k"]] = r["c"]
+    ftotal = sum(fcounts.values())
+    sin_decidir = fcounts["pending"] + fcounts["uncertain"]
+    ag_total = ag_done = 0
+    familias = {}
+    fam_col = "family" if "family" in _cols(db, "agents") else "'muse'"
+    for r in db.execute(
+            f"SELECT status, {fam_col} fam, COUNT(*) c FROM agents"
+            " GROUP BY status, fam"):
+        ag_total += r["c"]
+        if r["status"] == "done":
+            ag_done += r["c"]
+        fam = r["fam"] or "muse"
+        familias[fam] = familias.get(fam, 0) + r["c"]
+    usage = _run_usage(db, run)
+    coverage = _cost_coverage(db, run)
+    if _cost_known(db, run):
+        usd = f"{usage['u']:.4f}".rstrip("0").rstrip(".")
+        if "." in usd and len(usd.split(".")[1]) < 2:
+            usd += "0"
+        coste = (f"Coste (usage): ${usd} registrado"
+                 f" · {usage['c']} filas usage"
+                 f" · cobertura {coverage['tasks_with_usage']}/"
+                 f"{coverage['tasks_done']} tareas hechas con usage"
+                 f" · tokens {usage['i'] + usage['o']}")
+    else:
+        coste = (f"Coste (usage): desconocido"
+                 f" · {usage['c']} filas usage"
+                 f" · cobertura {coverage['tasks_with_usage']}/"
+                 f"{coverage['tasks_done']} tareas hechas con usage"
+                 " · no consta, no es cero")
+    outbox_total = 0
+    outbox_estados = {}
+    if "dispatch_outbox" in _tables(db):
+        for r in db.execute(
+                "SELECT status, COUNT(*) c FROM dispatch_outbox"
+                " WHERE run_id=? GROUP BY status", (rid,)):
+            outbox_total += r["c"]
+            outbox_estados[r["status"]] = r["c"]
+    epoch = run["coordinator_epoch"] \
+        if "coordinator_epoch" in run.keys() else 0
+    ev = db.execute(
+        "SELECT COUNT(*) c, MAX(ts) mx FROM events WHERE run_id=?",
+        (rid,)).fetchone()
+    needs_q = db.execute(
+        "SELECT COUNT(*) c FROM events e WHERE e.run_id=?"
+        " AND e.type IN ('question','blocker','approval-request')"
+        " AND e.status<>'rejected' AND NOT EXISTS("
+        "  SELECT 1 FROM events s WHERE s.supersedes=e.seq"
+        "  AND s.status<>'rejected'"
+        "  AND (s.run_id=? OR s.run_id IS NULL))",
+        (rid, rid)).fetchone()["c"]
+    created = _expiry_dt(run["created_at"])
+    finished = _expiry_dt(run["finished_at"]) if run["finished_at"] \
+        else None
+    dur = _parte_dur(((finished or ahora) - created).total_seconds()) \
+        if created else "?"
+    estado = f"cerrado ({run['outcome']})" if run["finished_at"] \
+        else "en curso"
+    modo = "/".join(x for x in (run["mode"], run["level"]) if x) \
+        or "sin modo"
+    if run["finished_at"]:
+        siguiente = f"run cerrado ({run['outcome']})"
+    else:
+        partes = []
+        if t["expired"]:
+            partes.append(
+                f"reclamar o cerrar {t['expired']} con lease vencido")
+        if t["live"] or t["pending"]:
+            partes.append(
+                f"terminar {t['live']} en curso y"
+                f" {t['pending']} pendientes")
+        if sin_decidir:
+            partes.append(f"decidir {sin_decidir} hallazgos")
+        siguiente = "; ".join(partes) or \
+            "nada abierto en tareas/hallazgos; cierre e informe si aplica"
+    if t["blocked"] or needs_q:
+        necesita = (f"{t['blocked']} tareas bloqueadas"
+                    f" · {needs_q} preguntas/blockers vigentes"
+                    " (aprox.: sin convencion needs-human)")
+    else:
+        necesita = ("nada ahora (0 bloqueadas,"
+                    " 0 preguntas/blockers vigentes)")
+    if ev["mx"]:
+        last = _expiry_dt(ev["mx"])
+        hace = _parte_dur((ahora - last).total_seconds()) if last else "?"
+        frescura = f"{ev['mx'][:16].replace('T', ' ')} UTC (hace {hace})"
+    else:
+        frescura = "sin eventos en el run"
+    fam_txt = ", ".join(f"{k}={v}" for k, v in sorted(familias.items())) \
+        or "ninguna"
+    estados_txt = ", ".join(
+        f"{k} {v}" for k, v in sorted(outbox_estados.items())) \
+        or "ninguna"
+    lines = [
+        f"Enjambre (run): {_one_line(run['objective'], 90)}"
+        f" — {modo}, {estado}, {dur}",
+        f"Tareas (tasks): {t['done']}/{t['total']} hechas"
+        f" · en curso {t['live']} (running {t['live_running']},"
+        f" bloqueadas {t['live_blocked']},"
+        f" revision {t['live_review']})"
+        f" · lease vencido {t['expired']}"
+        f" · pendientes {t['pending']} · fallidas {t['failed']}",
+        f"Hallazgos (findings_view): {ftotal}"
+        f" · {fcounts['confirmed']} confirmados"
+        f" · {fcounts['rejected']} rechazados"
+        f" · {sin_decidir} sin decidir"
+        f" ({fcounts['pending']} sin verdict"
+        f" + {fcounts['uncertain']} inciertos)",
+        f"Agentes (agents): {ag_total} en total"
+        f" · {ag_done} terminados · familias {fam_txt}",
+        coste,
+        f"Despachos (dispatch_outbox): {outbox_total} intenciones"
+        f" ({estados_txt}) · epoch coordinador {epoch or 0}",
+        f"Siguiente (derivado de tasks/findings): {siguiente}",
+        f"Te necesita (tasks+events): {necesita}",
+        f"Ultimo evento (events.ts): {frescura}"
+        f" · {ev['c']} eventos en el run",
+    ]
+    return "\n".join(lines)
+
+
+def cmd_parte(db, a):
+    _emit(_parte_text(db))
+
+
 # Dominios de datos que integrity/restore exigen (668): un status
 # inventado, un verified sin verdict, JSON roto, coste negativo o
 # un BLOB en columna TEXT no son una pizarra integra aunque el
@@ -14019,6 +14496,9 @@ _DATA_ENUMS = [
     ("deliveries", "ack_impact",
      {"", "no-afecta", "ajusto", "bloqueado", "superado",
       "rechazado", "duplicado"}),
+    ("dispatch_outbox", "status",
+     {"intended", "spawn-unknown", "claimed", "done",
+      "superseded"}),
 ]
 # Listas JSON cuyos elementos son siempre textos (769): topics=
 # [1,2] parsea como lista pero rompe suscripciones/fanout.
@@ -14038,7 +14518,9 @@ _DATA_TS = [
     ("events", "ts"), ("deliveries", "created_at"),
     ("deliveries", "ack_at"), ("reservations", "created_at"),
     ("reservations", "expires_at"), ("usage", "ts"),
-    ("verdicts", "ts"),
+    ("verdicts", "ts"), ("tasks", "assigned_at"),
+    ("dispatch_outbox", "created_at"),
+    ("dispatch_outbox", "deadline_at"),
 ]
 _DATA_JSON = [
     ("agents", "topics", list), ("agents", "files", list),
@@ -14056,6 +14538,9 @@ _DATA_NONNEG = [
     ("run", "reconciled_seq"), ("agents", "last_seen_seq"),
     ("agents", "backfill_from_seq"), ("agent_seen", "last_seen_seq"),
     ("agent_topics", "since_seq"), ("agent_files", "since_seq"),
+    ("run", "coordinator_epoch"),
+    ("dispatch_outbox", "attempt"),
+    ("dispatch_outbox", "coordinator_epoch"),
 ]
 
 
@@ -15002,6 +15487,7 @@ def _build_parser_uncached():
 
     s = sub.add_parser("agent"); s.add_argument("name")
     s.add_argument("--role", required=True)
+    s.add_argument("--family", default=None)
     s.add_argument("--topics", default=""); s.add_argument("--files", default="")
     s.add_argument("--clear-topics", action="store_true")
     s.add_argument("--clear-files", action="store_true")
@@ -15134,17 +15620,6 @@ def _build_parser_uncached():
     s.add_argument("--agent-token", default=None)
     s.set_defaults(fn=cmd_claim_next)
 
-    s = sub.add_parser("dispatch-intent"); s.add_argument("agent")
-    s.add_argument("--by", default=None)
-    s.add_argument("--by-token", default=None)
-    s.add_argument("--clase", default="")
-    s.add_argument("--task", default=None)
-    s.add_argument("--entregable", default="")
-    s.add_argument("--zona", default="")
-    s.add_argument("--brief-hash", default="")
-    s.add_argument("--deadline-min", type=float, default=30)
-    s.set_defaults(fn=cmd_dispatch_intent)
-
     s = sub.add_parser("recover")
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--entregables-dir", default=".")
@@ -15255,6 +15730,21 @@ def _build_parser_uncached():
     s.set_defaults(fn=cmd_cost)
 
     s = sub.add_parser("report"); s.set_defaults(fn=cmd_report)
+
+    s = sub.add_parser("parte"); s.set_defaults(fn=cmd_parte)
+
+    s = sub.add_parser("dispatch-intent"); s.add_argument("task")
+    s.add_argument("--agent", required=True)
+    s.add_argument("--by", required=True)
+    s.add_argument("--attempt", type=int, default=None)
+    s.add_argument("--brief-hash", default=None)
+    s.add_argument("--brief-path", default=None)
+    s.add_argument("--deliverable", required=True)
+    s.add_argument("--deadline", required=True)
+    s.add_argument("--zone", default=None)
+    s.add_argument("--coordinator-epoch", type=int, default=None)
+    s.add_argument("--by-token", default=None)
+    s.set_defaults(fn=cmd_dispatch_intent)
 
     s = sub.add_parser("backup"); s.add_argument("path")
     s.add_argument("--force", action="store_true")

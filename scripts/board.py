@@ -5229,17 +5229,7 @@ def _piggyback_heartbeat(db, agent, run_id):
 _ESCANER_PUBLISH = None
 
 
-def _check_publish_sin_secretos(db, campos):
-    """614: la pizarra es memoria compartida; un secreto pegado
-    en summary/detail/evidence (o meta) se filtra a todos los
-    suscriptores y al snapshot. Escaner completo de
-    scripts/_escaner.py (fuente unica), importado perezoso solo
-    al publicar: medido ~0,13 s de import una vez por proceso
-    y ~10 ms de escaneo por campo tipico, asumible en publish
-    y sin coste para el resto de comandos. Ademas, un candidato
-    64hex cuyo sha256 casa con agents.token_hash es el token
-    de un agente aunque vaya pelado (forma de SHA-256). El
-    rechazo nunca imprime el valor."""
+def _escaner():
     global _ESCANER_PUBLISH
     if _ESCANER_PUBLISH is None:
         try:
@@ -5254,32 +5244,119 @@ def _check_publish_sin_secretos(db, campos):
             sys.modules.setdefault("_escaner", _mod)
             _spec.loader.exec_module(_mod)
         _ESCANER_PUBLISH = _mod
+    return _ESCANER_PUBLISH
+
+
+def _check_sin_secretos(db, campos, accion="publish"):
+    """Puerta unica de escritura (614/788/790/795): todo texto
+    que se persiste (evento, tarea, veredicto, agente, memoria,
+    run) pasa por el escaner completo de scripts/_escaner.py
+    UNA vez sobre el conjunto, no campo a campo: meta se
+    serializa con sus claves ({"password": <valor>} ya no
+    publica), los numeros cuentan como valor, la lista partida
+    y la etiqueta en un campo con el valor en otro se cazan
+    uniendo las hojas en orden, y topics/files/namespace son
+    campos como los demas. El token de un agente se busca
+    normalizado (mayusculas, partido por espacios/guiones,
+    letra pegada) contra agents.token_hash por ventana
+    deslizante de 64 hex; media token en campo identificador
+    (topics/namespace) se rechaza por contexto. El rechazo
+    nunca imprime el valor."""
+    hojas = []
+    representaciones = []
+
+    def recoger(obj):
+        if obj is None or isinstance(obj, bool):
+            return
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                hojas.append(str(k))
+                recoger(v)
+        elif isinstance(obj, (list, tuple)):
+            for v in obj:
+                recoger(v)
+        else:
+            hojas.append(str(obj))
+
     for campo, valor in campos:
-        if not valor:
+        if valor is None or valor == "" or valor == [] \
+                or valor == {}:
             continue
-        hallazgos = _ESCANER_PUBLISH.scan_secrets(valor)
-        if not hallazgos:
-            candidatos = re.findall(
-                r"(?<![0-9A-Za-z])[0-9a-fA-F]{64}"
-                r"(?![0-9A-Za-z])", valor)
-            if candidatos:
-                hashes = {fila[0] for fila in db.execute(
-                    "SELECT token_hash FROM agents "
-                    "WHERE token_hash IS NOT NULL")}
-                if any(hashlib.sha256(
-                        c.encode()).hexdigest() in hashes
-                        for c in candidatos):
+        recoger(valor)
+        if isinstance(valor, str):
+            representaciones.append(valor)
+        else:
+            representaciones.append(json.dumps(
+                valor, ensure_ascii=False, default=str))
+    if not hojas:
+        return
+    texto = "\n".join(representaciones)
+    # Hojas unidas: etiqueta en un campo + valor en otro y
+    # lista partida. Con meta enorme el JSON ya lleva pares
+    # clave/valor; duplicar hojas solo quemaba CPU (795).
+    if sum(len(h) for h in hojas) <= 20000:
+        # " ; " entre hojas: etiqueta+valor entre campos se
+        # caza (password ; <token>) sin fabricar una frase
+        # mnemonic/prosa artificial con las hojas seguidas.
+        texto += "\n" + " ; ".join(hojas)
+    hallazgos = _escaner().scan_secrets(texto)
+    if not hallazgos:
+        # Token de agente: ventana de 64 hex sobre el conjunto
+        # normalizado (sin separadores, minusculas).
+        normalizado = re.sub(
+            r"[^0-9a-z]", "", "".join(hojas).lower())
+        hashes = set()
+        try:
+            hashes = {fila[0] for fila in db.execute(
+                "SELECT token_hash FROM agents "
+                "WHERE token_hash IS NOT NULL")}
+        except Exception:  # pizarra aun sin tabla agents (init)
+            hashes = set()
+        if hashes and len(normalizado) >= 64:
+            es_hex = [c in "0123456789abcdef"
+                      for c in normalizado]
+            prefijo = [0]
+            for b in es_hex:
+                prefijo.append(prefijo[-1] + (1 if b else 0))
+            for i in range(len(normalizado) - 63):
+                if prefijo[i + 64] - prefijo[i] != 64:
+                    continue
+                if hashlib.sha256(
+                        normalizado[i:i + 64].encode()
+                ).hexdigest() in hashes:
                     hallazgos = [{"tipo": "token-agente",
                                   "linea": 1}]
-        if hallazgos:
-            detalle = ", ".join(
-                f"{h['tipo']} (linea {h['linea']})"
-                for h in hallazgos[:5])
-            raise SystemExit(
-                f"publish rechazado: posible secreto/PII en "
-                f"{campo}: {detalle}. Redacta el valor "
-                f"(sustituyelo por REDACTED) y reintenta; "
-                f"el valor no se ha publicado ni se imprime")
+                    break
+        if not hallazgos:
+            # Media token (32+ hex) en campo identificador: un
+            # topic/namespace no lleva hex largo legitimo; el
+            # sha va en meta.sha, no en el topic (795).
+            for campo, valor in campos:
+                if campo not in ("topics", "namespace",
+                                 "recipients"):
+                    continue
+                for hoja in ([valor] if isinstance(valor, str)
+                             else valor or []):
+                    if re.search(r"[0-9a-fA-F]{32,}",
+                                 str(hoja)):
+                        hallazgos = [{
+                            "tipo": "token-agente-parcial",
+                            "linea": 1}]
+                        break
+    if hallazgos:
+        detalle = ", ".join(
+            f"{h['tipo']} (linea {h['linea']})"
+            for h in hallazgos[:5])
+        campos_txt = "/".join(c for c, _v in campos)
+        raise SystemExit(
+            f"{accion} rechazado: posible secreto/PII en "
+            f"{campos_txt}: {detalle}. Redacta el valor "
+            f"(sustituyelo por REDACTED) y reintenta; "
+            f"el valor no se ha guardado ni se imprime")
+
+
+def _check_publish_sin_secretos(db, campos):
+    _check_sin_secretos(db, campos, "publish")
 
 
 def publish(db, author, type_, summary, severity="info",
@@ -5326,22 +5403,14 @@ def publish(db, author, type_, summary, severity="info",
     _check_clean(summary, "summary")
     _check_clean(detail or "", "detail")
     _check_clean(evidence or "", "evidence")
-    _meta_textos = []
-
-    def _recoger_meta(obj, ruta="meta"):
-        if isinstance(obj, str):
-            _meta_textos.append((ruta, obj))
-        elif isinstance(obj, dict):
-            for _k, _v in obj.items():
-                _recoger_meta(_v, f"{ruta}.{_k}")
-        elif isinstance(obj, (list, tuple)):
-            for _i, _v in enumerate(obj):
-                _recoger_meta(_v, f"{ruta}[{_i}]")
-
-    _recoger_meta(meta or {})
-    _check_publish_sin_secretos(
+    _check_sin_secretos(
         db, [("summary", summary), ("detail", detail or ""),
-             ("evidence", evidence or "")] + _meta_textos)
+             ("evidence", evidence or ""), ("meta", meta or {}),
+             ("topics", list(topics or [])),
+             ("files", list(files or [])),
+             ("namespace", namespace or ""),
+             ("recipients", list(recipients or []))],
+        "publish")
     if len(topics or []) > MAX_TOPICS_FILES or \
             len(files or []) > MAX_TOPICS_FILES:
         raise SystemExit(
@@ -5810,6 +5879,10 @@ def cmd_init(db, a):
         raise SystemExit(
             "init exige --objective real (no vacio ni placeholder"
             " tipo TODO)")
+    _check_sin_secretos(
+        db, [("objective", a.objective), ("repo", a.repo),
+             ("acceptance", a.acceptance), ("memory", a.memory),
+             ("reason", getattr(a, "reason", ""))], "init")
     with write_txn(db):
         existing = current_run(db)
         if existing and not a.force_new:
@@ -7114,6 +7187,10 @@ def cmd_close(db, a):
             raise SystemExit(
                 "informe final en el cierre exige --agent"
                 " <lider/coordinador> que lo firma")
+        _check_sin_secretos(
+            db, [("reason", a.reason),
+                 ("cost-unknown-reason", a.cost_unknown_reason),
+                 ("report", list(rep))], "close")
         # Informe en la pizarra en cualquier outcome si viene completo.
         report_seq = None
         if len(rep_given) == 3:
@@ -7318,6 +7395,7 @@ def cmd_remember(db, a):
         raise SystemExit(
             f"remember max {MAX_REMEMBER_CHARS} caracteres por entrada")
     _check_clean(text, "remember")
+    _check_sin_secretos(db, [("remember", text)], "remember")
     path = os.path.expanduser(path)
     parent = os.path.dirname(os.path.abspath(path))
     if not os.path.isdir(parent):
@@ -7497,6 +7575,10 @@ def cmd_agent(db, a):
             f"suscripciones por agente max {MAX_AGENT_SUBS}")
     validate_patterns(norm_topics(csv(a.topics)), "topic")
     validate_patterns(norm_files(csv(a.files)), "file")
+    _check_sin_secretos(
+        db, [("agent", a.name), ("role", a.role),
+             ("topics", csv(a.topics)),
+             ("files", csv(a.files))], "agent")
     warnings = []
     minted = None
     token_hash = (getattr(a, "token_hash", None) or "").strip() or None
@@ -7877,6 +7959,13 @@ def cmd_task(db, a):
             "titulo de tarea texto real obligatorio (no TODO/x/ok)")
     meta = strip_reserved(parse_meta(a.meta))
     _check_clean(meta, "meta")
+    _check_sin_secretos(
+        db, [("task", a.id), ("title", a.title),
+             ("detail", a.detail), ("meta", meta),
+             ("files", csv(a.files)),
+             ("namespace", a.namespace),
+             ("depends", csv(a.depends)),
+             ("parent", a.parent)], "task")
     depends = sorted(set(csv(a.depends)))
     if a.id in depends:
         raise SystemExit("tarea no puede depender de si misma")
@@ -8443,6 +8532,12 @@ def _evidence_declares_failure(evidence):
 def cmd_task_status(db, a):
     """Maquina de estados + todo dentro de write_txn con UPDATE
     condicionado a owner+token+status (sin TOCTOU zombie)."""
+    _check_sin_secretos(
+        db, [("evidence", getattr(a, "evidence", "")),
+             ("result", getattr(a, "result", "")),
+             ("cost-unknown-reason",
+              getattr(a, "cost_unknown_reason", ""))],
+        "task-status")
     run = require_open_run(db, "task-status")
     if a.status not in TASK_STATUSES:
         raise SystemExit(f"estado invalido: {a.status}")
@@ -8606,6 +8701,9 @@ def apply_verdict(db, seq, by, status, final_severity, reason,
     Autor != verificador con identidad normalizada. Re-verdict
     terminal (mismo estado incluido si cambia severidad o pisa
     rejected_by) exige evidencia nueva."""
+    _check_sin_secretos(
+        db, [("reason", reason), ("evidence", evidence)],
+        "verdict")
     run = require_open_run(db, "verdict/reject")
     if status not in VERDICT_STATUSES:
         raise SystemExit(f"veredicto invalido: {status} "
@@ -9044,6 +9142,7 @@ def cmd_reserve(db, a):
         raise SystemExit(
             f"reserve max {MAX_RESERVE_PATTERNS} patrones por comando")
     patterns = norm_files(csv(a.files))
+    _check_sin_secretos(db, [("files", patterns)], "reserve")
     validate_patterns(patterns, "file")
     if not patterns:
         raise SystemExit("reserve exige --files con patrones")
@@ -11064,6 +11163,10 @@ def cmd_cost(db, a):
             f" {MAX_COST_WORD_CHARS} caracteres, sin prefijo '__'"
             " (reservado a la pizarra)")
     force = bool(getattr(a, "force", False))
+    _check_sin_secretos(
+        db, [("provider", provider), ("model", model),
+             ("phase", phase_norm), ("idempotency-key", key)],
+        "cost")
     task_id = None if a.task in ("-", "none") else a.task
     duplicate = False
     warning = None

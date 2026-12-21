@@ -234,6 +234,17 @@ INDEXES = [
     ("idx_reservations_expires",
      "CREATE INDEX IF NOT EXISTS idx_reservations_expires"
      " ON reservations(expires_at)"),
+    # 799: superados del run sin escanear el run. El parcial
+    # idx_events_supersedes no cubre run_id/status y el
+    # planificador elegia idx_events_run_author (escaneo de los
+    # 60k del run por verdict/answer/publish-reply: 138 ms CPU
+    # con 0 filas frente a 0,13 ms indexado). Parcial covering
+    # (run_id, supersedes): seek por run y por run_id IS NULL,
+    # solo filas que superan a otro y no estan rechazadas.
+    ("idx_events_supersedes_run",
+     "CREATE INDEX IF NOT EXISTS idx_events_supersedes_run"
+     " ON events(run_id, supersedes)"
+     " WHERE supersedes IS NOT NULL AND status<>'rejected'"),
 ]
 
 EVENT_TYPES = {"discovery", "blocker", "question", "decision",
@@ -6318,11 +6329,12 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
                     "interface-change", "integration"):
             checks["phase0"] = has
     elif mode == "auditar":
-        fv = findings_view(db, light=True)
-        if not hard_only or any(
-                _seq_antes(d["seq"]) for k in fv for d in fv[k]):
+        fv = _findings_aggregate(db)
+        if not hard_only or (fv["total"]
+                             and _seq_antes(fv["min_seq"])):
             checks["findings_con_verdict"] = \
-                not fv["pending"] and not fv["uncertain"]
+                not fv["counts"]["pending"] \
+                and not fv["counts"]["uncertain"]
             # Confirmado exige retest verde de OTRO agente (no el
             # autor) posterior al verdict, o excepcion aprobada por
             # lider/verificador (approval scope
@@ -6372,7 +6384,8 @@ def _mode_criteria(db, run, mode, level, errors_after, errors_before,
                     and _clean_text(meta_of(e).get("coverage"), 10)
                     for e in _vigente_events(db, "disclosure"))
                 checks["cobertura_o_findings"] = bool(
-                    fv["confirmed"] or fv["rejected"] or cobertura)
+                    fv["confirmed"] or fv["counts"]["rejected"]
+                    or cobertura)
     elif mode == "refactorizar":
         zv = zones_view(db, light=True)
         all_tasks = [t for t in db.execute(
@@ -6646,8 +6659,9 @@ def _success_criteria_uncached(db, run, errors_after=None, errors_before=None):
         checks["integration_resuelta"] = all(
             meta_of(e).get("state") == "merged"
             for e in integrations)
-    fv = findings_view(db, light=True)
-    if (fv["pending"] or fv["uncertain"]) and not any(
+    fv = _findings_aggregate(db)
+    if (fv["counts"]["pending"] or fv["counts"]["uncertain"]) \
+            and not any(
             v is False and k.rsplit(":", 1)[-1]
             == "findings_con_verdict" for k, v in checks.items()):
         checks["findings_sin_verdict"] = False
@@ -6787,6 +6801,32 @@ def _ack_gate(db, run):
         "  ('rechazado','superado'))"
         " ORDER BY e.seq", (run["run_id"], run["run_id"]))]
     return pending + undelivered
+
+
+def _ack_gate_exists(db, run):
+    """800: bool(_ack_gate) sin materializar miles de pendientes
+    (report solo necesita el booleano): LIMIT 1 en ambas ramas,
+    misma semantica que _ack_gate."""
+    rid = run["run_id"]
+    if db.execute(
+            "SELECT 1 FROM deliveries d JOIN events e"
+            " ON e.seq=d.event_seq WHERE e.run_id=?"
+            " AND e.severity IN ('important','critical')"
+            " AND e.status<>'rejected' AND " + PENDING_ACK_SQL
+            + " LIMIT 1", (rid,)).fetchone():
+        return True
+    return db.execute(
+        "SELECT 1 FROM events e WHERE e.run_id=?"
+        " AND e.severity IN ('important','critical')"
+        " AND e.status<>'rejected'"
+        " AND NOT EXISTS (SELECT 1 FROM events s"
+        "  WHERE s.supersedes=e.seq AND s.status<>'rejected'"
+        "  AND (s.run_id=? OR s.run_id IS NULL))"
+        " AND NOT EXISTS (SELECT 1 FROM deliveries d"
+        "  WHERE d.event_seq=e.seq"
+        "  AND COALESCE(d.ack_impact,'') NOT IN"
+        "  ('rechazado','superado')) LIMIT 1",
+        (rid, rid)).fetchone() is not None
 
 
 
@@ -9031,6 +9071,86 @@ def cmd_ack_all(db, a):
          "pending_by_severity": pending})
 
 
+def _reservation_index(rows):
+    """802: indice de reservas ajenas para no pagar el producto
+    patrones x reservas bajo el write-lock (128 x 12.000 con el
+    indice por primer segmento: todo 'src/...' caia en el mismo
+    cubo y un glob inicial comparaba contra todas; ademas las
+    caches LRU de forma/segmentos, 8192, se desalojaban con
+    12.000 patrones distintos y se recomputaban por patron).
+
+    Dos podas sanas (condiciones necesarias de
+    _patterns_may_overlap, sin falsos negativos):
+    - prefijo literal completo: solo solapan reservas cuyo
+      prefijo literal es prefijo del patron, lo extiende, o no
+      tienen segmento literal (glob inicial);
+    - sufijo literal del glob: solo solapan reservas literales
+      (sin sufijo fijo, directorio), con sufijo vacio o con
+      sufijo compatible (uno termina en el otro)."""
+    by_prefix, by_trunc, wild = {}, {}, []
+    by_suffix, literal = {}, []
+    for i, row in enumerate(rows):
+        # Una pasada: prefijo literal y sufijo sin _pattern_shape
+        # entero por fila (12k filas bajo el lock).
+        pat = norm_path(row["pattern"])
+        segs = []
+        for seg in pat.split("/"):
+            if "*" in seg or "?" in seg or "[" in seg:
+                break
+            segs.append(seg)
+        segs = tuple(segs)
+        if segs:
+            by_prefix.setdefault(segs, []).append(i)
+            for k in range(1, len(segs) + 1):
+                by_trunc.setdefault((k, segs[:k]), []).append(i)
+        else:
+            wild.append(i)
+        if not _has_glob(pat):
+            literal.append(i)
+        else:
+            last_meta = max(pat.rfind(c) for c in "*?[")
+            last_meta = max(last_meta, pat.rfind("]"))
+            by_suffix.setdefault(pat[last_meta + 1:], []).append(i)
+    # Cola del sufijo para buscar "t termina en suffix" sin
+    # escanear todos los sufijos distintos por patron (guarda
+    # sufijos, no copias de listas de ids).
+    by_tail = {}
+    for suffix in by_suffix:
+        for n in range(1, min(8, len(suffix)) + 1):
+            by_tail.setdefault((n, suffix[-n:]), []).append(suffix)
+    return {"rows": rows, "by_prefix": by_prefix,
+            "by_trunc": by_trunc, "wild": wild,
+            "by_suffix": by_suffix, "by_tail": by_tail,
+            "literal": literal}
+
+
+def _reservation_candidates(index, pattern):
+    """Reservas que pueden solapar con pattern, en orden original
+    (el orden de conflictos del error no cambia)."""
+    cand = None
+    segs = _literal_segments(pattern)
+    if segs:
+        cand = set(index["wild"])
+        cand.update(index["by_trunc"].get((len(segs), segs), ()))
+        for k in range(1, len(segs)):
+            cand.update(index["by_prefix"].get(segs[:k], ()))
+    suffix = _pattern_shape(pattern)[3]
+    if suffix:
+        suf = set(index["literal"])
+        suf.update(index["by_suffix"].get("", ()))
+        # t sufijo de suffix (suffix termina en t): enumerar.
+        for k in range(1, len(suffix) + 1):
+            suf.update(index["by_suffix"].get(suffix[-k:], ()))
+        # t termina en suffix: misma cola.
+        n = min(8, len(suffix))
+        for t in index["by_tail"].get((n, suffix[-n:]), ()):
+            suf.update(index["by_suffix"][t])
+        cand = suf if cand is None else cand & suf
+    if cand is None:
+        return index["rows"]
+    return [index["rows"][i] for i in sorted(cand)]
+
+
 def cmd_reserve(db, a):
     """Reserva previa con dueno: --task exige tarea VIVA del propio
     agente (running/blocked/review y owner==agent, re-comprobado
@@ -9096,24 +9216,15 @@ def cmd_reserve(db, a):
                     f" {mine['task_id']}: no se mueve a"
                     f" {task_id or 'sin tarea'} en silencio;"
                     " release primero si de verdad cambia")
-        # 519: indice por primer segmento literal bajo el lock.
-        # Solo pueden solapar reservas con el mismo primer
-        # segmento literal o sin segmento literal (glob inicial);
-        # el resto ni se compara (antes 128 x todas las ajenas
-        # con _overlap por par dentro de write_txn).
-        by_first, wild, all_rows = {}, [], []
+        # 519/802: indice por prefijo literal completo + sufijo
+        # bajo el lock (ver _reservation_index): el resto ni se
+        # compara con _overlap dentro de write_txn.
         agent_norm = norm_agent(agent)
-        for row in db.execute(
+        all_rows = [row for row in db.execute(
                 "SELECT pattern,owner,expires_at FROM reservations"
-                " WHERE owner<>?", (agent,)):
-            if norm_agent(row["owner"]) == agent_norm:
-                continue
-            all_rows.append(row)
-            segs = _literal_segments(row["pattern"])
-            if segs:
-                by_first.setdefault(segs[0], []).append(row)
-            else:
-                wild.append(row)
+                " WHERE owner<>?", (agent,))
+            if norm_agent(row["owner"]) != agent_norm]
+        res_index = _reservation_index(all_rows)
         # 678: corte a 20 conflictos: enumerarlos todos contra
         # miles de reservas bajo el write-lock no aporta (el error
         # ya muestra 20) y un glob que solapa todo pagaba el NFA
@@ -9122,9 +9233,7 @@ def cmd_reserve(db, a):
         for p in patterns:
             if len(conflicts) >= 20:
                 break
-            segs = _literal_segments(p)
-            candidates = (wild + by_first.get(segs[0], [])) \
-                if segs else all_rows
+            candidates = _reservation_candidates(res_index, p)
             for row in candidates:
                 if len(conflicts) >= 20:
                     break
@@ -9471,38 +9580,108 @@ def findings_view(db, light=False):
                         lambda: _findings_view_uncached(db, light))
 
 
-
-def _audit_view_uncached(db, light=False):
-    fv = findings_view(db, light=light)
-    total = sum(len(fv[k]) for k in fv)
-    decided = len(fv["confirmed"]) + len(fv["rejected"])
+def _findings_aggregate_uncached(db):
+    """800: conteos/secuencias de findings sin materializar un
+    _event_view por finding (20k dicts de 15 columnas + meta para
+    que report/success/security contaran). Misma clasificacion que
+    _findings_view_uncached (superado no rechazado fuera, rechazado
+    conservado, uncertain por meta.verdict); solo se traen
+    seq/author/status/severity y el verdict extraido en SQL, y la
+    meta entera solo de los confirmados (los que la necesitan:
+    severidad final, bucket, retest)."""
+    run = current_run(db)
+    rid = run["run_id"] if run else None
+    sup = ("EXISTS (SELECT 1 FROM events s WHERE s.supersedes=e.seq"
+           " AND s.status<>'rejected'"
+           + ("" if rid is None else
+              " AND (s.run_id=? OR s.run_id IS NULL)") + ")")
+    run_cond = "e.run_id=?" if rid else "e.run_id IS NULL"
+    params = ((rid, rid) if rid else ())
+    counts = {"confirmed": 0, "uncertain": 0, "rejected": 0,
+              "pending": 0}
+    pending_seqs, uncertain_seqs, confirmed = [], [], []
     by_severity, by_bucket = {}, {}
-    for d in fv["confirmed"]:
-        sev = d["meta"].get("final_severity") or "sin-severidad"
-        by_severity[sev] = by_severity.get(sev, 0) + 1
-        bucket = d["meta"].get("bucket") or "sin-cubo"
-        by_bucket[bucket] = by_bucket.get(bucket, 0) + 1
-    retests = [dict(e) for e in _vigente_events(db, "test-result", light=light)]
+    alta_info = 0
+    min_seq = None
+    for seq, author, status, severity, meta, verdict in db.execute(
+            "SELECT e.seq,e.author,e.status,e.severity,e.meta,"
+            " CASE WHEN json_valid(e.meta)"
+            " THEN json_extract(e.meta,'$.verdict') END"
+            f" FROM events e WHERE {run_cond}"
+            f" AND e.type='finding'"
+            f" AND (e.status='rejected' OR NOT {sup})"
+            " ORDER BY e.seq", params):
+        if min_seq is None:
+            min_seq = seq
+        if status == "verified":
+            counts["confirmed"] += 1
+            m = public_meta({"meta": meta})
+            confirmed.append({"seq": seq, "author": author,
+                              "meta": m})
+            sev = m.get("final_severity") or "sin-severidad"
+            by_severity[sev] = by_severity.get(sev, 0) + 1
+            bucket = m.get("bucket") or "sin-cubo"
+            by_bucket[bucket] = by_bucket.get(bucket, 0) + 1
+            if m.get("final_severity") in ("alta", "critica") \
+                    and severity not in ("important", "critical"):
+                alta_info += 1
+        elif status == "rejected":
+            counts["rejected"] += 1
+        elif verdict == "uncertain":
+            counts["uncertain"] += 1
+            uncertain_seqs.append(seq)
+        else:
+            counts["pending"] += 1
+            pending_seqs.append(seq)
+    return {"counts": counts, "total": sum(counts.values()),
+            "pending_seqs": pending_seqs,
+            "uncertain_seqs": uncertain_seqs,
+            "confirmed": confirmed,
+            "confirmed_by_final_severity": by_severity,
+            "confirmed_by_bucket": by_bucket,
+            "confirmed_alta_info": alta_info,
+            "min_seq": min_seq}
+
+
+def _findings_aggregate(db):
+    return _view_cached(db, "findings_aggregate",
+                        lambda: _findings_aggregate_uncached(db))
+
+
+def _audit_view_uncached(db, light=False, include_findings=True):
+    # 800: el pipeline sale del agregado; la vista completa de
+    # findings solo se materializa si el llamante la devuelve
+    # (snapshot --audit), no para que report la tire.
+    agg = _findings_aggregate(db)
+    c = agg["counts"]
+    total = agg["total"]
+    decided = c["confirmed"] + c["rejected"]
+    run = current_run(db)
+    retests = _vigente_count(db, run["run_id"] if run else None,
+                             "test-result")
     return {
-        "pipeline": {"brutos": total, "pending": len(fv["pending"]),
-                     "uncertain": len(fv["uncertain"]),
-                     "confirmed": len(fv["confirmed"]),
-                     "rejected": len(fv["rejected"])},
+        "pipeline": {"brutos": total, "pending": c["pending"],
+                     "uncertain": c["uncertain"],
+                     "confirmed": c["confirmed"],
+                     "rejected": c["rejected"]},
         "verdict_coverage": round(decided / total, 3) if total else None,
-        "precision_decided": (round(len(fv["confirmed"]) / decided, 3)
+        "precision_decided": (round(c["confirmed"] / decided, 3)
                               if decided else None),
-        "precision_total": (round(len(fv["confirmed"]) / total, 3)
+        "precision_total": (round(c["confirmed"] / total, 3)
                             if total else None),
-        "confirmed_by_final_severity": by_severity,
-        "confirmed_by_bucket": by_bucket,
-        "sin_verdict": [d["seq"] for d in fv["pending"] + fv["uncertain"]],
-        "retests": len(retests),
-        "findings": fv,
+        "confirmed_by_final_severity":
+            agg["confirmed_by_final_severity"],
+        "confirmed_by_bucket": agg["confirmed_by_bucket"],
+        "sin_verdict": agg["pending_seqs"] + agg["uncertain_seqs"],
+        "retests": retests,
+        "findings": findings_view(db, light=light)
+        if include_findings else {},
     }
 
-def audit_view(db, light=False):
-    return _view_cached(db, ("audit_view", light),
-                        lambda: _audit_view_uncached(db, light))
+def audit_view(db, light=False, include_findings=True):
+    return _view_cached(
+        db, ("audit_view", light, include_findings),
+        lambda: _audit_view_uncached(db, light, include_findings))
 
 
 
@@ -9594,8 +9773,12 @@ def _research_view_uncached(db, light=False):
                 answers_by_q.setdefault(r["reply_to"], []).append(r)
     questions = []
     for q in question_rows:
-        d = _event_view(q)
-        chain_authors = _chain_authors(db, q)
+        # 800: en light solo seq/answered (los llamantes internos
+        # cuentan; el _event_view de 10k preguntas era materializar
+        # para tirar). Sin respuestas no se resuelve la cadena.
+        d = {"seq": q["seq"]} if light else _event_view(q)
+        answers = answers_by_q.get(q["seq"], ())
+        chain_authors = _chain_authors(db, q) if answers else ()
         # Responde una nota vigente con texto real de alguien que no
         # sea autor de la cadena de la pregunta ('ok' no responde).
         d["answered"] = any(
@@ -9603,7 +9786,7 @@ def _research_view_uncached(db, light=False):
             and not _authors_overlap(_chain_authors(db, r),
                                      chain_authors)
             and _clean_text(r["summary"], 2)
-            for r in answers_by_q.get(q["seq"], ()))
+            for r in answers)
         questions.append(d)
     sources_by_claim = {}
     for src in db.execute(
@@ -9615,7 +9798,8 @@ def _research_view_uncached(db, light=False):
     for c in _current_events(db, "type='claim'", light=light):
         if c["seq"] in superseded and c["status"] != "rejected":
             continue
-        d = _event_view(c)
+        d = ({"seq": c["seq"], "summary": c["summary"],
+              "meta": public_meta(c)} if light else _event_view(c))
         # Raices independientes por union-find: misma URL normalizada
         # (scheme/www/utm) o mismo grupo sin separadores = una raiz.
         src_rows = []
@@ -9657,7 +9841,9 @@ def _research_view_uncached(db, light=False):
     by_state = {}
     for c in claims:
         by_state[c["state"]] = by_state.get(c["state"], 0) + 1
-    protocols = [_event_view(e) for e in _vigente_events(db, "protocol", light=light)]
+    protocols = [({"seq": e["seq"]} if light else _event_view(e))
+                 for e in _vigente_events(db, "protocol",
+                                          light=light)]
     # Pre-registrado: la version sustantiva vigente ya existia antes
     # del primer trabajo HISTORICO (incluida exploracion previa con
     # hypothesis/experiment/note). Enmienda tras el trabajo que
@@ -9791,7 +9977,7 @@ def _security_view_uncached(db, light=False):
     no cubre confirmados posteriores). No-finding exige cobertura
     declarada en disclosure o informe final."""
     scopes = [_event_view(e) for e in _vigente_events(db, "security-scope", light=light)]
-    fv = findings_view(db, light=light)
+    fv = _findings_aggregate(db)
     pocs = [_event_view(e) for e in _vigente_events(db, "poc", light=light)]
     confirmed = fv["confirmed"]
     poc_ok, poc_missing, poc_seq = [], [], {}
@@ -9841,9 +10027,13 @@ def _security_view_uncached(db, light=False):
     if not confirmed:
         disclosure_done = bool(latest) and latest["meta"].get(
             "status") == "no-finding"
-    all_scopes = [e for e in _current_events(
-        db, "type='security-scope' AND status<>'rejected'")]
-    scope_seq = all_scopes[0]["seq"] if all_scopes else None
+    _run = current_run(db)
+    _rid = _run["run_id"] if _run else None
+    scope_seq = db.execute(
+        "SELECT MIN(seq) FROM events WHERE type='security-scope'"
+        " AND status<>'rejected' AND "
+        + ("run_id=?" if _rid else "run_id IS NULL"),
+        (_rid,) if _rid else ()).fetchone()[0]
     # Coverage solo certifica en el disclosure no-finding vigente
     # posterior al scope (un draft previo no), o informe final
     # posterior al scope.
@@ -9866,8 +10056,8 @@ def _security_view_uncached(db, light=False):
     return {"scopes": scopes, "scope": bool(scopes),
             "scope_before_findings": scope_before,
             "confirmed": [f["seq"] for f in confirmed],
-            "pending": [f["seq"] for f in fv["pending"]],
-            "uncertain": [f["seq"] for f in fv["uncertain"]],
+            "pending": fv["pending_seqs"],
+            "uncertain": fv["uncertain_seqs"],
             "pocs": pocs, "poc_ok": poc_ok, "poc_missing": poc_missing,
             "disclosures": disclosures,
             "disclosure_covered": sorted(covered),
@@ -10280,21 +10470,10 @@ def cmd_context(db, a):
         if prefilter else ""
     if not prefilter:
         params = []
-    # Explicito ajeno o no-lista: fuera en SQL (fail-closed igual
-    # que el chequeo Python de abajo, que se conserva).
-    explicit_guard = (
-        " AND NOT (e.meta LIKE '%\"recipients\"%'"
-        "  AND json_valid(e.meta) AND"
-        "  COALESCE(json_type(e.meta,'$._board.recipients'),'') IN"
-        "  ('text','integer','real','true','false','object'))"
-        " AND NOT (e.meta LIKE '%\"recipients\"%'"
-        "  AND json_valid(e.meta)"
-        "  AND json_type(e.meta,'$._board.recipients')='array'"
-        "  AND NOT EXISTS(SELECT 1 FROM deliveries d"
-        "   WHERE d.event_seq=e.seq AND d.recipient=?)"
-        "  AND NOT EXISTS(SELECT 1 FROM"
-        "   json_each(json_extract(e.meta,'$._board.recipients')) je"
-        "   WHERE je.value=?))")
+    # 803: sin guarda SQL de explicitos ajenos: era prefiltro
+    # redundante (el chequeo Python de abajo, fail-closed, se
+    # conserva y decide igual) y pagaba 2 meta LIKE + json_each
+    # por cada evento del run en context sin match.
     q = ("SELECT e.seq,e.namespace,e.meta,e.topics,e.files,"
          "e.task_id,e.type,"
          " EXISTS(SELECT 1 FROM deliveries d"
@@ -10306,9 +10485,9 @@ def cmd_context(db, a):
          " AND NOT EXISTS(SELECT 1 FROM events s"
          "  WHERE s.supersedes=e.seq AND s.status<>'rejected'"
          "  AND (s.run_id=? OR s.run_id IS NULL))"
-         + explicit_guard + candidate +
+         + candidate +
          f" ORDER BY e.seq {order}")
-    qparams = [agent, rid, since, ns_key, rid, agent, agent, *params]
+    qparams = [agent, rid, since, ns_key, rid, *params]
     relevant, truncated = [], False
     for e in db.execute(q, qparams):
         e_ns = norm_topic(e["namespace"] or "")
@@ -11226,35 +11405,61 @@ def _cmd_report_uncached(db, a):
     st = board_state(db)
     run = st["run"] or {}
     rid = run.get("run_id")
-    ack = db.execute(
-        "SELECT COUNT(*) total, SUM(d.ack_at IS NOT NULL) acked"
-        " FROM deliveries d JOIN events e ON e.seq=d.event_seq"
-        " WHERE e.run_id=?", (rid,)).fetchone()
+    # 800: una pasada de deliveries (recipient x severity) da
+    # total/acked, por severidad y por agente; antes eran 4 joins
+    # deliveries-eventos de 100k filas (ack, del_by_sev, fanout,
+    # por agente) mas latencia con IN-subquery.
+    ack_total = ack_acked = 0
+    del_by_sev = {}
+    _del_by_recipient = {}
+    for r in db.execute(
+            "SELECT d.recipient, e.severity, COUNT(*) total,"
+            " SUM(d.ack_at IS NOT NULL) acked FROM deliveries d"
+            " JOIN events e ON e.seq=d.event_seq WHERE e.run_id=?"
+            " GROUP BY d.recipient, e.severity", (rid,)):
+        ack_total += r["total"]
+        ack_acked += r["acked"] or 0
+        sev = del_by_sev.setdefault(
+            r["severity"], {"total": 0, "acked": 0})
+        sev["total"] += r["total"]
+        sev["acked"] += r["acked"] or 0
+        tot, ackd = _del_by_recipient.get(r["recipient"], (0, 0))
+        _del_by_recipient[r["recipient"]] = (
+            tot + r["total"], ackd + (r["acked"] or 0))
+    ack = {"total": ack_total, "acked": ack_acked}
     lat = db.execute(
         "SELECT AVG((julianday(d.ack_at)-julianday(d.created_at))*86400) s"
-        " FROM deliveries d JOIN agents ag ON ag.name=d.recipient"
-        " WHERE d.ack_at IS NOT NULL AND ag.status<>'planned'"
-        " AND d.ack_impact<>'superado'"
-        " AND d.event_seq IN (SELECT seq FROM events WHERE run_id=?)",
+        " FROM deliveries d JOIN events e ON e.seq=d.event_seq"
+        " JOIN agents ag ON ag.name=d.recipient"
+        " WHERE e.run_id=? AND d.ack_at IS NOT NULL"
+        " AND ag.status<>'planned' AND d.ack_impact<>'superado'",
         (rid,)).fetchone()["s"]
-    dur = db.execute(
-        "SELECT (julianday(MAX(ts))-julianday(MIN(ts)))*86400 s"
-        " FROM events WHERE run_id=?", (rid,)).fetchone()["s"]
+    # 800: una pasada de eventos da conteo, info, duracion, fin e
+    # important base (antes 5 escaneos del run: dur, important_seqs
+    # materializado, MAX(ts), COUNT, info).
+    ev = db.execute(
+        "SELECT COUNT(*) c, SUM(severity='info') info,"
+        " MIN(ts) mn, MAX(ts) mx,"
+        " SUM(type IN ('discovery','finding')"
+        "     AND severity IN ('important','critical')) imp"
+        " FROM events WHERE run_id=?", (rid,)).fetchone()
+    n_events = ev["c"]
+    info_n = ev["info"] or 0
+    dur = None
+    if ev["mn"] and ev["mx"]:
+        try:
+            dur = (datetime.fromisoformat(ev["mx"])
+                   - datetime.fromisoformat(ev["mn"])).total_seconds()
+        except (ValueError, TypeError):
+            dur = None  # ts legado invalido: julianday daba NULL
+    fv = _findings_aggregate(db)
     # important_findings real: discovery/finding important+ o finding
-    # confirmado alta/critica, sin duplicar seq.
-    important_seqs = {r[0] for r in db.execute(
-        "SELECT seq FROM events WHERE run_id=? AND type IN"
-        " ('discovery','finding')"
-        " AND severity IN ('important','critical')", (rid,))}
-    fv = findings_view(db, light=True)
-    for d in fv["confirmed"]:
-        if d["meta"].get("final_severity") in ("alta", "critica"):
-            important_seqs.add(d["seq"])
+    # confirmado alta/critica, sin duplicar seq (el confirmado
+    # alta/critica con severity info es el unico que suma al base).
+    important_n = (ev["imp"] or 0) + fv["confirmed_alta_info"]
     wall = None
     if run.get("created_at"):
-        end = run.get("finished_at") or db.execute(
-            "SELECT MAX(ts) m FROM events WHERE run_id=?",
-            (rid,)).fetchone()["m"]
+        end = run.get("finished_at") or ev["mx"]
         if end:
             wall = round((datetime.fromisoformat(end)
                           - datetime.fromisoformat(run["created_at"]))
@@ -11299,23 +11504,11 @@ def _cmd_report_uncached(db, a):
             " WHERE run_id=? AND task_id IS NOT NULL"
             " GROUP BY task_id", (rid,))}
     done_n = sum(1 for t in st["tasks"] if t["status"] == "done")
-    decided = len(fv["confirmed"]) + len(fv["rejected"])
-    total_findings = sum(len(fv[k]) for k in fv)
+    decided = fv["counts"]["confirmed"] + fv["counts"]["rejected"]
+    total_findings = fv["total"]
     rv = research_view(db, light=True)
     claims_ok = sum(1 for c in rv["claims"]
                     if c["independent_sources"] >= 2)
-    n_events = db.execute(
-        "SELECT COUNT(*) c FROM events WHERE run_id=?",
-        (rid,)).fetchone()["c"]
-    info_n = db.execute(
-        "SELECT COUNT(*) c FROM events WHERE run_id=?"
-        " AND severity='info'", (rid,)).fetchone()["c"]
-    del_by_sev = {r["severity"]: {"total": r["total"], "acked": r["acked"] or 0}
-                  for r in db.execute(
-                      "SELECT e.severity, COUNT(*) total,"
-                      " SUM(d.ack_at IS NOT NULL) acked FROM deliveries d"
-                      " JOIN events e ON e.seq=d.event_seq"
-                      " WHERE e.run_id=? GROUP BY e.severity", (rid,))}
     undelivered_important = db.execute(
         "SELECT COUNT(*) c FROM events e WHERE e.run_id=?"
         " AND e.severity IN ('important','critical')"
@@ -11330,7 +11523,7 @@ def _cmd_report_uncached(db, a):
     run_row = current_run(db)
     criteria = success_criteria(db, run_row) if run else {}
     if run_row:
-        criteria["acks_important"] = not _ack_gate(db, run_row)
+        criteria["acks_important"] = not _ack_gate_exists(db, run_row)
         criteria["coste_registrado_o_motivo"] = bool(
             cost_known or run_row["cost_unknown_reason"])
         criteria["informe_final"] =             _valid_final_report(db, run_row) is not None
@@ -11351,13 +11544,6 @@ def _cmd_report_uncached(db, a):
     _ev_by_author = {r["author"]: r["c"] for r in db.execute(
         "SELECT author, COUNT(*) c FROM events WHERE run_id=?"
         " GROUP BY author", (rid,))}
-    _del_by_recipient = {
-        r["recipient"]: (r["total"], r["acked"] or 0)
-        for r in db.execute(
-            "SELECT d.recipient, COUNT(*) total,"
-            " SUM(d.ack_at IS NOT NULL) acked FROM deliveries d"
-            " JOIN events e ON e.seq=d.event_seq WHERE e.run_id=?"
-            " GROUP BY d.recipient", (rid,))}
     agents_report = {
         r["name"]: {
             "events": _ev_by_author.get(r["name"], 0),
@@ -11407,20 +11593,21 @@ def _cmd_report_uncached(db, a):
                                 if n_events else None),
             "avg_ack_seconds": round(lat, 2) if lat is not None else None},
         "audit_precision": {
-            "confirmed": len(fv["confirmed"]),
-            "rejected": len(fv["rejected"]),
-            "uncertain": len(fv["uncertain"]),
-            "pending": len(fv["pending"]),
+            "confirmed": fv["counts"]["confirmed"],
+            "rejected": fv["counts"]["rejected"],
+            "uncertain": fv["counts"]["uncertain"],
+            "pending": fv["counts"]["pending"],
             "total": total_findings,
             "decided": decided,
-            "precision": (round(len(fv["confirmed"]) / total_findings, 3)
+            "precision": (round(fv["counts"]["confirmed"] / total_findings, 3)
                           if total_findings else None),
-            "precision_decided": (round(len(fv["confirmed"]) / decided, 3)
+            "precision_decided": (round(fv["counts"]["confirmed"] / decided, 3)
                                   if decided else None),
             "verdict_coverage": (round(decided / total_findings, 3)
                                  if total_findings else None)},
-        "audit_pipeline": {k: v for k, v in audit_view(db, light=True).items()
-                           if k != "findings"},
+        "audit_pipeline": {k: v for k, v in audit_view(
+            db, light=True, include_findings=False).items()
+            if k != "findings"},
         "research_coverage": {
             "questions_answered": rv["questions_answered"],
             "questions_total": rv["questions_total"],
@@ -11453,7 +11640,7 @@ def _cmd_report_uncached(db, a):
         "deliveries": ack["total"], "acked": ack["acked"] or 0,
         "avg_ack_seconds": round(lat, 2) if lat is not None else None,
         "duration_seconds": round(dur, 1) if dur is not None else None,
-        "important_findings": len(important_seqs),
+        "important_findings": important_n,
         "unacked_important": len(st["unacked"]),
         "task_durations": {
             t["id"]: (round((datetime.fromisoformat(t["finished_at"])

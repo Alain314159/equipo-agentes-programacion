@@ -19,9 +19,16 @@ la version fijada; si no, se instala en un venv local cacheado
 medidos (v08) y se imprimen timings por archivo; el smoke de docs
 (test_auditoria_docs, bloques README) corre en una sola pata de la
 matriz (--docs-python), no en las cuatro.
+
+801: pesos del perfil R4 v08 (los de R3 dejaban shards medidos de
+49,6 vs 135,1 s CPU: auditoria_board ya no pesa 137 sino ~25) y
+CPU de hijos por rusage con presupuesto por archivo: si un archivo
+supera 4x su peso + 30 s, la deriva se nombra y CI sale rojo para
+actualizar PESOS, en vez de desequilibrar los shards en silencio.
 """
 import argparse
 import os
+import resource
 import shutil
 import subprocess
 import sys
@@ -29,19 +36,39 @@ import time
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 RUFF_VERSION = "0.17.8"
-# Pesos CPU aproximados por archivo (perfil v08, segundos) para
-# repartir shards equilibrados; el resto pesa 1.
+# Pesos CPU aproximados por archivo (perfil R4 v08, segundos de
+# CPU de hijos) para repartir shards equilibrados; el resto pesa
+# PESO_DEFECTO (resto medido: 31 archivos, 44,2 s, ~1,4 de media).
+PESO_DEFECTO = 2
 PESOS = {
-    "test_auditoria_board.py": 137,
-    "test_auditoria_mcp.py": 38,
-    "test_board_mcp.py": 31,
-    "test_auditoria_docs.py": 13,
-    "test_board.py": 12,
-    "test_fix_c08_gemini.py": 10,
+    "test_auditoria_mcp.py": 34,
+    "test_board_mcp.py": 29,
+    "test_auditoria_board.py": 25,
+    "test_auditoria_docs.py": 16,
+    "test_fix3_e07_mcp_aux.py": 11,
     "test_escaner_bloque_comun.py": 7,
+    "test_board_restore_serve.py": 6,
+    "test_board.py": 6,
+    "test_fix_c08_gemini.py": 6,
     "test_fix2_d06_gemini_pr.py": 6,
-    "test_board_restore_serve.py": 5,
+    "test_fix4_f08.py": 4,
 }
+
+
+def peso(name):
+    return PESOS.get(name, PESO_DEFECTO)
+
+
+def presupuesto_cpu(name):
+    """Techo CPU por archivo (801): 4x el peso + 30 s de margen
+    para runners mas lentos; una regresion de orden de magnitud
+    (o pesos caducos como los 137 de R3) lo supera."""
+    return peso(name) * 4 + 30
+
+
+def _cpu_hijos():
+    r = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return r.ru_utime + r.ru_stime
 DOCS_FILE = "test_auditoria_docs.py"
 
 
@@ -57,10 +84,10 @@ def shard_files(index, total):
     shards = [[] for _ in range(total)]
     loads = [0] * total
     for name in sorted(test_files(),
-                       key=lambda f: (-PESOS.get(f, 3), f)):
+                       key=lambda f: (-peso(f), f)):
         i = min(range(total), key=lambda k: loads[k])
         shards[i].append(name)
-        loads[i] += PESOS.get(name, 3)
+        loads[i] += peso(name)
     return sorted(shards[index])
 
 
@@ -122,19 +149,27 @@ def tests(shard=None, python_version=None, docs_python=None):
     failures = []
     for name in files:
         module = "tests." + name[:-3]
-        cpu0 = time.process_time()
+        cpu0 = _cpu_hijos()
         wall0 = time.time()
         rc = run_step([sys.executable, "-m", "unittest", module],
                       timeout=1800)
-        timings.append((name, time.process_time() - cpu0,
-                        time.time() - wall0, rc))
+        cpu = _cpu_hijos() - cpu0
+        timings.append((name, cpu, time.time() - wall0, rc))
         if rc:
             failures.append(name)
-    print("\n== timings por archivo (CPU del padre no incluye hijos; "
-          "wall si) ==")
-    for name, _cpu, wall, rc in sorted(timings, key=lambda t: -t[2]):
-        print(f"{wall:8.1f}s wall  {'OK ' if rc == 0 else 'FAIL'}  {name}")
-    print(f"total wall {sum(t[2] for t in timings):.1f}s, "
+        if cpu > presupuesto_cpu(name):
+            print(f"PRESUPUESTO CPU superado: {name} {cpu:.1f}s CPU "
+                  f"> {presupuesto_cpu(name)}s (peso {peso(name)}): "
+                  "actualiza PESOS con el perfil medido (801)",
+                  file=sys.stderr)
+            failures.append(name + " (presupuesto CPU)")
+    print("\n== timings por archivo (CPU de hijos, rusage; "
+          "wall entre parentesis) ==")
+    for name, cpu, wall, rc in sorted(timings, key=lambda t: -t[1]):
+        print(f"{cpu:8.1f}s CPU ({wall:6.1f}s wall)  "
+              f"{'OK ' if rc == 0 else 'FAIL'}  {name}")
+    print(f"total CPU hijos {sum(t[1] for t in timings):.1f}s, "
+          f"total wall {sum(t[2] for t in timings):.1f}s, "
           f"{len(files)} archivos, fallos: {failures or 'ninguno'}")
     return 1 if failures else 0
 

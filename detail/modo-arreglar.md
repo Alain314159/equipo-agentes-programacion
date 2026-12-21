@@ -14,7 +14,7 @@ pizarra ni ceremonia.**
    como regresion.
 Fuera: especificacion, opciones, contratos, reservas, revision por defecto.
 Revisor fresco solo si riesgo (datos, seguridad, interfaz compartida,
-concurrencia) o diff no pequeno. Gemini segunda opinion opcional.
+concurrencia) o diff no pequeno. Segunda opinion de otro agente Muse opcional.
 
 **Causa desconocida o intermitente: 1 escritor + diagnostico cientifico.**
 Sin reproduccion no hay arreglo; sin explicacion no se toca codigo.

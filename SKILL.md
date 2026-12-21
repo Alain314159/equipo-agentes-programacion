@@ -186,12 +186,13 @@ La metrica inicial vs final alimenta el triaje.
   lint -> tests dirigidos -> tests de contrato -> screenshot si hay UI ->
   CI completo -> solo entonces revision IA por riesgo. Evidencia exacta
   de que corrio y que no; verde de compilacion no prueba dispositivo real.
-- **Gemini gratis como segunda mirada** (ver `detail/gemini.md`): mapas,
-  casos borde, clasificacion de CI, triaje, revision visual, segunda
-  opinion de diff. Sale bien a la primera con autoauditoria en el prompt
-  o no se delega; si >30% hay que rehacerlo, dejar de delegar eso.
+- **Segunda mirada con agentes Muse** (sin Gemini, orden
+  2026-12-20: todo lo hace Muse; `detail/gemini.md` es legado y
+  no se despacha a Gemini): mapas, casos borde, clasificacion de
+  CI, triaje, revision visual, segunda opinion de diff, con
+  agente ciego/fresco segun el riesgo.
 - **Metricas de coste por exito**: pared y tiempo-agente, tokens
-  Muse vs Gemini, errores antes/despues, ruido de coordinacion.
+  por agente, errores antes/despues, ruido de coordinacion.
   Si el equipo no multiplica segun los datos, ese modo pasa a solo;
   coordinar >~15-20% sin cazar errores: disolver.
 

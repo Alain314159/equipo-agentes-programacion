@@ -99,8 +99,8 @@ de CVE reales; fuzzing y SAST apenas se solapan; auditor IA sin filtro
    Disposicion cerrada: verdadero positivo / falso positivo / riesgo
    aceptado con caducidad / no aplica; desestimar exige camino roto
    probado, no duda. Hallazgo de comportamiento sin reproduccion
-   ejecutada = maximo incierto, nunca confirmado. Gemini como critico
-   cruzado solo sobre confirmados.
+   ejecutada = maximo incierto, nunca confirmado. Critico cruzado
+   (otro agente Muse ciego) solo sobre confirmados.
 5. **Variantes**: tras cada confirmado, buscar la clase entera en todo
    el codigo antes de cerrar (metodo Project Zero). Causa raiz, no
    instancia.

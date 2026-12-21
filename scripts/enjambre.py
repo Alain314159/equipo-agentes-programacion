@@ -3149,7 +3149,7 @@ def verify(db):
             "advisories": advisories, "report": rep}
 
 
-# --- Kit ciego Capy 1: verificador de otra familia (fix4-f13) ---
+# --- Kit ciego Capy 1: verificador Muse ciego (fix4-f13) ---
 _KIT_CIEGO_MOD = None
 
 
@@ -3167,37 +3167,45 @@ def _kit_ciego_modulo():
 
 def kit_ciego_para_verificar(finding, familia_buscador, db=None,
                              autor=None, autor_token=None):
-    """Kit congelado + prompt ciego para la familia contraria.
+    """Kit congelado + prompt ciego para otro agente Muse.
 
-    Produccion fail-closed: exigir_escaner_existente=True (la
-    carpeta scripts/ viaja junta; sin _escaner.py no se verifica
-    a ciegas con el respaldo minimo). Con db+autor publica el
-    sha256 del kit en la pizarra (meta, topic kit-ciego) junto a
-    la familia verificadora; el prompt NO se publica: va solo al
-    worker de la otra familia. Familia desconocida: ValueError
-    antes de construir nada (la independencia no se adivina)."""
+    Orden 2026-12-20: nada despacha a Gemini; todo lo hace
+    Muse. El verificador es otro agente Muse sin las notas del
+    buscador, con el mismo kit congelado+hash+control.
+    Limitacion declarada: es la misma familia de modelos, la
+    independencia viene de la ceguera (solo la prueba), no de
+    otra familia. Produccion fail-closed:
+    exigir_escaner_existente=True (la carpeta scripts/ viaja
+    junta; sin _escaner.py no se verifica a ciegas con el
+    respaldo minimo). Con db+autor publica el sha256 del kit en
+    la pizarra (meta, topic kit-ciego); el prompt NO se publica:
+    va solo al agente verificador. familia_buscador se conserva
+    como registro de quien encontro el finding."""
     if bool(db) != bool(autor):
         raise ValueError("kit ciego: db y autor van juntos o ninguno")
     kc = _kit_ciego_modulo()
-    familia = kc.familia_verificadora(familia_buscador)
     kit = kc.construir_kit(finding)
     kc.exigir_kit_limpio(kit, exigir_escaner_existente=True)
     salida = {
         "ok": True,
         "kit": kit,
         "sha256": kit["sha256"],
-        "familia_verificadora": familia,
+        "verificador": "agente-claude-ciego",
+        "familia_buscador": familia_buscador,
+        "limitacion": "misma familia de modelos: independencia "
+                      "por ceguera (sin notas del buscador), "
+                      "kit congelado y control, no por familia",
         "campos_excluidos": kc.campos_excluidos(finding),
-        "prompt": kc.prompt_verificador(kit, familia_buscador),
+        "prompt": kc.prompt_verificador(kit, "claude"),
     }
     if db:
         meta = {"kit_ciego_sha256": kit["sha256"],
                 "kit_ciego_id": kit["id"],
-                "familia_verificadora": familia}
+                "verificador": "agente-claude-ciego"}
         salida["publicado"] = board(
             db, "publish", autor, "note",
             f"kit ciego {kit['id']} congelado para verificador "
-            f"{familia}: sha256 {kit['sha256']}",
+            f"Muse ciego: sha256 {kit['sha256']}",
             "--topics", "kit-ciego",
             "--meta", json.dumps(meta, ensure_ascii=False),
             env=({"ENJAMBRE_AGENT_TOKEN": autor_token}
@@ -3391,7 +3399,8 @@ if __name__ == "__main__":
     ap.add_argument("--by")
     ap.add_argument("--familia-buscador",
                     help="kit-ciego: familia que encontro el finding "
-                         "(claude|gemini); verifica la contraria")
+                         "(registro); verifica otro agente Muse "
+                         "ciego, sin despachar a Gemini")
     ap.add_argument("--autor",
                     help="kit-ciego: agente que publica el sha256 "
                          "en la pizarra (con --db; token en "

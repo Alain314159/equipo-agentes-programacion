@@ -35,7 +35,7 @@ coherencia; despues escala el equipo por zonas reales.
   solo con vigencia verificada (EOL, releases), nada en declive; ADR
   corto por eleccion.
 La lectura de fase 0 paraleliza libre; exploradores segun frentes reales.
-Primer mapa del proyecto lo crea Gemini y los exploradores lo verifican.
+Primer mapa del proyecto lo crea un agente Muse y los exploradores lo verifican.
 
 Metodo de fase 0 (precedente, hotspot, vigencia), con registro:
 - **Precedente**: buscar 2-3 analogos y puntuar cercania funcional,

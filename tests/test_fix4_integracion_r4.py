@@ -45,9 +45,13 @@ def finding():
 
 
 class KitCiegoConectadoTest(unittest.TestCase):
-    def test_familia_contraria_y_prompt_ciego(self):
+    def test_verificador_claude_ciego_y_prompt_sin_notas(self):
+        # Orden 2026-12-20: nada a Gemini; otro agente Muse
+        # ciego, limitacion de misma familia declarada.
         r = enjambre.kit_ciego_para_verificar(finding(), "claude")
-        self.assertEqual(r["familia_verificadora"], "gemini")
+        self.assertEqual(r["verificador"], "agente-claude-ciego")
+        self.assertIn("misma familia", r["limitacion"])
+        self.assertNotIn("gemini", json.dumps(r).lower())
         self.assertEqual(r["sha256"], r["kit"]["sha256"])
         self.assertIn("notas", r["campos_excluidos"])
         for sesgo in ("NOTA-SECRETA-DEL-BUSCADOR", "agente-buscador",
@@ -55,11 +59,7 @@ class KitCiegoConectadoTest(unittest.TestCase):
             self.assertNotIn(sesgo, r["prompt"])
         self.assertIn(r["sha256"], r["prompt"])
         r2 = enjambre.kit_ciego_para_verificar(finding(), "gemini")
-        self.assertEqual(r2["familia_verificadora"], "claude")
-
-    def test_familia_desconocida_no_se_adivina(self):
-        with self.assertRaises(ValueError):
-            enjambre.kit_ciego_para_verificar(finding(), "gpt")
+        self.assertEqual(r2["verificador"], "agente-claude-ciego")
 
     def test_db_y_autor_van_juntos(self):
         with self.assertRaises(ValueError):
@@ -123,7 +123,8 @@ class KitCiegoConectadoTest(unittest.TestCase):
             capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         out = json.loads(r.stdout)
-        self.assertEqual(out["familia_verificadora"], "gemini")
+        self.assertEqual(out["verificador"], "agente-claude-ciego")
+        self.assertNotIn("gemini", r.stdout.lower())
         self.assertNotIn("NOTA-SECRETA", r.stdout)
         resp = os.path.join(d, "respuesta.txt")
         with open(resp, "w", encoding="utf-8") as fh:

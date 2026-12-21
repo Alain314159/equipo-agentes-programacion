@@ -1,6 +1,11 @@
 <!-- Detail de SKILL.md (carga progresiva): leer entero tras enrutar; no cargar los demas modos. -->
 
-## Gemini como segundo par de ojos
+## Gemini como segundo par de ojos (legado, no despachar)
+
+Orden 2026-12-20: todo lo hace Muse; nada despacha a Gemini por
+defecto. Este detail y `scripts/gemini_worker.py` quedan como
+legado hasta evaluarlos en el ciclo que-sobra; el flujo nuevo usa
+agentes Muse (verificador ciego en `detail/verificacion.md`).
 
 `scripts/gemini_worker.py` usa el conector Gemini existente (clave en el
 conector, nunca en codigo ni argumentos). Modos: `review`, `ask`,

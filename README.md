@@ -371,7 +371,7 @@ obligatorio (una línea), `agents` y `tasks` no vacías, y opcionales
 `mode` (defecto `crear`), `level` (defecto `estandar`), `acceptance`,
 `coordinator` (un agente del plan; defecto el primero),
 `presupuesto_bytes` (entero positivo: bytes de arranque por agente;
-explícito es puerta en `validate` y `launch`, el defecto 81920 solo
+explícito es puerta en `validate` y `launch`, el defecto 83968 solo
 avisa), `perfiles_dir` y `skills_dir`. Cada agente: `name`
 obligatorio y opcionales `role`, `perfil`, `skills`, `permisos`,
 `sin_perfil_motivo`. Cada tarea: `id`, `agent` y los textos

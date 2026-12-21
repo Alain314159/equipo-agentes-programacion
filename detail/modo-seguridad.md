@@ -15,7 +15,11 @@ objetivo sea codigo abierto o copia autorizada.
    out_of_scope, disclosure_contact, stop_rules`. Sin el, publicar un
    `finding` se rechaza, `next-actions` marca `seguridad-sin-alcance` y
    el cierre success bloquea.
-2. **Auditoria de codigo** por frentes reales (superficie privilegiada
+2. **Memoria de patrones** (`patrones-seguridad/INDICE.md`, lectura
+   obligatoria, contada en presupuesto): leer solo plantillas cuyas
+   senales casen, buscar la clase entera, registrar aunque de cero;
+   una plantilla no confirma nada.
+   **Auditoria de codigo** por frentes reales (superficie privilegiada
    primero: setuid, demonios root, parsers de entrada no confiable,
    fronteras de confianza). Inventario determinista + lectura manual
    dirigida; cada candidato entra como `finding` falsable

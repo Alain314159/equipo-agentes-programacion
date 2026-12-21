@@ -2,13 +2,13 @@
 
 ## Pizarra: uso y comandos
 
-Transporte CLI `board.py`; internos dedup.py/memoria.py/
+Transporte canonico CLI `board.py`; internos dedup.py/memoria.py/
 kit_ciego.py/evidencia.py via board; `serve`/`batch` muchos agentes;
-MCP (`board_mcp.py`) clientes MCP. Solo >=2 frentes.
+MCP (`board_mcp.py`) clientes MCP. Solo >=2 frentes; hechos.
 `important` sin destino/zona (`--to`/`--topics`/`--files`, incl.
 heredados) degrada a `info` sin ack; `critical` intacto.
 
-**Identidad: token por agente (residual mismo uid).** El nombre es
+**Identidad: token por agente.** El nombre es
 una etiqueta, no una credencial; la credencial es el token que
 `launch` acuna (solo sha256 en `agents.token_hash`, token en su
 brief 0600; el coordinador nace lider aunque su perfil sea no-lider:
@@ -20,7 +20,8 @@ release/heartbeat/inbox/context/close) exige `--agent-token` o
 `ENJAMBRE_AGENT_TOKEN`; legado sin hash igual. Rotacion solo lider: `ENJAMBRE_BY_TOKEN=<token-lider> B agent <nombre>
 --role <rol> --rotate-token --by <lider>`; auto-rotacion solo lider
 con su token vigente. Sin token sale en `next-actions` (`agente-sin-token`).
-Residual mismo uid; re-registro `warning`, cambio exige `--by` lider;
+Residual: mismo uid lee briefs/db; integridad de proceso, no OS.
+Re-registro: `warning`; cambiar a otro exige `--by` lider;
 `lease_token`/`token_hash` nunca en salidas.
 
 Publicar al descubrir. Un archivo, un dueno. Tras cada integracion,
@@ -44,17 +45,17 @@ reciben entregas; namespaces por problema.
 | `publish` (`--namespace`, `--expect-version`, `--supersedes`) | hechos, decisiones, contratos |
 | `dedup-candidates [--status proposed\|vigentes\|todos] [--band todas\|sugerir\|cola]` / `dedup --canonical X --dup Y --by <lider> --reason R` / `undedup --dup Y --by <lider>` | dedup en lote (huella file_canon+symbol+mechanism+ids+tokens, J>=0.30, 0.15-0.30 cola; avisa sin bloquear); fusion solo coordinador: Y `status=duplicate`+`duplicate_of`, X acumula `variants[]`/severidad maxima, reversible; duplicate fuera de verdict/vigentes |
 | `verdict`/`reject` / `answer` | verdict solo finding/claim (confirmed exige `--evidence`, nunca autor); reject solo retirables; answer nunca auto ni a rechazada |
-| `inbox [--digest]` / `ack` / `ack-all [--include-important]` / `wait` | buzon; ack solo important/critical; `ack-all` sin flag solo info; findings important/critical por seq |
+| `inbox [--digest]` / `ack` / `ack-all [--include-important]` / `wait` | buzon; ack solo important/critical; `ack-all` no ackea findings important/critical (por seq) |
 | `context [--delta] [--namespace]` | paquete minimo por referencias; delta al reentrar |
 | `reserve <agente> --files <rutas> [--task <id>] [--ttl-min N]` / `release [--task <id>]` (credencial `ENJAMBRE_LEASE_TOKEN=<lease>` o `--by <lider>` con `ENJAMBRE_BY_TOKEN`, por entorno) | dueno unico por zona; liberar reservas de tarea viva exige fencing: lease vigente de esa tarea o `--by` lider ajeno autenticado; por nombre sin eso se rechaza |
 | `heartbeat <agente> [--token <lease>]` / `reclaim [--by <agente>] [--task <id>]` / `next-actions` | alquiler 15 min: heartbeat sin `--token` no renueva, `ok:false` (mira `ok`); reclaim sin `--task`, todas las caducadas |
 | `snapshot [--findings\|--audit\|--research\|--attempts\|--zones\|--campaign\|--security]` / `watch` / `report` / `cost` | estado por vista, `watch` (tras reemplazo `board-replaced`, reemite seq 0), metricas/coste |
-| `finding-a-tarea <seq> [--id X] [--files zona]` / `runs --dir <dir>` | handoff enlazado (confirmado); agrega `runs.jsonl`, solo lectura |
+| `finding-a-tarea <seq> [--id X] [--files zona]` / `runs --dir <dir>` | handoff auditar->arreglar enlazado (finding confirmado); registro longitudinal: agrega `runs.jsonl` bajo un directorio, solo lectura |
 | `backup <ruta> [--force] --by <lider>` / `restore <ruta> --yes --by <lider>` / `integrity` | copia/restauracion validadas (existente `--force`, nunca la propia db; restore `--yes`, 0600), integridad (sale 1 si no ok); con tokens, lider autenticado |
 | `publish delivery/approval/approval-request/incident --meta {...}` | desplegar: ver approval estructurada abajo y `detail/modo-desplegar.md` |
 | `publish measurement/attempt --meta {...}` / `parity-result --meta {...}` / `phase0 --meta {...}` | puertas de modo: formato en su detail |
 | `cost <tarea\|-> --idempotency-key K [--force]` / `close --input-tokens ...` | `cost` = **incremento** (`--idempotency-key` unica por run; sin clave, duplicado exacto en 120 s no cuenta; `--force` gasto identico legitimo); `close --input-tokens` = **total**. Autoria: `--agent <dueno>`, ingesta `--by <lider>` o lease token (vale tras done); ajeno se rechaza, no se atribuye en silencio |
-| `ENJAMBRE_BY_TOKEN=<token-lider> enjambre.py --db <db> --by <lider> ingest-usage uso.jsonl` | usage real del runtime (filas {agent,task,provider,model,input,output,session}, idempotente por session); orden real de argumentos, `--by` lider. `task-status done --cost-unknown-reason '<motivo>'`; `report.cost_coverage` + aviso `coste-cobertura-parcial`; sin usage de la fuente, coste desconocido declarado y no se inventa; fila historica provider=gemini de run viejo se ingiere como registro |
+| `ENJAMBRE_BY_TOKEN=<token-lider> enjambre.py --db <db> --by <lider> ingest-usage uso.jsonl` | usage real del runtime (filas {agent,task,provider,model,input,output,session}, idempotente por session); orden real de argumentos, `--by` lider. `report.cost_coverage` + aviso `coste-cobertura-parcial`; sin usage de la fuente, coste desconocido declarado y no se inventa; fila historica provider=gemini de run viejo se ingiere como registro |
 | `serve --socket` / `--socket` / `batch` | muchos agentes sin arranque por comando; socket muerto se borra a mano; credencial por peticion |
 | `remember '<texto>' [--by <agente>] [--path <ruta>]` | leccion a memoria (autor autenticado si hay tokens, 0600). Destilada F3 (`--tipo/--proyecto/--files/--commit [--supersede]`, `memoria-buscar --query`): JSONL con evidencia o no nace, FTS5/BM25, `context` top-k <=1500, silencio bajo umbral, degradacion por files; texto cercado |
 | `scripts/board_mcp.py` (MCP stdio) | paridad casi completa; excluidos `serve`/`batch`/`watch` |

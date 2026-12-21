@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Integracion R4: kit ciego Capy1 conectado en enjambre.py y
 advisory de coste sin duplicar en verify (residual f04/785)."""
+import importlib.util
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import unittest
@@ -133,6 +135,59 @@ class KitCiegoConectadoTest(unittest.TestCase):
             capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertFalse(json.loads(r.stdout)["valido"])
+
+
+class PuertaEscanerFpTest(unittest.TestCase):
+    """La puerta unica no fabrica asignaciones: meta.authorization
+    de security-scope es prosa, location=src/auth.py y evidence
+    con "auth" son legitimos; un token en authorization cae."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location(
+            "board_integracion_r4",
+            os.path.join(ROOT, "scripts", "board.py"))
+        cls.board = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.board)
+        cls.db = sqlite3.connect(":memory:")
+
+    def ok(self, campos):
+        self.board._check_sin_secretos(self.db, campos, "publish")
+
+    def bad(self, campos):
+        with self.assertRaises(SystemExit):
+            self.board._check_sin_secretos(self.db, campos, "publish")
+
+    def test_legitimos_no_rechazados(self):
+        self.ok([("summary", "alcance"), ("author", "lider", False),
+                 ("meta", {"target": "polkit", "version": "124",
+                           "authorization": "codigo abierto, "
+                                            "laboratorio propio",
+                           "lab": "VM local sin red",
+                           "disclosure_contact":
+                               "security@ejemplo.invalid"})])
+        self.ok([("summary", "fuga"),
+                 ("meta", {"location": "src/auth.py:10",
+                           "scenario": "escenario real del fallo",
+                           "evidence": "evidencia real del fallo",
+                           "fix": "arreglo real del fallo",
+                           "check": "comprobacion real"})])
+        self.ok([("evidence", "suite auth verde, exit 0")])
+        self.ok([("summary", "suite auth verde"),
+                 ("meta", {"command": "python3 -m unittest",
+                           "exit_code": 0, "sha": "abc1234"})])
+
+    def test_secretos_siguen_rechazados(self):
+        secreto = "Xk9mQ2wZ8pL4nR7t"
+        for meta in ({"password": secreto},
+                     {"a": {"api_key": secreto}},
+                     {"a": ["password=", secreto]},
+                     {"pin": 123456},
+                     {"authorization": secreto},
+                     {"authorization": "Bearer " + secreto * 2},
+                     {"authorization": "Basic dXNlcjpwYXNzd29yZA=="}):
+            self.bad([("summary", "x"), ("meta", meta)])
+        self.bad([("summary", "password"), ("detail", secreto)])
 
 
 class AdvisoryCoste785Test(unittest.TestCase):

@@ -380,9 +380,12 @@ TOOLS = [
          ["id", "title"])},
     {"name": "board_claim",
      "description": "Un agente reclama una tarea (respeta dependencias "
-                    "y lease del dueno actual).",
+                    "y lease del dueno actual; recover_lease con by "
+                    "lider autenticado rota un lease perdido, 784).",
      "inputSchema": _schema({"task": _REQ_STR, "agent": _REQ_STR,
-                             "lease_token": _NONEMPTY},
+                             "lease_token": _NONEMPTY,
+                             "by": _NONEMPTY, "by_token": _NONEMPTY,
+                             "recover_lease": _BOOL},
                             ["task", "agent"])},
     {"name": "board_task_status",
      "description": "Cambia el estado de una tarea; done exige evidencia "
@@ -1195,7 +1198,8 @@ def call_tool(db, name, args, inflight=None):
     if t in TOKEN_TOOLS:
         _cred("agent_token", "ENJAMBRE_AGENT_TOKEN")
     if t in ("board_agent", "board_agent_status", "board_cost",
-             "board_release", "board_backup", "board_restore"):
+             "board_release", "board_backup", "board_restore",
+             "board_claim"):
         _cred("by_token", "ENJAMBRE_BY_TOKEN")
     if t in ("board_task", "board_claim", "board_task_status",
              "board_release", "board_cost"):
@@ -1337,8 +1341,12 @@ def call_tool(db, name, args, inflight=None):
         _add(argv, "--by", _opt_str(t, args, "by", nonempty=True))
         _pos(argv, _req_str(t, args, "id"))
     elif t == "board_claim":
-        _check_args(t, args, ("task", "agent", "lease_token"))
+        _check_args(t, args, ("task", "agent", "lease_token", "by",
+                              "by_token", "recover_lease"))
         argv = ["claim"]
+        _add(argv, "--by", _opt_str(t, args, "by", nonempty=True))
+        if _opt_bool(t, args, "recover_lease"):
+            argv.append("--recover-lease")
         _pos(argv, _req_str(t, args, "task"),
              _req_str(t, args, "agent"))
     elif t == "board_task_status":

@@ -5841,12 +5841,17 @@ def _check_sin_secretos(db, campos, accion="publish"):
     """Puerta unica de escritura (614/748/788/790/795): todo texto
     que se persiste (evento, tarea, veredicto, agente, memoria,
     run, coste, reserva, backup) pasa por el escaner completo de
-    scripts/_escaner.py UNA vez sobre el conjunto de campos
-    genericos, no campo a campo ni meta aparte: meta se serializa
-    con sus claves ({"password": <valor>} ya no publica), los
-    numeros cuentan como valor, la lista partida y la etiqueta en
-    un campo con el valor en otro se cazan uniendo las hojas en
-    orden, y topics/files/namespace son campos como los demas.
+    scripts/_escaner.py sobre el conjunto de campos genericos, en
+    dos representaciones de la misma puerta: pares clave=valor
+    por linea (meta anidada incluida: {"password": <valor>},
+    lista partida y numeros cuentan) y hojas unidas con " ; "
+    (etiqueta en un campo + valor en otro). Serializar meta como
+    JSON fabricaba asignaciones falsas (meta.authorization de
+    security-scope es prosa descriptiva, location=src/auth.py
+    seguido de otra clave, evidence con "auth" y un exit_code en
+    meta): la clave authorization viaja como valor suelto en los
+    pares y su valor sigue escaneado en las hojas (un token ahi
+    cae) y como cabecera si trae esquema Bearer/Basic/Digest.
     campos: (campo, valor) generico o (campo, valor, False)
     solo-credencial (rutas/ids/nombres: sin escaneo generico,
     pero el token/lease propio se busca igual). El token de un
@@ -5859,20 +5864,41 @@ def _check_sin_secretos(db, campos, accion="publish"):
     por contexto: el sha va en meta.sha, no en el topic. El
     rechazo nunca imprime el valor."""
     hojas = []  # (campo, texto, generico, es_clave)
-    representaciones = []
+    lineas = []
 
-    def recoger(campo, obj, generico):
+    def recoger(campo, obj, generico, ruta=None):
         if obj is None or isinstance(obj, bool):
             return
         if isinstance(obj, dict):
             for k, v in obj.items():
                 hojas.append((campo, str(k), generico, True))
-                recoger(campo, v, generico)
+                ruta_k = str(k) if ruta is None else f"{ruta}.{k}"
+                if generico and str(k).lower() == "authorization" \
+                        and campo == "meta" \
+                        and isinstance(v, str):
+                    # Prosa descriptiva del esquema (security-
+                    # scope), no una cabecera: valor suelto en
+                    # pares, cabecera solo si trae esquema.
+                    lineas.append(v)
+                    if re.match(r"(?i)(bearer|basic|digest|"
+                                r"negotiate|ntlm)\s+\S", v):
+                        lineas.append(f"authorization: {v}")
+                    elif re.fullmatch(r"\S{12,}", v) and \
+                            any(c.isdigit() for c in v) and \
+                            any(c.isalpha() for c in v):
+                        # Token pelado, no prosa de una palabra.
+                        lineas.append(f"authorization={v}")
+                    hojas.append((campo, v, generico, False))
+                else:
+                    recoger(campo, v, generico, ruta_k)
         elif isinstance(obj, (list, tuple)):
             for v in obj:
-                recoger(campo, v, generico)
+                recoger(campo, v, generico, ruta or campo)
         else:
             hojas.append((campo, str(obj), generico, False))
+            if generico:
+                lineas.append(f"{ruta}={obj}" if ruta
+                              else str(obj))
 
     for item in campos:
         campo, valor = item[0], item[1]
@@ -5881,23 +5907,21 @@ def _check_sin_secretos(db, campos, accion="publish"):
                 or valor == {}:
             continue
         recoger(campo, valor, generico)
-        if generico:
-            representaciones.append(
-                valor if isinstance(valor, str) else json.dumps(
-                    valor, ensure_ascii=False, default=str))
     if not hojas:
         return
     hallazgos = []
     genericas = [h for h in hojas if h[2]]
     if genericas:
-        texto = "\n".join(representaciones)
-        # Hojas unidas: etiqueta+valor entre campos se caza
-        # (password ; <token>) sin fabricar una frase artificial
-        # con las hojas seguidas. Con meta enorme el JSON ya
-        # lleva pares clave/valor; duplicar hojas quemaba CPU.
-        if sum(len(h[1]) for h in genericas) <= 20000:
-            texto += "\n" + " ; ".join(h[1] for h in genericas)
-        hallazgos = _escaner().scan_secrets(texto)
+        hallazgos = _escaner().scan_secrets("\n".join(lineas))
+        if not hallazgos and \
+                sum(len(h[1]) for h in genericas) <= 20000:
+            # Hojas unidas: etiqueta+valor entre campos se caza
+            # (password ; <token>) sin fabricar una frase
+            # artificial con las hojas seguidas. Con meta enorme
+            # los pares ya llevan clave/valor; duplicar hojas
+            # quemaba CPU (795).
+            hallazgos = _escaner().scan_secrets(
+                " ; ".join(h[1] for h in genericas))
     if not hallazgos:
         # Credenciales propias: hashes de agentes + leases vivos.
         try:
@@ -5943,10 +5967,6 @@ def _check_sin_secretos(db, campos, accion="publish"):
             f"{campos_txt}: {detalle}. Redacta el valor "
             f"(sustituyelo por REDACTED) y reintenta; "
             f"el valor no se ha guardado ni se imprime")
-
-
-def _check_publish_sin_secretos(db, campos):
-    _check_sin_secretos(db, campos, "publish")
 
 
 def publish(db, author, type_, summary, severity="info",

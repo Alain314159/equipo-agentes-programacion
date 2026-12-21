@@ -3616,8 +3616,9 @@ class Ronda6BoardTest(H):
             "despliegue en espera de aprobacion",
             "deploy pending approval",
         ]
-        for scope in negados:
-            self.ok("init", "--objective", scope[:20], "--mode",
+        for i, scope in enumerate(negados):
+            self.ok("init", "--objective",
+                    f"caso {i} de la matriz de despliegue", "--mode",
                     "desplegar", "--level", "profundo", "--force-new",
                     "--agent", "lider", "--reason",
                     "siguiente caso de la matriz") \

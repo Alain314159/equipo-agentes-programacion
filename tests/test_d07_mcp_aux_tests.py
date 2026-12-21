@@ -179,8 +179,9 @@ class GuardasTestsD07(unittest.TestCase):
     (**kwargs no prueba nada)."""
 
     def _archivos(self):
-        return sorted(glob.glob(os.path.join(HERE, "test_*.py"))) + \
-            [os.path.join(HERE, "harness.py")]
+        # 778 residual: todo tests/*.py (helper_*.py incluido),
+        # no solo test_*.py + harness.py.
+        return sorted(glob.glob(os.path.join(HERE, "*.py")))
 
     def _padres(self, tree):
         padres = {}

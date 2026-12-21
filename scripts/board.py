@@ -2416,6 +2416,11 @@ def _canonical_host(raw):
     host = urllib.parse.unquote(str(raw))
     # lower, no casefold: casefold mapea ß->ss (479)
     host = unicodedata.normalize("NFC", host).strip().lower()
+    # 709: separadores de etiqueta IDNA (UTS46): punto ideografico
+    # U+3002, medio ancho U+FF61 y fullwidth U+FF0E son '.'; sin
+    # mapearlos example。com normalizaba a vacio y escapaba a la
+    # identidad de example.com.
+    host = re.sub(r"[。｡．]", ".", host)
     host = host.rstrip(".")  # F4: example.com.. es example.com
     if not host or any(c.isspace() for c in host) or "_" in host:
         return None
@@ -2535,7 +2540,15 @@ def norm_url(url, strict=False):
     if not isinstance(url, str):
         return ""
     u = url.strip()
-    if re.match(r"(?i)https?:", u):
+    # 709: protocol-relative (//example.com/paper, tambien con
+    # barras invertidas) hereda el esquema de la pagina: en raiz
+    # es la misma fuente que https://example.com/paper y no
+    # normaliza a vacio; en estricta el esquema ausente se
+    # conserva (//host no resuelve un warning de https://host).
+    protocol_relative = bool(re.match(r"[/\\]{2}", u))
+    if protocol_relative:
+        u = "https://" + re.sub(r"^[/\\]+", "", u).replace("\\", "/")
+    elif re.match(r"(?i)https?:", u):
         u = u.replace("\\", "/")
         # F4: esquema sin barras (https:example.com/paper,
         # https:/example.com/paper) es la misma URL.
@@ -2548,6 +2561,8 @@ def norm_url(url, strict=False):
     scheme = parts.scheme.casefold()
     if scheme not in ("http", "https"):
         return ""
+    if strict and protocol_relative:
+        scheme = ""
     host = _canonical_host(parts.hostname or "")
     if host is None:
         return ""
@@ -2665,8 +2680,11 @@ def norm_url(url, strict=False):
                 continue
             k, _, v = pair.partition("=")
             k = urllib.parse.unquote_plus(k)
+            # Solo la primera pasada es plus: repetir unquote_plus
+            # convertia el '+' de %2B (id=5E%2B0) en espacio.
+            v = urllib.parse.unquote_plus(v)
             for _ in range(len(v) + 1):
-                nv = urllib.parse.unquote_plus(v)
+                nv = urllib.parse.unquote(v)
                 if nv == v:
                     break
                 v = nv
@@ -2674,6 +2692,10 @@ def norm_url(url, strict=False):
                 continue
             ck = _canonical_param_key(k)
             v = unicodedata.normalize("NFKC", v).strip()
+            if ck == "id" or ck.endswith("_id"):
+                # 709: id=5%00 es id=5 (el NUL truncaba en el
+                # servidor y aqui quedaba %00 en la identidad).
+                v = v.split("\x00", 1)[0].strip()
             if v.isdigit():
                 # F4: id=05 = id=5 y digito fullwidth/arabigo.
                 # Sin int() gigante: ceros fuera y la forma
@@ -2692,6 +2714,42 @@ def norm_url(url, strict=False):
                     digits = m.group(2).lstrip("0") or "0"
                     v = ("-" if m.group(1) == "-" and digits != "0"
                          else "") + digits
+                elif re.fullmatch(
+                        r"[+-]?\d+(?:\.\d+)?[eE][+-]?\d{1,18}", v):
+                    # 709: notacion cientifica del mismo id
+                    # (id=5e0 = id=50e-1 = id=5.0e0 = id=5). Sin
+                    # expandir exponentes enormes: mas de 64
+                    # digitos queda en forma cientifica canonica
+                    # (50e99 = 5e100), idempotente.
+                    m = re.fullmatch(
+                        r"([+-]?)(\d+)(?:\.(\d+))?[eE]([+-]?\d+)",
+                        v)
+                    sign = "-" if m.group(1) == "-" else ""
+                    frac = m.group(3) or ""
+                    digits = (m.group(2) + frac).lstrip("0")
+                    if not digits:
+                        v = "0"
+                    else:
+                        shift = int(m.group(4)) - len(frac)
+                        core = digits.rstrip("0")
+                        trailing = len(digits) - len(core)
+                        if shift >= 0:
+                            if len(digits) + shift <= 64:
+                                v = sign + digits + "0" * shift
+                            else:
+                                v = (f"{sign}{core}"
+                                     f"e{shift + trailing}")
+                        elif trailing >= -shift:
+                            v = sign + digits[:len(digits) + shift]
+                        elif -shift <= 64:
+                            entero = digits[:len(digits) + shift] \
+                                if len(digits) + shift > 0 else ""
+                            resto = digits[len(entero):].rjust(
+                                -shift, "0").rstrip("0")
+                            v = (sign + (entero or "0")
+                                 + ("." + resto if resto else ""))
+                        else:
+                            v = f"{sign}{core}e{shift + trailing}"
                 else:
                     m = re.fullmatch(
                         r"([+-]?)0[xX]([0-9a-fA-F]+)", v)
@@ -2735,7 +2793,10 @@ def valid_http_url(url):
     if not isinstance(url, str) or any(c.isspace() for c in url.strip()):
         return False
     u = url.strip()
-    if re.match(r"(?i)https?:", u):
+    if re.match(r"[/\\]{2}", u):
+        # 709: protocol-relative valida como la https que hereda.
+        u = "https://" + re.sub(r"^[/\\]+", "", u).replace("\\", "/")
+    elif re.match(r"(?i)https?:", u):
         u = u.replace("\\", "/")
         u = re.sub(r"(?i)^(https?):/*", r"\1://", u)
     try:
@@ -2808,6 +2869,59 @@ def norm_files(files):
     return sorted({norm_path(f) for f in files if norm_path(f)})
 
 
+# 708: clases POSIX [[:alpha:]] dentro de una clase glob. Antes
+# se parseaban como clase "[:alpha:" + ']' literal: el patron se
+# aceptaba, no casaba src/a.py y la reserva coexistia sin
+# proteccion. Intervalos ASCII + letras Latin-1 (ñ, á...); la
+# gramatica compara en casefold, asi que upper/lower casan
+# ambas cajas (como [A-Z] ya casaba a.py). Misma tabla en
+# enjambre.py: mantener en sincro.
+_POSIX_CLASSES = {
+    "alnum": ((48, 57), (65, 90), (97, 122), (192, 214),
+              (216, 246), (248, 255)),
+    "alpha": ((65, 90), (97, 122), (192, 214), (216, 246),
+              (248, 255)),
+    "ascii": ((0, 127),),
+    "blank": ((9, 9), (32, 32)),
+    "cntrl": ((0, 31), (127, 127)),
+    "digit": ((48, 57),),
+    "graph": ((33, 126), (161, 255)),
+    "lower": ((65, 90), (97, 122), (192, 214), (216, 246),
+              (248, 255)),
+    "print": ((32, 126), (161, 255)),
+    "punct": ((33, 47), (58, 64), (91, 96), (123, 126),
+              (161, 191), (215, 215), (247, 247)),
+    "space": ((9, 13), (32, 32)),
+    "upper": ((65, 90), (97, 122), (192, 214), (216, 246),
+              (248, 255)),
+    "word": ((48, 57), (65, 90), (95, 95), (97, 122),
+             (192, 214), (216, 246), (248, 255)),
+    "xdigit": ((48, 57), (65, 70), (97, 102)),
+}
+_POSIX_RE = re.compile(r"\[:([a-z]+):\]")
+
+
+def _fin_clase(pattern, i):
+    """Indice del ']' que cierra la clase que abre en i, o -1.
+    Salta trozos POSIX [:nombre:] (su ']' no cierra la clase
+    externa: [[:alpha:]] cierra en el segundo ']')."""
+    n = len(pattern)
+    j = i + 1
+    if j < n and pattern[j] in "!^":
+        j += 1
+    if j < n and pattern[j] == "]":
+        j += 1
+    while j < n:
+        m = _POSIX_RE.match(pattern, j)
+        if m:
+            j = m.end()
+            continue
+        if pattern[j] == "]":
+            return j
+        j += 1
+    return -1
+
+
 def _glob_tokens(pattern, kind="file"):
     """Tokens glob unificados para match y overlap (misma gramatica):
     ('lit',c) ('any',) ? sin cruzar / en rutas, ('star',) * sin
@@ -2848,22 +2962,22 @@ def _glob_tokens(pattern, kind="file"):
         elif c == "?":
             toks.append(("any",)); i += 1
         elif c == "[":
-            j = i + 1
-            neg = j < n and pattern[j] in "!^"  # F7: [^a] niega
-            if neg:
-                j += 1
-            body_start = j
-            if j < n and pattern[j] == "]":
-                j += 1
-            while j < n and pattern[j] != "]":
-                j += 1
-            if j >= n:
+            j = _fin_clase(pattern, i)
+            neg = i + 1 < n and pattern[i + 1] in "!^"
+            if j < 0:
                 toks.append(("lit", c)); i += 1
                 continue
-            body = pattern[body_start:j]
+            body = pattern[i + 1 + (1 if neg else 0):j]
             intervals, k, valid = [], 0, bool(body)
             while k < len(body):
-                if k + 2 < len(body) and body[k + 1] == "-":
+                m = _POSIX_RE.match(body, k)
+                if m:
+                    if m.group(1) not in _POSIX_CLASSES:
+                        valid = False
+                        break
+                    intervals.extend(_POSIX_CLASSES[m.group(1)])
+                    k = m.end()
+                elif k + 2 < len(body) and body[k + 1] == "-":
                     lo, hi = ord(body[k]), ord(body[k + 2])
                     if hi < lo:
                         valid = False
@@ -2935,16 +3049,9 @@ def validate_pattern(pattern, kind="file"):
         if p[i] != "[":
             i += 1
             continue
-        j = i + 1
-        neg = j < n and p[j] in "!^"  # F7: [^a] niega
-        if neg:
-            j += 1
-        body_start = j
-        if j < n and p[j] == "]":
-            j += 1
-        while j < n and p[j] != "]":
-            j += 1
-        if j >= n:
+        neg = i + 1 < n and p[i + 1] in "!^"  # F7: [^a] niega
+        j = _fin_clase(p, i)  # 708: salta [:posix:]
+        if j < 0:
             # 702: '[!]', '[^]' y '[]' sin otro ']' son una clase
             # vacia pretendida, no un literal: con la gramatica
             # (']' inicial es literal del cuerpo) quedaban como
@@ -2959,7 +3066,7 @@ def validate_pattern(pattern, kind="file"):
                     " '[!]'/'[^]'/'[]' no casa nada; escribe la"
                     " clase con contenido, p. ej. '[^a]' o '[]a]')")
             break  # '[' sin cerrar: literal
-        body = p[body_start:j]
+        body = p[i + 1 + (1 if neg else 0):j]
         if "/" in body and not neg:
             # [/] o [./] explicitamente cruzando /: la clase no casa
             # / en rutas; se rechaza en vez de patron muerto. En
@@ -2970,7 +3077,17 @@ def validate_pattern(pattern, kind="file"):
                     " no puede casar /; usa ** para cruzar directorios)")
         k = 0
         while k < len(body):
-            if k + 2 < len(body) and body[k + 1] == "-":
+            m = _POSIX_RE.match(body, k)
+            if m:
+                # 708: POSIX conocida casa (ver _POSIX_CLASSES);
+                # desconocida seria patron muerto en silencio.
+                if m.group(1) not in _POSIX_CLASSES:
+                    raise SystemExit(
+                        f"patron invalido: {pattern!r} (clase POSIX"
+                        f" desconocida [:{m.group(1)}:]; validas: "
+                        + ", ".join(sorted(_POSIX_CLASSES)) + ")")
+                k = m.end()
+            elif k + 2 < len(body) and body[k + 1] == "-":
                 if ord(body[k]) > ord(body[k + 2]):
                     raise SystemExit(
                         f"patron invalido: {pattern!r} (rango de clase"

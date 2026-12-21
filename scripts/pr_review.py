@@ -1899,23 +1899,40 @@ _CI_ROJO = re.compile(
     r"(missing|absent|skipped|disabled|ausente)\b"
     r"|\bpassed\s+on\s+retry\b|\bretry\s+passed\b"
     r"|\bpassed\s+after\s+retry\b|\baprobado\s+al\s+reintentar\b"
+    # 770 residual: verde tras reintento con otro nombre
+    # («passed/success on second attempt», «rerun» a secas)
+    # tampoco es verde a la primera. «first attempt»,
+    # «0 reruns» y «no rerun» si (los limpia _CI_CERO_FALLOS).
+    r"|\b(?:passed|success|successful|green|verde|aprobad[oa])\b"
+    r"[^.\n]{0,30}?\b(?:second|third|fourth|fifth|"
+    r"[2-9](?:nd|rd|th)|\d{2,}(?:st|nd|rd|th))\s+attempt\b"
+    r"|\b(?:second|third|fourth|fifth|[2-9](?:nd|rd|th)|\d{2,}(?:st|nd|rd|th))"
+    r"\s+attempt\b[^.\n]{0,30}?"
+    r"\b(?:passed|success|successful|green|verde|aprobad[oa])\b"
+    r"|\battempt\s*#?\s*(?:[2-9]|\d{2,})\b"
+    r"|\bsegundo\s+intento\b|\btercer\s+intento\b"
+    r"|\bre-?runs?\b|\bre-?running\b|\bre-?ran\b"
     r"|\be2e\s+(removed|disabled|missing|skipped)\b")
 _CI_CERO_FALLOS = re.compile(
     r"(?i)\b0\s+(failed|failures|errors?|errores|fallos|skipped|"
     r"cancelled|canceled|pending|pendientes|aborted|incomplete|"
     r"killed|terminated|deselected|omitted|excluded|flaky|"
-    r"quarantined|blocked|bloqueados|waived|bypassed|disabled|missing|removed|unstable|degraded|xfail)\b"
+    r"quarantined|blocked|bloqueados|waived|bypassed|disabled|missing|removed|unstable|degraded|xfail|reruns?|re-runs?)\b"
     r"|\b(failed|failures|errors?|errores|fallos|skipped|"
     r"cancelled|canceled|pending|pendientes|aborted|incomplete|"
     r"killed|terminated|deselected|omitted|excluded|flaky|"
-    r"quarantined|blocked|bloqueados|waived|bypassed|disabled|missing|removed|unstable|degraded|xfail)"
+    r"quarantined|blocked|bloqueados|waived|bypassed|disabled|missing|removed|unstable|degraded|xfail|reruns?|re-runs?)"
     r"\s*[:=]\s*0\b"
     r"|\b(no|sin|not|never|none)\s+(?:a\s+)?"
     r"(failures?|fallos|errors?|errores|failed|issues|problemas|"
     r"skipped|cancelled|canceled|pending|pendientes|aborted|"
     r"incomplete|killed|terminated|deselected|omitted|excluded|"
-    r"flaky|quarantined|blocked|bloqueados|waived|bypassed|disabled|missing|removed|unstable|degraded|xfail)\b"
-    r"|\bno\s+(?:tests?\s+)?(?:skipped|cancelled|canceled)\b")
+    r"flaky|quarantined|blocked|bloqueados|waived|bypassed|disabled|missing|removed|unstable|degraded|xfail|reruns?|re-runs?)\b"
+    r"|\bno\s+(?:tests?\s+)?(?:skipped|cancelled|canceled)\b"
+    # 770: «no second attempt»/«sin segundo intento» es verde
+    # a la primera, no el rojo de second attempt.
+    r"|\b(?:no|sin|not|never)\s+(?:second|third)\s+attempt\b"
+    r"|\b(?:no|sin)\s+(?:segundo|tercer)\s+intento\b")
 # Conclusion verde NEGADA: "not success", "no verde", "success:
 # false/falso", "verde: no", "0 passed", "success: not yet/
 # pending", "non-success", negacion con puntuacion o larga sin
@@ -2061,7 +2078,8 @@ logrado conseguido todavia aun awaiting waiting unknown
 waived bypassed bypass xfail unstable degraded inestable
 degradado degradada allowed fail disabled deshabilitadas
 deshabilitado removed missing absent eliminadas eliminado
-ausente build only retry e2e
+ausente build only retry e2e rerun reruns second third
+attempt attempts segundo intento
 """.split())
 
 
@@ -2073,7 +2091,8 @@ omitted excluded untested quarantined quarantine flaky blocked
 bloqueado waived bypassed bypass xfail unstable degraded
 disabled deshabilitadas deshabilitado removed missing absent
 eliminadas eliminado ausente retry e2e only solo linux windows
-macos ubuntu android ios
+macos ubuntu android ios rerun reruns second third attempt
+segundo intento
 """.split())
 _CI_VERDE_CLAVES = frozenset(
     "success successful passed passing green verde".split())

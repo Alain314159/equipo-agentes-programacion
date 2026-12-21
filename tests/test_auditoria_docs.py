@@ -552,6 +552,19 @@ class CiDocsTest(unittest.TestCase):
         # que en CI, ruff fijado en un solo sitio).
         self.assertIn("python ci_local.py --tests-only", wf)
         self.assertIn("python ci_local.py --lint-only", wf)
+        # 777 residual: run exactos (sustituir el comando dejando
+        # la subcadena en un comentario pasaba) y sin env/secrets.
+        self.assertEqual(
+            [l for l in lineas if l.startswith("run:")],
+            ["run: >-", "run: python ci_local.py --lint-only"])
+        self.assertEqual(
+            [l for l in lineas
+             if l.startswith("python ci_local.py")],
+            ["python ci_local.py --tests-only"])
+        self.assertFalse(
+            [l for l in lineas if l.startswith("env:")], lineas)
+        self.assertNotIn("secrets.", wf)
+        self.assertNotIn("github.token", wf)
         ci = self._leer("ci_local.py")
         self.assertIn('RUFF_VERSION = "0.17.8"', ci)
         self.assertIn('"check", "scripts", "tests"', ci)

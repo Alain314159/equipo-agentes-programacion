@@ -209,6 +209,34 @@ def norm_zona(zona):
 # por base literal: lab/* no contiene lab/x/* y lab/** no contiene
 # lab*/* (directorio hermano).
 
+# 708: clases POSIX [[:alpha:]], misma tabla que board.py
+# (mantener en sincro): ASCII + letras Latin-1, upper/lower
+# casan ambas cajas porque las zonas comparan en casefold.
+_POSIX_CLASSES = {
+    "alnum": ((48, 57), (65, 90), (97, 122), (192, 214),
+              (216, 246), (248, 255)),
+    "alpha": ((65, 90), (97, 122), (192, 214), (216, 246),
+              (248, 255)),
+    "ascii": ((0, 127),),
+    "blank": ((9, 9), (32, 32)),
+    "cntrl": ((0, 31), (127, 127)),
+    "digit": ((48, 57),),
+    "graph": ((33, 126), (161, 255)),
+    "lower": ((65, 90), (97, 122), (192, 214), (216, 246),
+              (248, 255)),
+    "print": ((32, 126), (161, 255)),
+    "punct": ((33, 47), (58, 64), (91, 96), (123, 126),
+              (161, 191), (215, 215), (247, 247)),
+    "space": ((9, 13), (32, 32)),
+    "upper": ((65, 90), (97, 122), (192, 214), (216, 246),
+              (248, 255)),
+    "word": ((48, 57), (65, 90), (95, 95), (97, 122),
+             (192, 214), (216, 246), (248, 255)),
+    "xdigit": ((48, 57), (65, 70), (97, 102)),
+}
+_POSIX_RE = re.compile(r"\[:([a-z]+):\]")
+
+
 def _parse_clase(patron, i):
     """(token, siguiente_i) si patron[i:] es [clase] valida; si no, None."""
     j = i + 1
@@ -218,13 +246,27 @@ def _parse_clase(patron, i):
     if j < len(patron) and patron[j] == "]":
         j += 1
     while j < len(patron) and patron[j] != "]":
+        m = _POSIX_RE.match(patron, j)
+        if m:  # 708: el ']' de [:alpha:] no cierra la clase
+            j = m.end()
+            continue
         j += 1
     if j >= len(patron) or j == i + 1:
         return None
     cuerpo = patron[i + 1 + (1 if neg else 0):j]
     chars, rangos, k = set(), [], 0
     while k < len(cuerpo):
-        if k + 2 < len(cuerpo) and cuerpo[k + 1] == "-":
+        m = _POSIX_RE.match(cuerpo, k)
+        if m:
+            if m.group(1) not in _POSIX_CLASSES:
+                # Desconocida: clase vacia que no casa nada (ni
+                # negada: un permiso no se concede por typo); la
+                # pizarra la rechaza al registrar el patron.
+                return ("clase", frozenset(), (), False), j + 1
+            rangos.extend((chr(lo), chr(hi)) for lo, hi
+                          in _POSIX_CLASSES[m.group(1)])
+            k = m.end()
+        elif k + 2 < len(cuerpo) and cuerpo[k + 1] == "-":
             rangos.append((cuerpo[k], cuerpo[k + 2])); k += 3
         else:
             chars.add(cuerpo[k]); k += 1

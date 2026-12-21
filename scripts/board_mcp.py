@@ -298,7 +298,15 @@ TOOLS = [
          "acceptance": _NONEMPTY, "memory": _NONEMPTY,
          "mode": _norm_enum_schema(MODES, "modo"),
          "level": _norm_enum_schema(LEVELS, "nivel"),
-         "force_new": _BOOL, "agent": _NONEMPTY, "reason": _NONEMPTY},
+         "force_new": _BOOL, "agent": _NONEMPTY, "reason": _NONEMPTY,
+         "limites": {"type": "object",
+                     "description": "topes contables F1 "
+                                    "(max_agentes_intento, "
+                                    "max_concurrencia, max_rondas, "
+                                    "max_minutos_pared_agente/run, "
+                                    "max_bytes_arranque_agente/"
+                                    "total); defecto seguro por "
+                                    "nivel si falta"}},
          ["objective", "mode"])},
     {"name": "board_agent",
      "description": "Registra/actualiza un agente y sus suscripciones "
@@ -387,8 +395,53 @@ TOOLS = [
      "inputSchema": _schema({"task": _REQ_STR, "agent": _REQ_STR,
                              "lease_token": _NONEMPTY,
                              "by": _NONEMPTY, "by_token": _NONEMPTY,
-                             "recover_lease": _BOOL},
+                             "recover_lease": _BOOL,
+                             "reserva_token": _NONEMPTY,
+                             "bytes_arranque": {"type": "integer",
+                                                "minimum": 0,
+                                                "maximum": MAX_SEQ},
+                             "ronda": {"type": "integer",
+                                       "minimum": 1,
+                                       "maximum": MAX_SEQ},
+                             "follow_up": _BOOL},
                             ["task", "agent"])},
+    {"name": "board_limites",
+     "description": "Topes contables del run y uso (intentos, vivos, "
+                    "bytes de arranque declarados, ronda, deadline).",
+     "inputSchema": _schema({})},
+    {"name": "board_reserva_intento",
+     "description": "Reserva pre-despacho de un agente-intento con "
+                    "token de un uso para claim; cuenta contra los "
+                    "topes al reservar. by lider o el propio agente.",
+     "inputSchema": _schema({
+         "agent": _REQ_STR, "task": _NONEMPTY,
+         "bytes_arranque": {"type": "integer", "minimum": 0,
+                            "maximum": MAX_SEQ},
+         "ronda": {"type": "integer", "minimum": 1,
+                   "maximum": MAX_SEQ},
+         "follow_up": _BOOL, "by": _NONEMPTY,
+         "by_token": _NONEMPTY}, ["agent"])},
+    {"name": "board_limites_ampliar",
+     "description": "Amplia un tope contable solo con approval "
+                    "registrada limites:<campo>:<valor> de lider.",
+     "inputSchema": _schema({
+         "campo": _REQ_STR,
+         "valor": {"type": "integer", "minimum": 1,
+                   "maximum": MAX_SEQ},
+         "by": _REQ_STR, "by_token": _NONEMPTY},
+         ["campo", "valor", "by"])},
+    {"name": "board_artifact",
+     "description": "Registra artefacto hash+ruta; sin sha256 se "
+                    "calcula del fichero.",
+     "inputSchema": _schema({
+         "path": _REQ_STR, "task": _NONEMPTY, "agent": _NONEMPTY,
+         "sha256": _NONEMPTY,
+         "bytes": {"type": "integer", "minimum": 0,
+                   "maximum": MAX_SEQ},
+         "kind": _STR}, ["path"])},
+    {"name": "board_ready",
+     "description": "Tareas ready derivadas (pending con deps done).",
+     "inputSchema": _schema({})},
     {"name": "board_task_status",
      "description": "Cambia el estado de una tarea; done exige evidencia "
                     "y no tener avisos importantes sin confirmar.",
@@ -567,7 +620,9 @@ TOOLS = [
                         "maximum": 20},
          "ttl_min": {"type": "number", "minimum": MIN_TTL_MIN,
                      "maximum": MAX_TTL_MIN},
-         "robar": _BOOL, "paralelo": _BOOL},
+         "robar": _BOOL, "paralelo": _BOOL,
+         "bytes_arranque": {"type": "integer", "minimum": 0},
+         "ronda": {"type": "integer", "minimum": 1}},
         ["agent"])},
     {"name": "board_parte",
      "description": "Parte humano del run en texto plano (<=12 lineas, "
@@ -660,6 +715,7 @@ TOKEN_TOOLS = {"board_agent", "board_agent_status", "board_publish",
                "board_cost", "board_close", "board_task",
                "board_reclaim", "board_remember",
                "board_claim_next", "board_dispatch_intent",
+               "board_reserva_intento", "board_artifact",
                # 608/612: init --force-new y wait tambien exigen
                # la credencial del lider/agente si tiene hash
                "board_init", "board_wait",
@@ -700,6 +756,11 @@ _TOOL_TITLES = {
     "board_ack_all": "Confirmar avisos en masa",
     "board_task": "Crear/actualizar tarea",
     "board_claim": "Reclamar tarea",
+    "board_limites": "Limites contables",
+    "board_reserva_intento": "Reservar intento",
+    "board_limites_ampliar": "Ampliar limite",
+    "board_artifact": "Registrar artefacto",
+    "board_ready": "Tareas ready",
     "board_task_status": "Estado de tarea",
     "board_reserve": "Reservar zona", "board_release": "Liberar zona",
     "board_verdict": "Veredicto", "board_reject": "Rechazar hallazgo",
@@ -725,7 +786,7 @@ _TOOL_TITLES = {
 _READ_ONLY_TOOLS = {"board_snapshot", "board_next_actions",
                     "board_memoria_buscar", "board_dedup_candidates",
                     "board_dispatch_plan", "board_recover",
-                    "board_parte",
+                    "board_parte", "board_limites", "board_ready",
                     "board_report", "board_integrity"}
 _DESTRUCTIVE_TOOLS = {"board_init", "board_close", "board_backup",
                       "board_restore"}
@@ -1316,7 +1377,8 @@ def call_tool(db, name, args, inflight=None):
     if t in ("board_agent", "board_agent_status", "board_cost",
              "board_release", "board_backup", "board_restore",
              "board_claim", "board_dedup", "board_undedup",
-             "board_dispatch_intent"):
+             "board_dispatch_intent", "board_reserva_intento",
+             "board_limites_ampliar"):
         _cred("by_token", "ENJAMBRE_BY_TOKEN")
     if t in ("board_task", "board_claim", "board_task_status",
              "board_release", "board_cost"):
@@ -1359,7 +1421,7 @@ def call_tool(db, name, args, inflight=None):
     if t == "board_init":
         _check_args(t, args, ("objective", "repo", "acceptance", "memory",
                               "mode", "level", "force_new", "agent",
-                              "reason"))
+                              "reason", "limites"))
         argv = ["init"]
         _add(argv, "--objective", _req_str(t, args, "objective"))
         _add(argv, "--repo", _opt_str(t, args, "repo", nonempty=True))
@@ -1374,6 +1436,13 @@ def call_tool(db, name, args, inflight=None):
              _req_enum(t, args, "mode", MODES, normalize=True))
         _add(argv, "--agent", _opt_str(t, args, "agent", nonempty=True))
         _add(argv, "--reason", _opt_str(t, args, "reason", nonempty=True))
+        if "limites" in args:
+            _lim = args["limites"]
+            if not isinstance(_lim, dict):
+                raise InvalidParams(
+                    f"{t}: 'limites' debe ser objeto de topes",
+                    {"tool": t, "argument": "limites"})
+            _add(argv, "--limites", json.dumps(_lim))
     elif t == "board_agent":
         _check_args(t, args, ("name", "role", "topics", "files",
                               "status", "family", "clear_topics",
@@ -1461,13 +1530,59 @@ def call_tool(db, name, args, inflight=None):
         _pos(argv, _req_str(t, args, "id"))
     elif t == "board_claim":
         _check_args(t, args, ("task", "agent", "lease_token", "by",
-                              "by_token", "recover_lease"))
+                              "by_token", "recover_lease",
+                              "reserva_token", "bytes_arranque",
+                              "ronda", "follow_up"))
         argv = ["claim"]
         _add(argv, "--by", _opt_str(t, args, "by", nonempty=True))
         if _opt_bool(t, args, "recover_lease"):
             argv.append("--recover-lease")
+        _add(argv, "--reserva-token",
+             _opt_str(t, args, "reserva_token", nonempty=True))
+        _add(argv, "--bytes-arranque",
+             _opt_int(t, args, "bytes_arranque", 0))
+        _add(argv, "--ronda", _opt_int(t, args, "ronda", 1))
+        if _opt_bool(t, args, "follow_up"):
+            argv.append("--follow-up")
         _pos(argv, _req_str(t, args, "task"),
              _req_str(t, args, "agent"))
+    elif t == "board_limites":
+        _check_args(t, args, ())
+        argv = ["limites"]
+    elif t == "board_reserva_intento":
+        _check_args(t, args, ("agent", "task", "bytes_arranque",
+                              "ronda", "follow_up", "by",
+                              "by_token"))
+        argv = ["reserva-intento"]
+        _add(argv, "--task", _opt_str(t, args, "task", nonempty=True))
+        _add(argv, "--bytes-arranque",
+             _opt_int(t, args, "bytes_arranque", 0))
+        _add(argv, "--ronda", _opt_int(t, args, "ronda", 1))
+        if _opt_bool(t, args, "follow_up"):
+            argv.append("--follow-up")
+        _add(argv, "--by", _opt_str(t, args, "by", nonempty=True))
+        _pos(argv, _req_str(t, args, "agent"))
+    elif t == "board_limites_ampliar":
+        _check_args(t, args, ("campo", "valor", "by", "by_token"))
+        argv = ["limites-ampliar"]
+        _add(argv, "--by", _req_str(t, args, "by"))
+        _pos(argv, _req_str(t, args, "campo"),
+             _req_int(t, args, "valor", 1))
+    elif t == "board_artifact":
+        _check_args(t, args, ("path", "task", "agent", "sha256",
+                              "bytes", "kind"))
+        argv = ["artifact"]
+        _add(argv, "--path", _req_str(t, args, "path"))
+        _add(argv, "--task", _opt_str(t, args, "task", nonempty=True))
+        _add(argv, "--agent",
+             _opt_str(t, args, "agent", nonempty=True))
+        _add(argv, "--sha256",
+             _opt_str(t, args, "sha256", nonempty=True))
+        _add(argv, "--bytes", _opt_int(t, args, "bytes", 0))
+        _add(argv, "--kind", _opt_str(t, args, "kind"))
+    elif t == "board_ready":
+        _check_args(t, args, ())
+        argv = ["ready"]
     elif t == "board_task_status":
         _check_args(t, args, ("task", "status", "evidence", "result",
                               "by", "lease_token"))
@@ -1644,7 +1759,7 @@ def call_tool(db, name, args, inflight=None):
     elif t == "board_claim_next":
         _check_args(t, args, ("agent", "clase", "kind", "perfil",
                               "max_tareas", "ttl_min", "robar",
-                              "paralelo"))
+                              "paralelo", "bytes_arranque", "ronda"))
         argv = ["claim-next"]
         _add(argv, "--clase", _opt_str(t, args, "clase",
                                        nonempty=True))
@@ -1660,6 +1775,9 @@ def call_tool(db, name, args, inflight=None):
             argv.append("--robar")
         if _opt_bool(t, args, "paralelo"):
             argv.append("--paralelo")
+        _add(argv, "--bytes-arranque",
+             _opt_int(t, args, "bytes_arranque", 0))
+        _add(argv, "--ronda", _opt_int(t, args, "ronda", 1))
         _pos(argv, _req_str(t, args, "agent"))
     elif t == "board_parte":
         _check_args(t, args, ())

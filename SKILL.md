@@ -96,7 +96,11 @@ Frontera OS (bubblewrap): `enjambre.py exec --raiz "$PWD"
 `--raiz` o se rechaza; defecto `lab/`+`informe/`; residual:
 socket en la zona declarada alcanzable, `.git` legible;
 `detail/brief.md`). `presupuesto_bytes` explicito es puerta en
-validate/launch; el defecto 83968 solo avisa.
+validate/launch; el defecto 81920 solo avisa. Limites contables
+F1 en el mismo bloque `limites` (intentos/follow-ups,
+concurrencia, rondas, minutos pared, bytes arranque; defecto
+por nivel en pizarra): reserva atomica en claim, ampliar solo
+con approval `limites:<campo>:<valor>`; sin USD ficticio.
 
 ## Enrutado: funcion de decision modo + nivel
 

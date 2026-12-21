@@ -32,7 +32,17 @@ no desactiva una puerta). Topes duros (leccion Capy 2): `limites`
 comprueba en codigo en validate y otra vez en launch antes de
 despachar (agentes reales, suma de coste_estimado_usd de las tareas,
 tiempo_estimado_s por trabajo; ausente/mal tipado = rechazo, nunca
-limite infinito). Presupuesto de arranque: `presupuesto_bytes`
+limite infinito). F1 suma en el MISMO bloque los topes contables
+imponibles sin medidor (max_agentes_intento con follow-ups,
+max_concurrencia, max_rondas, max_minutos_pared_agente/run,
+max_bytes_arranque_agente/total): un plan puede traer solo
+contables, sin USD ficticio; el legado Capy2 sigue todo-o-nada si
+viene alguna de sus claves. Sin topes en el plan manda el defecto
+seguro por nivel de board.py, registrado activo en la pizarra al
+launch y impuesto en la reserva atomica de claim/reserva-intento;
+ampliar solo con approval limites:<campo>:<valor> registrada.
+presupuesto_bytes es el mismo tope que
+limites.max_bytes_arranque_agente: si vienen los dos deben coincidir. Presupuesto de arranque: `presupuesto_bytes`
 del plan (por agente, brief+skills+todo lo que el brief manda leer:
 SKILL.md, detail del modo, detail/pizarra.md y detail/verificacion.md,
 y detail/brief.md al coordinador de equipo; tokens ~bytes/4) es
@@ -147,15 +157,22 @@ CLAVES_TAREA = {"id", "agent", "kind", "title", "files", "depends",
 # despachar, no por prompt). `limites` es todo-o-nada: si viene,
 # exige los tres topes y cada tarea declara coste/tiempo estimados;
 # un tope ausente o mal tipado no es "sin limite", es error.
-CLAVES_LIMITES = {"max_agentes", "max_coste_usd", "max_tiempo_s"}
-# Aviso de arranque por agente (seq 560/601): medido tras g07, el
-# perfil de seguridad mas caro (coordinador) arranca en 82.203 B
-# contando brief+skills+SKILL/detail, los comunes que SKILL manda
-# leer y el indice de patrones-seguridad (1.619 B; las plantillas
-# se leen bajo demanda y no entran). 83968 (82 KiB) cubre el maximo
-# medido con margen y el aviso vuelve a significar "esto se salio
-# de lo normal".
-PRESUPUESTO_DEFECTO_BYTES = 83968
+CLAVES_LIMITES_LEGADO = {"max_agentes", "max_coste_usd",
+                         "max_tiempo_s"}
+# Espejo de board.LIMITES_CAMPOS (test lo ata: una sola lista).
+CLAVES_LIMITES_CONTABLES = {
+    "max_agentes_intento", "max_concurrencia", "max_rondas",
+    "max_minutos_pared_agente", "max_minutos_pared_run",
+    "max_bytes_arranque_agente", "max_bytes_arranque_total"}
+CLAVES_LIMITES = CLAVES_LIMITES_LEGADO | CLAVES_LIMITES_CONTABLES
+# Aviso de arranque por agente (seq 560/601): medido tras la
+# integracion R3, el perfil de seguridad mas caro (coordinador)
+# arranca en 77.289 B contando brief+skills+SKILL/detail y los
+# comunes que SKILL manda leer (docs e09 + brief e02/e04 lo
+# subieron desde los 69.185 B de e05). 81920 (80 KiB) cubre el
+# maximo medido con margen y el aviso vuelve a significar "esto
+# se salio de lo normal".
+PRESUPUESTO_DEFECTO_BYTES = 81920
 
 
 def kind_canonico(kind):
@@ -1170,6 +1187,23 @@ def _numero_no_negativo(v):
         and math.isfinite(v) and v >= 0
 
 
+def limites_contables(p):
+    """Topes contables resueltos del plan (defecto seguro por
+    nivel de board.py + lo que fije el bloque limites +
+    presupuesto_bytes como bytes/agente). Una sola fuente:
+    board._limites_resolver, no una copia."""
+    lim = p.get("limites") if isinstance(p.get("limites"), dict) \
+        else {}
+    valores = {k: lim[k] for k in CLAVES_LIMITES_CONTABLES
+               if k in lim}
+    if "presupuesto_bytes" in p and \
+            "max_bytes_arranque_agente" not in valores:
+        valores["max_bytes_arranque_agente"] = \
+            p["presupuesto_bytes"]
+    return _board_modulo()._limites_resolver(
+        p.get("level", "estandar"), valores)
+
+
 def _errores_limites(p):
     """Topes duros Capy 2, comprobados en validate y otra vez en
     launch antes de tocar el FS (launch sin validate no despacha):
@@ -1199,13 +1233,53 @@ def _errores_limites(p):
         return errs
     limites = p["limites"]
     if not isinstance(limites, dict):
-        return errs + ["limites debe ser objeto "
-                       "{max_agentes, max_coste_usd, max_tiempo_s}"]
+        return errs + ["limites debe ser objeto de topes "
+                       "(legado Capy2 y/o contables F1)"]
     _claves_desconocidas(limites, CLAVES_LIMITES, "limites", errs)
-    for clave in sorted(CLAVES_LIMITES - set(limites)):
-        errs.append(f"limites.{clave} ausente: limites es todo-o-nada "
-                    "(los tres topes o ninguno; un tope ausente no "
-                    "es limite infinito)")
+    if not limites:
+        errs.append("limites vacio: ningun tope; quita el bloque "
+                    "(defecto seguro por nivel) o fija topes")
+    # Legado Capy2 todo-o-nada SOLO si viene alguna clave suya:
+    # un plan solo-contable no necesita USD ficticio.
+    if CLAVES_LIMITES_LEGADO & set(limites):
+        for clave in sorted(CLAVES_LIMITES_LEGADO - set(limites)):
+            errs.append(f"limites.{clave} ausente: el bloque "
+                        "legado Capy2 es todo-o-nada (los tres "
+                        "topes o ninguno; un tope ausente no es "
+                        "limite infinito)")
+    for clave in sorted(CLAVES_LIMITES_CONTABLES & set(limites)):
+        if not _entero_positivo(limites[clave]):
+            errs.append(f"limites.{clave} debe ser entero "
+                        f"positivo, no {limites[clave]!r}")
+    if "presupuesto_bytes" in p and \
+            "max_bytes_arranque_agente" in limites and \
+            p["presupuesto_bytes"] != \
+            limites["max_bytes_arranque_agente"]:
+        errs.append(
+            "presupuesto_bytes y "
+            "limites.max_bytes_arranque_agente difieren "
+            f"({p['presupuesto_bytes']} != "
+            f"{limites['max_bytes_arranque_agente']}): es el "
+            "mismo tope, una sola fuente")
+    try:
+        contables = limites_contables(p)
+    except SystemExit as e:
+        errs.append(str(e))
+        contables = None
+    if contables:
+        if contables["max_concurrencia"] > \
+                contables["max_agentes_intento"]:
+            errs.append(
+                "limites.max_concurrencia mayor que "
+                "max_agentes_intento: nunca se alcanzaria")
+        agentes_plan = p.get("agents") \
+            if isinstance(p.get("agents"), list) else []
+        if len(agentes_plan) > contables["max_agentes_intento"]:
+            errs.append(
+                f"limites.max_agentes_intento="
+                f"{contables['max_agentes_intento']} superado: el "
+                f"plan ya despacha {len(agentes_plan)} agentes "
+                "sin contar follow-ups")
     max_agentes = limites.get("max_agentes")
     if "max_agentes" in limites and not _entero_positivo(max_agentes):
         errs.append(f"limites.max_agentes debe ser entero positivo, "
@@ -1228,21 +1302,24 @@ def _errores_limites(p):
                     f"plan despacha {len(agents)} agentes; recorta "
                     "el equipo o sube el tope en el plan")
     total_coste = Decimal(0)
+    legado = bool(CLAVES_LIMITES_LEGADO & set(limites))
     for t in tasks:
         if not isinstance(t, dict):
             continue
         tid = t.get("id")
-        if "coste_estimado_usd" not in t:
+        if legado and "coste_estimado_usd" not in t:
             errs.append(f"{tid}: falta coste_estimado_usd (limites."
                         "max_coste_usd lo exige en cada tarea; sin "
                         "estimacion no hay tope que comprobar)")
-        elif _numero_no_negativo(t["coste_estimado_usd"]):
+        elif "coste_estimado_usd" in t and _numero_no_negativo(
+                t["coste_estimado_usd"]):
             total_coste += Decimal(str(t["coste_estimado_usd"]))
-        if "tiempo_estimado_s" not in t:
+        if legado and "tiempo_estimado_s" not in t:
             errs.append(f"{tid}: falta tiempo_estimado_s (limites."
                         "max_tiempo_s lo exige en cada tarea; sin "
                         "estimacion no hay tope que comprobar)")
-        elif max_tiempo is not None and _entero_positivo(
+        elif max_tiempo is not None and \
+                "tiempo_estimado_s" in t and _entero_positivo(
                 t["tiempo_estimado_s"]) \
                 and t["tiempo_estimado_s"] > max_tiempo:
             errs.append(f"{tid}: tiempo_estimado_s="
@@ -1511,6 +1588,11 @@ def _validate(p, plan_dir=None):
                     f"({sorted(nombres)}): nombres unicos sin "
                     "distinguir mayusculas")
     presupuesto = p.get("presupuesto_bytes")
+    _lim_plan = p.get("limites") if isinstance(
+        p.get("limites"), dict) else {}
+    if presupuesto is None and _entero_positivo(
+            _lim_plan.get("max_bytes_arranque_agente")):
+        presupuesto = _lim_plan["max_bytes_arranque_agente"]
     if isinstance(presupuesto, int) and not isinstance(presupuesto, bool) \
             and presupuesto > 0:
         # Estimado unico (seq 522/599/560): el mismo numero que usa
@@ -1519,6 +1601,7 @@ def _validate(p, plan_dir=None):
         # 453 B despues lo que validate habia dejado pasar.
         coord_est = p.get("coordinator") or (nombres[0] if nombres
                                              else "coordinador")
+        _total_arranque = 0
         for a_ in agents:
             if not isinstance(a_, dict) or a_.get("name") not in infos:
                 continue
@@ -1528,6 +1611,7 @@ def _validate(p, plan_dir=None):
             except Exception:
                 estimado = info["bytes_perfil"] + info["bytes_skills"] \
                     + _bytes_lectura(mode if mode in MODOS else "crear")
+            _total_arranque += estimado
             if estimado > presupuesto:
                 errs.append(
                     f"agente {nombre}: arranque estimado {estimado} bytes "
@@ -1535,6 +1619,26 @@ def _validate(p, plan_dir=None):
                     f"~{estimado // 4} tokens) supera "
                     f"presupuesto_bytes={presupuesto}; recorta skills "
                     "extra o sube el presupuesto del plan")
+    if _entero_positivo(_lim_plan.get("max_bytes_arranque_total")):
+        # Suma de arranque de los agentes del plan contra el
+        # tope total explicito (follow-ups suman despues en la
+        # reserva de la pizarra).
+        coord_est = p.get("coordinator") or (nombres[0] if nombres
+                                             else "coordinador")
+        total_est = 0
+        for a_ in agents:
+            if isinstance(a_, dict) and a_.get("name") in infos:
+                try:
+                    total_est += _estimado_arranque(
+                        p, a_, infos[a_["name"]], coord_est)
+                except Exception:
+                    pass
+        if total_est > _lim_plan["max_bytes_arranque_total"]:
+            errs.append(
+                f"limites.max_bytes_arranque_total="
+                f"{_lim_plan['max_bytes_arranque_total']} superado: "
+                f"la suma de arranque estimado de los agentes es "
+                f"{total_est} bytes")
     con_tareas = {t.get("agent") for t in tasks if isinstance(t, dict)}
     for nombre in nombres:
         if nombre not in con_tareas:
@@ -2512,7 +2616,8 @@ def _brief(p, a_, info, db_abs, coord, agent_token=None):
     supuestos = ("sin perfil ni skills: comportamiento anterior"
                  if not info["perfil"] and not info["skills"] else "ninguno")
     limites_txt = ""
-    if isinstance(p.get("limites"), dict):
+    if isinstance(p.get("limites"), dict) and \
+            CLAVES_LIMITES_LEGADO & set(p["limites"]):
         lim = p["limites"]
         limites_txt = (
             f"LIMITES DUROS del plan (comprobados en codigo antes de "
@@ -2522,6 +2627,17 @@ def _brief(p, a_, info, db_abs, coord, agent_token=None):
             f"de las tareas), max_tiempo_s={lim.get('max_tiempo_s')} "
             "por trabajo. Si tu frente exige superarlos, para y "
             "escala: no se salta un tope trabajando mas.\n")
+    try:
+        _cont = limites_contables(p)
+        limites_txt += (
+            "LIMITES (reserva atomica en claim; ampliar solo "
+            "approval limites registrada): "
+            + ", ".join(f"{k}={_cont[k]}" for k in sorted(_cont))
+            + ". ARRANQUE_BYTES=00000000: reclama con "
+            "--bytes-arranque=<ese numero>; cada claim/"
+            "follow-up cuenta un intento.\n")
+    except SystemExit:
+        pass  # validate ya rechazo el plan; brief no inventa
     es_coord = a_["name"] == coord
     lectura = _rutas_lectura(p.get("mode", "crear"),
                              es_coordinador=es_coord,
@@ -2625,7 +2741,8 @@ def _brief(p, a_, info, db_abs, coord, agent_token=None):
            "(sin tareas vivas quedas done solo). "
            "BUCLE DISPATCH: al cerrar tu tarea tira de tu clase "
            f"con `$B claim-next {a_['name']} --clase "
-           "<kind>[:<perfil>]` (kind/perfil de tu tarea abajo; "
+           "<kind>[:<perfil>] --bytes-arranque=<ARRANQUE_BYTES>` "
+           "(kind/perfil de tu tarea abajo; "
            "claim+reserva de zona atomicos, sin reserve aparte "
            "para la reclamada asi); repite hasta 3 tareas en "
            "total o task:null y entonces para. Al cerrar un fix "
@@ -2777,7 +2894,13 @@ def launch(p, db, out, plan_dir=None):
     # tocar el FS; el defecto solo avisa en brief/registro/retorno
     # y el aviso no se suma al estimado (mismo numero siempre).
     presupuesto_plan = p.get("presupuesto_bytes")
+    _lim_plan = p.get("limites") if isinstance(
+        p.get("limites"), dict) else {}
+    if presupuesto_plan is None and _entero_positivo(
+            _lim_plan.get("max_bytes_arranque_agente")):
+        presupuesto_plan = _lim_plan["max_bytes_arranque_agente"]
     presupuesto = presupuesto_plan or PRESUPUESTO_DEFECTO_BYTES
+    contables = limites_contables(p)
     arranque, avisos_presupuesto = {}, []
     for a in p["agents"]:
         nombre = a["name"]
@@ -2802,6 +2925,19 @@ def launch(p, db, out, plan_dir=None):
                      f"presupuesto_bytes={presupuesto}")
             avisos_presupuesto.append(aviso)
             briefs_txt[nombre] += "\n" + aviso + ".\n"
+        # Ancho fijo: sustituir el placeholder no cambia el
+        # tamano del brief ni el estimado ya comprobado.
+        briefs_txt[nombre] = briefs_txt[nombre].replace(
+            "ARRANQUE_BYTES=00000000",
+            f"ARRANQUE_BYTES={total:08d}", 1)
+    if _entero_positivo(_lim_plan.get("max_bytes_arranque_total")) \
+            and sum(arranque.values()) > \
+            _lim_plan["max_bytes_arranque_total"]:
+        raise SystemExit(
+            f"limites.max_bytes_arranque_total="
+            f"{_lim_plan['max_bytes_arranque_total']} superado: la "
+            f"suma de arranque de los agentes es "
+            f"{sum(arranque.values())} bytes; launch no crea nada")
     padre_db = os.path.dirname(db_abs) or "."
     padre_out = os.path.dirname(out_abs) or "."
     for padre in (padre_db, padre_out):
@@ -2838,7 +2974,8 @@ def launch(p, db, out, plan_dir=None):
         board(tmp_db, "init", f"--objective={p['objective']}",
               f"--mode={p.get('mode', 'crear')}",
               f"--level={p.get('level', 'estandar')}",
-              f"--acceptance={p.get('acceptance', '')}")
+              f"--acceptance={p.get('acceptance', '')}",
+              "--limites=" + json.dumps(contables))
         # Coordinador primero: es el bootstrap de lider (606);
         # si otro agente con token se registrara antes, crear
         # al lider en pizarra con tokens quedaria bloqueado.
@@ -3061,6 +3198,7 @@ def launch(p, db, out, plan_dir=None):
             "presupuesto_bytes": presupuesto,
             "avisos_presupuesto": avisos_presupuesto,
             "limites": p.get("limites"),
+            "limites_contables": contables,
             **backup_info}
 
 

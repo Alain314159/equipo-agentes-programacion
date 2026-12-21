@@ -272,7 +272,7 @@ class LegadoIntegrityTest(H):
                          {"tasks": ["owner"]})
         self.ok("snapshot", "--json", db=leg)  # migra de verdad
         self.assertEqual(
-            self.sql("PRAGMA user_version", db=leg)[0][0], 3)
+            self.sql("PRAGMA user_version", db=leg)[0][0], 4)
 
     def test_uv2_huecos_listados_no_borrados(self):
         self.init()
@@ -282,7 +282,9 @@ class LegadoIntegrityTest(H):
         con = sqlite3.connect(leg)
         for idx in ("idx_events_location", "idx_usage_run",
                     "idx_events_finding_locnull",
-                    "idx_usage_idempotency"):
+                    "idx_usage_idempotency",
+                    "idx_usage_run_agent", "idx_usage_task",
+                    "idx_tasks_ready", "idx_tasks_lease"):
             con.execute(f"DROP INDEX IF EXISTS {idx}")
         for tabla, col in (("run", "close_history"),
                            ("run", "modes_visited"),
@@ -294,6 +296,9 @@ class LegadoIntegrityTest(H):
                            ("agent_topics", "since_seq"),
                            ("agent_files", "since_seq")):
             con.execute(f"ALTER TABLE {tabla} DROP COLUMN {col}")
+        for _t in ("task_deps", "task_attempts", "artifacts",
+                   "run_limites"):
+            con.execute(f"DROP TABLE IF EXISTS {_t}")
         con.execute("PRAGMA user_version=2")
         con.commit(); con.close()
         result = self.ok("integrity", db=leg)
@@ -301,9 +306,14 @@ class LegadoIntegrityTest(H):
         self.assertIn("state_version",
                       result["missing_columns"]["run"])
         self.assertEqual(sorted(result["missing_indexes"]),
-                         ["idx_events_finding_locnull",
-                          "idx_events_location",
-                          "idx_usage_idempotency", "idx_usage_run"])
+                         ["idx_artifacts_sha", "idx_artifacts_task",
+                          "idx_attempts_run_vivo",
+                          "idx_attempts_task", "idx_attempts_token",
+                          "idx_events_finding_locnull",
+                          "idx_events_location", "idx_task_deps_dep",
+                          "idx_tasks_lease", "idx_tasks_ready",
+                          "idx_usage_idempotency", "idx_usage_run",
+                          "idx_usage_run_agent", "idx_usage_task"])
 
     def test_uv0_sin_tablas_nuevas_ok_migrable(self):
         self.init()

@@ -126,16 +126,18 @@ Plan (objeto JSON):
 - `presupuesto_bytes` opcional: entero positivo, bytes de arranque
   por agente (brief+skills+SKILL/detail; tokens ~bytes/4). Si viene
   en el plan es puerta en `validate` y en `launch`; sin el, el
-  defecto 83968 solo avisa en brief/registro.
-- `limites` opcional, topes duros antes de despachar (Capy 2):
-  todo-o-nada `{max_agentes, max_coste_usd, max_tiempo_s}` (enteros
-  positivos; coste finito >0). `validate`/`launch` rechazan si los
-  agentes superan `max_agentes`, la suma de `coste_estimado_usd`
-  supera `max_coste_usd` o un `tiempo_estimado_s` supera
-  `max_tiempo_s`. Con `limites`, cada tarea declara
-  `coste_estimado_usd` (>=0) y `tiempo_estimado_s` (entero >0):
-  ausente o mal tipado (negativo/bool/string/NaN) es rechazo, nunca
-  limite infinito. Sin `limites` no hay topes.
+  defecto 81920 solo avisa en brief/registro.
+- `limites` opcional, topes mismo bloque: legado Capy2
+  todo-o-nada `{max_agentes, max_coste_usd, max_tiempo_s}` si
+  viene alguna clave suya (estimaciones por tarea obligatorias),
+  y/o contables F1 `{max_agentes_intento, max_concurrencia,
+  max_rondas, max_minutos_pared_*, max_bytes_arranque_*}`
+  enteros >0 (solo-contable
+  sin USD ficticio; `presupuesto_bytes` = bytes/agente, si
+  vienen los dos coinciden). Sin contables, defecto seguro
+  por nivel activo en pizarra al launch, impuesto en la
+  reserva atomica de claim; ampliar solo con approval
+  `limites:<campo>:<valor>` registrada.
 - `perfiles_dir` / `skills_dir` opcionales: override de la biblioteca
   (ver arriba; relativos resuelven contra el directorio del plan).
 

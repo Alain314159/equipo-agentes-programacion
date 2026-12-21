@@ -43,6 +43,7 @@ por problema, tema comun solo para solapes.
 | `task/claim/task-status` | montar/repartir; claim/reclaim sellan `assigned_at` (liberar NULL); `agent --family` nace `muse`; `dispatch-plan` push por clases kind:perfil (cuantos spawnear), `claim-next <agente> --clase kind[:perfil]` pull atomico claim+reserva, bucle hasta 3/agente o task:null; review automatica al cerrar un fix (fresco != autor); `recover --dry-run` cruza entregables sin mutar (lee outbox y note legada) |
 | `dispatch-intent <tarea> --agent X --by <lider> --brief-path <f>\|--brief-hash <sha> --deliverable <ruta> --deadline <ISO> [--attempt N] [--zone Z] [--coordinator-epoch N]` | intencion ANTES del spawn: outbox+evento (forma canonica), clave `run:task:attempt` idempotente (otro payload=error), epoch monotono (zombie rechazado), lider autenticado si hay tokens; no spawnea/asigna |
 | `parte` | <=12 lineas, cifra con fuente; coste sin usage desconocido, nunca cero; pegar en «como vas» |
+| `limites`/`reserva-intento`/`limites-ampliar`/`ready`/`artifact` | topes F1; ampliar con approval |
 | `publish lider mode-change --meta {from,to,reason}` | reclasificacion; solo lider/coordinador, `from` = vigente, seguridad nunca expres, puertas de modos visitados siguen al cerrar |
 | `publish finding --meta {...}` / `verdict` | pipeline de auditoria |
 | `publish protocol --meta {question,threshold,decision,queries,inclusion,exclusion,cutoff,stop_rule}` | protocolo completo pre-registrado antes de question/claim/source (investigar profundo) |

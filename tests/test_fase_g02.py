@@ -208,11 +208,18 @@ class ClaimNext(Base):
             self.tarea(f"w{i}", files=f"src/m{i}.py")
         for i in range(20):
             self.ok("agent", f"ag{i:02d}", "--role", "impl")
-        procs = [subprocess.Popen(
-            [sys.executable, BOARD, "--db", self.db, "claim-next",
-             f"ag{i:02d}", "--clase", "write:constructor"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True) for i in range(20)]
+        procs = []
+        for i in range(20):
+            proc = subprocess.Popen(
+                [sys.executable, BOARD, "--db", self.db,
+                 "claim-next", f"ag{i:02d}", "--clase",
+                 "write:constructor"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True)
+            self.addCleanup(
+                lambda proc=proc: proc.poll() is None
+                and proc.kill())
+            procs.append(proc)
         salidas = []
         for p in procs:
             out, err = p.communicate(timeout=120)

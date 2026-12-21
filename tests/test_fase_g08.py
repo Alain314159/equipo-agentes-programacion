@@ -219,7 +219,8 @@ class TestCLI(unittest.TestCase):
         return subprocess.run(
             [sys.executable,
              os.path.join(ROOT, "scripts", "priorizacion_cobro.py"), "-"],
-            input=json.dumps(entrada), capture_output=True, text=True)
+            input=json.dumps(entrada), capture_output=True, text=True,
+            timeout=60)
 
     def test_cli_stdin_json(self):
         proc = self.correr({"programas": [programa()]})

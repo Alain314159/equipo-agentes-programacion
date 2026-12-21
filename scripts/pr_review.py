@@ -59,18 +59,38 @@ import hashlib
 import json
 import math
 import os
+import pwd
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
 import unicodedata
 import urllib.parse
 
-GEMINI = os.path.expanduser(
-    "~/workspace/custom-connectors/custom.gemini/bin/gemini.py")
-GLM = os.path.expanduser(
-    "~/workspace/custom-connectors/custom.glm/bin/glm.py")
+def _home_real():
+    """HOME real anclado a la ruta de instalacion, no al entorno
+    (seq 766): HOME=<evil> apuntaba los conectores a un script
+    falso que recibia el paquete. En esta VM el uid es root pero
+    el home es /home/hatch, asi que pwd tampoco vale."""
+    partes = os.path.abspath(__file__).split(os.sep)
+    if "workspace" in partes:
+        i = partes.index("workspace")
+        if i > 0:
+            return os.sep.join(partes[:i]) or os.sep
+    try:
+        return pwd.getpwuid(os.getuid()).pw_dir
+    except (KeyError, OSError):
+        return os.path.expanduser("~")
+
+
+GEMINI = os.path.join(
+    _home_real(),
+    "workspace/custom-connectors/custom.gemini/bin/gemini.py")
+GLM = os.path.join(
+    _home_real(),
+    "workspace/custom-connectors/custom.glm/bin/glm.py")
 
 # --- Puerta de privacidad (hallazgos #20/#28, auditoria 136/141) ----
 # El material sale a un tercero (Google/Z.ai). Reglas: --public
@@ -114,25 +134,49 @@ except ImportError:  # cargado por ruta, sin scripts/ en sys.path
     scan_secrets = _mod_escaner.scan_secrets
     del _ilu_escaner, _spec_escaner, _mod_escaner
 
-# Env saneado (seq 582): ningun subprocess git/gh/modelo hereda
-# GIT_*/GH_* que redirijan el repo verificado a otro (GIT_DIR/
-# GIT_WORK_TREE/GIT_CONFIG_COUNT inyectan repo/config ajenos y el
-# paquete salia de un repo privado con la puerta verificando otro;
-# GH_HOST/GH_CONFIG_DIR redirigen gh). Espejo de gemini_worker:
-# se conserva la config por fichero legitima (insteadOf global).
-_ENV_GIT_CONSERVA = {"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
-                     "GIT_CONFIG_NOSYSTEM"}
+# Entorno de subprocesos por ALLOWLIST (seq 766, critica; espejo
+# de gemini_worker): la denylist dejaba pasar HOME/PATH/
+# XDG_CONFIG_HOME/PYTHONPATH/LD_PRELOAD/GH_TOKEN/
+# ENJAMBRE_AGENT_TOKEN y GIT_CONFIG_GLOBAL (insteadOf
+# privado->publico, credential helper de un config ajeno). Solo
+# PATH de sistema (un git/gh falso verificaba un repo
+# inexistente), HOME real, locale seguro, TMPDIR fijo. El token
+# de gh solo viaja a gh (_env_gh), nunca al modelo.
+_PATH_SEGURO = ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin",
+                "/usr/bin", "/sbin", "/bin", "/opt/hatch/bin",
+                "/opt/hatch-image/bin")
 
 
 def _env_saneado(extra=None):
-    env = {k: v for k, v in os.environ.items()
-           if not (k.startswith("GIT_")
-                   and k not in _ENV_GIT_CONSERVA)
-           and k not in ("GH_HOST", "GH_CONFIG_DIR",
-                         "GH_ENTERPRISE_TOKEN")}
+    home = _home_real()
+    path = list(_PATH_SEGURO)
+    local_bin = os.path.join(home, ".local", "bin")
+    if os.path.isdir(local_bin):
+        path.append(local_bin)
+    env = {"PATH": os.pathsep.join(path), "HOME": home,
+           "TMPDIR": "/tmp",
+           "USER": os.path.basename(home) or "user",
+           "LOGNAME": os.path.basename(home) or "user"}
+    for clave in ("LANG", "LC_ALL", "LC_CTYPE"):
+        valor = os.environ.get(clave, "")
+        if re.fullmatch(r"[A-Za-z0-9_@.-]+", valor or ""):
+            env[clave] = valor
+    if re.fullmatch(r"[A-Za-z0-9_.-]+",
+                    os.environ.get("TERM", "") or ""):
+        env["TERM"] = os.environ["TERM"]
     if extra:
         env.update(extra)
     return env
+
+
+def _env_gh():
+    extra = {k: os.environ[k] for k in ("GH_TOKEN", "GITHUB_TOKEN")
+             if os.environ.get(k)}
+    return _env_saneado(extra)
+
+
+def _which_seguro(nombre):
+    return shutil.which(nombre, path=_env_saneado()["PATH"])
 
 
 def _int_acotado(texto, max_digitos=9):
@@ -199,17 +243,36 @@ def parse_github_remote(url):
 
 
 def _git_remote_urls(repo):
+    """URLs crudas Y efectivas de cada remoto (766).
+
+    get-url aplica insteadOf: un config ajeno reescribia
+    privado->publico y solo se verificaba el publico. La cruda de
+    git config tambien cuenta; cualquier discrepancia solo puede
+    bloquear de mas.
+    """
+    urls = []
+    try:
+        r = subprocess.run(
+            ["git", "-C", repo, "config", "--get-regexp",
+             r"^remote\..*\.(url|pushurl)$"],
+            capture_output=True, text=True, timeout=30,
+            env=_env_saneado())
+        if r.returncode == 0:
+            for line in r.stdout.splitlines():
+                _key, _, url = line.partition(" ")
+                if url.strip() and url.strip() not in urls:
+                    urls.append(url.strip())
+    except (OSError, subprocess.TimeoutExpired):
+        pass
     try:
         r = subprocess.run(["git", "-C", repo, "remote"],
                            capture_output=True, text=True, timeout=30,
                            env=_env_saneado())
         names = r.stdout.split()
     except (OSError, subprocess.TimeoutExpired):
-        return []
+        return urls
     names.sort(key=lambda n: n != "origin")  # origin primero
-    urls = []
     for name in names:
-        # fetch y push: un remoto privado solo-push tambien cuenta.
         for extra in (["get-url", "--all", name],
                       ["get-url", "--push", "--all", name]):
             try:
@@ -241,7 +304,7 @@ def verify_visibility(repo, allow_unverified=False, runner=None,
     Devuelve dict de estado o lanza PrivacyBlocked.
     """
     runner = runner or subprocess.run
-    which = which or shutil.which
+    which = which or _which_seguro
     urls = remotes if remotes is not None else _git_remote_urls(repo)
     slugs = []
     for url in urls:
@@ -267,9 +330,11 @@ def verify_visibility(repo, allow_unverified=False, runner=None,
         try:
             r = runner(["gh", "repo", "view", slug, "--json",
                         "visibility,isPrivate"], capture_output=True,
-                       text=True, timeout=30, env=_env_saneado())
+                       text=True, timeout=30, env=_env_gh())
             if r.returncode == 0:
-                data = json.loads(r.stdout)
+                data = json.loads(
+                    r.stdout,
+                    object_pairs_hook=_objeto_sin_duplicados)
         except (OSError, ValueError, subprocess.TimeoutExpired):
             data = None
         if isinstance(data, dict) and data.get("visibility"):
@@ -314,7 +379,7 @@ def verify_visibility(repo, allow_unverified=False, runner=None,
                 r = runner(["gh", "api",
                             f"repos/{slug}/commits/{sha}",
                             "--jq", ".sha"], capture_output=True,
-                           text=True, timeout=30, env=_env_saneado())
+                           text=True, timeout=30, env=_env_gh())
             except (OSError, subprocess.TimeoutExpired):
                 continue
             if r.returncode == 0 and sha in (r.stdout or ""):
@@ -673,7 +738,11 @@ def callers(repo, head, symbols, changed, max_per=4, max_symbols=10,
                 if meta is not None:
                     meta["contexto_truncado"] = True
                 break
-            hits.append(f"{path}:{num}: {code.strip()[:160]}")
+            hits.append(f"{_escapar_nombre(path)}:{num}: "
+                        f"{code.strip()[:160]}")
+            if meta is not None:
+                meta.setdefault("llamadores_lineas", {}) \
+                    .setdefault(path, set()).add(num)
         if hits:
             parts.append(f"### `{sym}`\n" + "\n".join(hits))
     return "\n".join(parts)
@@ -681,6 +750,24 @@ def callers(repo, head, symbols, changed, max_per=4, max_symbols=10,
 
 class EmptyDiffError(ValueError):
     """Diff vacio (base=head o sin cambios): nunca verde."""
+
+
+def _escapar_nombre(path):
+    """Nombre para mostrar en el paquete (768): un salto de linea
+    en el nombre forjaba lineas/archivos del paquete al parsearlo
+    ("src/b.py\n999: forjado\n## evil.py"). Se escapa; el nombre
+    real viaja en meta estructurada."""
+    return (str(path).replace("\\", "\\\\")
+            .replace("\n", "\\n").replace("\r", "\\r")
+            .replace("\t", "\\t"))
+
+
+class _Paquete(str):
+    """Texto del paquete con meta estructurada adjunta (768).
+
+    review_one/refute leen lineas/archivos de meta, no parseando
+    el texto que un nombre de archivo puede forjar."""
+    meta = {}
 
 
 class PackageResult(tuple):
@@ -783,8 +870,14 @@ def build_package(repo, base, head, budget):
                      r"mjs|cjs)$", path, re.IGNORECASE):
             text = file_at(repo, head, path)
             if text:
-                units.append(f"## {path}\n" + enclosing_units(
-                    text, added[path], meta=caps_meta))
+                unidad = enclosing_units(
+                    text, added[path], meta=caps_meta)
+                units.append(
+                    f"## {_escapar_nombre(path)}\n" + unidad)
+                caps_meta.setdefault("unidades_lineas", {}) \
+                    .setdefault(path, set()).update(
+                        int(n) for n in re.findall(
+                            r"(?m)^(\d+): ", unidad))
             else:
                 caps_meta["contexto_truncado"] = True
         elif re.search(r"\.(rs|go|c|h|cpp|cc|cxx|hpp|cs|rb|php|"
@@ -802,11 +895,14 @@ def build_package(repo, base, head, budget):
         binary_section = (
             "\n## Archivos binarios NO revisables (sin contenido en "
             "el paquete; su cambio no queda verificado)\n"
-            + "\n".join(f"- {b}" for b in binaries) + "\n")
+            + "\n".join(f"- {_escapar_nombre(b)}"
+                        for b in binaries) + "\n")
     header = (f"# Paquete de revision pre-PR\n"
               f"base={base} ({base_sha[:12]}) "
               f"head={head} ({head_sha[:12]})\n"
-              f"archivos: {', '.join(files)}\n{binary_section}\n"
+              f"archivos: "
+              f"{', '.join(_escapar_nombre(f) for f in files)}"
+              f"\n{binary_section}\n"
               # CHECKLIST no va en el paquete: dentro del cercado
               # es dato ignorado y duplicaba el trusted que
               # review_one antepone fuera (412); en refute tambien
@@ -853,7 +949,19 @@ def build_package(repo, base, head, budget):
     if len(pkg) > budget:  # cinturon: nunca por encima del budget
         pkg = pkg[:budget]
         contexto_truncado = True
+    # Lineas/archivos estructurados (768): la validacion de citas
+    # no parsea el texto del paquete, que un nombre con salto de
+    # linea podia forjar.
+    lineas_paquete = {}
+    for path, nums in added.items():
+        lineas_paquete.setdefault(path, set()).update(nums)
+    for clave in ("unidades_lineas", "llamadores_lineas"):
+        for path, nums in caps_meta.get(clave, {}).items():
+            lineas_paquete.setdefault(path, set()).update(nums)
     meta = {"binarios": binaries, "diff_truncado": diff_truncado,
+            "lineas_paquete": {k: sorted(v) for k, v in
+                               lineas_paquete.items()},
+            "archivos_citados": sorted(lineas_paquete),
             "contexto_truncado": contexto_truncado,
             "base_commit": base_sha, "head_commit": head_sha,
             "budget": budget, "paquete_chars": len(pkg)}
@@ -937,6 +1045,9 @@ def call_model(script, prompt, timeout):
         if r.returncode == 0 and r.stdout.strip():
             return r.stdout.strip(), time.time() - start, None, attempt > 1
         err = (r.stderr or r.stdout or "").strip()[-300:]
+        print("AVISO coste-desconocido: intento de modelo fallido "
+              "en pr_review; pudo consumir cuota sin registrar "
+              "(call_model no registra usage).", file=sys.stderr)
         if attempt < len(models) and ("429" in err or "503" in err or "TimeoutError" in err or "timed out" in err):
             time.sleep(5)
             continue
@@ -949,6 +1060,54 @@ def call_model(script, prompt, timeout):
 # y cuenta como no parseable/degradado, nunca como limpia.
 MAX_MODEL_OUTPUT_CHARS = 262144
 MAX_FINDINGS_PER_SAMPLE = 16
+
+
+def _objeto_sin_duplicados(pares):
+    """object_pairs_hook: clave duplicada invalida (752).
+
+    {"findings":[P1],"findings":[]} dejaba ganar la ultima y la
+    revision salia limpia; duplicado = no parseable/degradado."""
+    obj = {}
+    for clave, valor in pares:
+        if clave in obj:
+            raise ValueError(f"clave JSON duplicada: {clave}")
+        obj[clave] = valor
+    return obj
+
+
+def _con_surrogate(obj):
+    if isinstance(obj, str):
+        return bool(re.search(r"[\ud800-\udfff]", obj))
+    if isinstance(obj, list):
+        return any(_con_surrogate(x) for x in obj)
+    if isinstance(obj, dict):
+        return any(_con_surrogate(k) or _con_surrogate(v)
+                   for k, v in obj.items())
+    return False
+
+
+def _sustancia(texto, minimo=3):
+    """Contenido no degenerado (756): "aaa"/"aaaa" no es
+    evidencia, titulo ni escenario aunque mida."""
+    t = str(texto or "").strip()
+    if len(t) < minimo or not re.search(r"[A-Za-z0-9]", t):
+        return False
+    alnum = re.findall(r"[a-z0-9]", t.lower())
+    if len(set(alnum)) < 2:
+        return False
+    if minimo >= 4 and len(set(alnum)) < 3:
+        return False
+    palabras = re.findall(r"[a-z0-9]+", t.lower())
+    if len(palabras) >= 3 and len(set(palabras)) == 1:
+        return False
+    compacto = "".join(alnum)
+    if len(compacto) >= 8:
+        for periodo in range(1, len(compacto) // 2 + 1):
+            if compacto == (compacto[:periodo]
+                            * (len(compacto) // periodo + 1)
+                            )[:len(compacto)]:
+                return False
+    return True
 
 
 def parse_json(text):
@@ -980,14 +1139,20 @@ def parse_json(text):
     text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
     def _reject_const(value):
         raise ValueError(f"constante no JSON: {value}")
+    def _loads(candidato):
+        data = json.loads(
+            candidato, parse_constant=_reject_const,
+            object_pairs_hook=_objeto_sin_duplicados)
+        # Surrogate solitario (752): imprimirlo con
+        # ensure_ascii=False lanzaba UnicodeEncodeError.
+        return None if _con_surrogate(data) else data
     try:
-        return json.loads(text, parse_constant=_reject_const)
+        return _loads(text)
     except (ValueError, RecursionError):
         m = re.search(r"\{.*\}", text, re.S)
         if m:
             try:
-                return json.loads(m.group(0),
-                                  parse_constant=_reject_const)
+                return _loads(m.group(0))
             except (ValueError, RecursionError):
                 return None
     return None
@@ -1168,25 +1333,40 @@ def cited_files(pkg):
     """Archivos citados en el paquete (diff, unidades, llamadores).
 
     Un hallazgo en un llamador incluido en el paquete es legitimo:
-    no se descarta por no ser archivo cambiado.
+    no se descarta por no ser archivo cambiado. Con meta
+    estructurada (768) manda meta; el parseo de texto es fallback
+    y solo acepta cabeceras ## dentro de la seccion de unidades.
     """
+    meta = getattr(pkg, "meta", None) or {}
+    if meta.get("archivos_citados"):
+        return list(meta["archivos_citados"])
     paths = []
-    for line in (pkg or "").splitlines():
+    en_unidades = en_llamadores = False
+    lineas_pkg = (pkg or "").splitlines()
+    for idx, line in enumerate(lineas_pkg):
+        if line.startswith("## Unidades envolventes"):
+            en_unidades, en_llamadores = True, False
+            continue
+        if line.startswith("## Llamadores"):
+            en_unidades, en_llamadores = False, True
+            continue
         candidates = []
         m = re.match(r"^\+\+\+ b/(.+)$", line)
         if m:
-            # git anade un tab tras rutas con espacios.
             candidates.append(m.group(1).rstrip("\t").strip())
         m = re.match(r"^diff --git a/\S+ b/(\S+)$", line)
         if m:
             candidates.append(m.group(1))
-        # No-ASCII y espacios: cafe.py con acento tambien se cita.
-        m = re.match(r"^## (.+\.[A-Za-z0-9]+)$", line)
-        if m:
-            candidates.append(m.group(1).strip())
-        m = re.match(r"^([^\s:][^:]*?\.[A-Za-z0-9]+):\d+:", line)
-        if m:
-            candidates.append(m.group(1).strip())
+        siguiente = lineas_pkg[idx + 1] \
+            if idx + 1 < len(lineas_pkg) else ""
+        if en_unidades or re.match(r"^(\d+: |--- unidad)", siguiente):
+            m = re.match(r"^## (.+)$", line)
+            if m:
+                candidates.append(m.group(1).strip())
+        if en_llamadores:
+            m = re.match(r"^([^\s:][^:]*?\.[A-Za-z0-9]+):\d+:", line)
+            if m:
+                candidates.append(m.group(1).strip())
         for cand in candidates:
             if cand not in paths and ".." not in cand.split("/"):
                 paths.append(cand)
@@ -1236,6 +1416,8 @@ def _valid_finding_reason(f, files, lineas=None):
     if not all(isinstance(x, str) and x.strip()
                for x in (file, title, scenario)):
         return None, "campos-vacios-o-no-texto"
+    if not (_sustancia(title, 3) and _sustancia(scenario, 3)):
+        return None, "titulo-escenario-degenerados"
     file = file.strip()
     if file.startswith("./"):
         file = file[2:]
@@ -1259,7 +1441,7 @@ def _valid_finding_reason(f, files, lineas=None):
     for campo, tope in (("evidence", 600), ("fix", 600),
                         ("check", 400)):
         valor = f.get(campo)
-        if not isinstance(valor, str) or len(valor.strip()) < 3:
+        if not isinstance(valor, str) or not _sustancia(valor, 3):
             return None, "evidencia-fix-check-vacios"
         textos[campo] = valor.strip()[:tope]
     return {"file": canonical, "line": line, "severity": severity,
@@ -1302,7 +1484,12 @@ def review_one(name, script, pkg, files, timeout):
         prompts += [FOCUS_PROMPT, REVIEW_PROMPT]  # 3 muestras: la varianza del modelo se vuelve cobertura
     allowed_files = list(files) + [c for c in cited_files(pkg)
                                    if c not in files]
-    lineas_paquete = _lineas_del_paquete(pkg)
+    meta = getattr(pkg, "meta", None) or {}
+    if meta.get("lineas_paquete"):
+        lineas_paquete = {k: set(v) for k, v in
+                          meta["lineas_paquete"].items()}
+    else:
+        lineas_paquete = _lineas_del_paquete(pkg)
     findings, total_secs, last_err, any_ok = [], 0.0, None, False
     any_degraded, parse_failures = False, 0
     descartados, motivos = 0, {}
@@ -1361,12 +1548,18 @@ def _lineas_del_paquete(pkg):
     Sin esto, citar a.py:999999 o la propia linea acusada
     "comprobaba" un rechazo decorativo (410).
     """
+    meta = getattr(pkg, "meta", None) or {}
+    if meta.get("lineas_paquete"):
+        return {k: set(v) for k, v in
+                meta["lineas_paquete"].items()}
     lineas = {}
     actual = None          # archivo del hunk/unidad en curso
     nueva = None
     quedan_viejas = quedan_nuevas = 0
     en_unidades = False
-    for raw in (pkg or "").splitlines():
+    en_llamadores = False
+    lineas_pkg = (pkg or "").splitlines()
+    for idx, raw in enumerate(lineas_pkg):
         if quedan_viejas > 0 or quedan_nuevas > 0:
             if raw.startswith("\\"):
                 continue
@@ -1392,6 +1585,7 @@ def _lineas_del_paquete(pkg):
             continue
         if raw.startswith("## Llamadores"):
             en_unidades = False
+            en_llamadores = True
             actual = None
             continue
         m = re.match(r"^\+\+\+ b/(.+)$", raw)
@@ -1422,8 +1616,13 @@ def _lineas_del_paquete(pkg):
             if quedan_nuevas == 0:
                 nueva = None
             continue
+        siguiente = lineas_pkg[idx + 1] \
+            if idx + 1 < len(lineas_pkg) else ""
         m = re.match(r"^## (.+\.[A-Za-z0-9]+)$", raw)
-        if m:
+        if m and (en_unidades or re.match(
+                r"^(\d+: |--- unidad)", siguiente)):
+            # Solo dentro de unidades (768): un ## forjado en la
+            # cabecera/archivos no crea un archivo citado.
             actual = m.group(1).strip()
             en_unidades = True
             continue
@@ -1441,7 +1640,8 @@ def _lineas_del_paquete(pkg):
                     lineas.setdefault(actual, set()).add(num)
                 continue
         m = re.match(r"^([^\s:][^:]*?\.[A-Za-z0-9]+):(\d+):", raw)
-        if m and ".." not in m.group(1).split("/"):
+        if m and en_llamadores \
+                and ".." not in m.group(1).split("/"):
             num = _int_acotado(m.group(2))
             if num is not None:
                 lineas.setdefault(m.group(1).strip(), set()).add(num)
@@ -1655,22 +1855,39 @@ _CI_ROJO = re.compile(
     r"|\bonly\s+on\s+(?:linux|windows|macos|mac|ubuntu)\b"
     r"|\bsolo\s+en\s+(?:linux|windows|macos|mac|ubuntu)\b"
     r"|\bstill\s+(?:pending|running)\b"
-    r"|\bin[-\s]progress\b|✗|✘")
+    r"|\bin[-\s]progress\b|✗|✘"
+    # 770: waived/bypass/disabled/missing/retry/xfail/degraded...
+    r"|\b(waived|bypassed|bypass|xfail|unstable|degraded|"
+    r"inestable|degradado|degradada)\b"
+    r"|\ballowed\s+to\s+fail\b|\bpermitido\s+fallar\b"
+    r"|\b(tests?|suite|checks?|jobs?|e2e|ci|pruebas?)\s+"
+    r"(disabled|deshabilitad\w*|removed|missing|absent|"
+    r"eliminad\w*|ausente|omitid\w*)\b"
+    r"|\b(disabled|deshabilitad\w*|removed|eliminad\w*)\s+"
+    r"(tests?|suite|checks?|jobs?|e2e|pruebas?)\b"
+    r"|\bbuild\s+only\b|\bonly\s+(build|compilation)\b"
+    r"|\bsolo\s+(build|compilacion)\b|\bno\s+tests?\b"
+    r"|\btests?\s*[:=]\s*0\b"
+    r"|\b(windows|linux|macos|mac|ubuntu|android|ios)\s+job\s+"
+    r"(missing|absent|skipped|disabled|ausente)\b"
+    r"|\bpassed\s+on\s+retry\b|\bretry\s+passed\b"
+    r"|\bpassed\s+after\s+retry\b|\baprobado\s+al\s+reintentar\b"
+    r"|\be2e\s+(removed|disabled|missing|skipped)\b")
 _CI_CERO_FALLOS = re.compile(
     r"(?i)\b0\s+(failed|failures|errors?|errores|fallos|skipped|"
     r"cancelled|canceled|pending|pendientes|aborted|incomplete|"
     r"killed|terminated|deselected|omitted|excluded|flaky|"
-    r"quarantined|blocked|bloqueados)\b"
+    r"quarantined|blocked|bloqueados|waived|bypassed|disabled|missing|removed|unstable|degraded|xfail)\b"
     r"|\b(failed|failures|errors?|errores|fallos|skipped|"
     r"cancelled|canceled|pending|pendientes|aborted|incomplete|"
     r"killed|terminated|deselected|omitted|excluded|flaky|"
-    r"quarantined|blocked|bloqueados)"
+    r"quarantined|blocked|bloqueados|waived|bypassed|disabled|missing|removed|unstable|degraded|xfail)"
     r"\s*[:=]\s*0\b"
     r"|\b(no|sin|not|never|none)\s+(?:a\s+)?"
     r"(failures?|fallos|errors?|errores|failed|issues|problemas|"
     r"skipped|cancelled|canceled|pending|pendientes|aborted|"
     r"incomplete|killed|terminated|deselected|omitted|excluded|"
-    r"flaky|quarantined|blocked|bloqueados)\b"
+    r"flaky|quarantined|blocked|bloqueados|waived|bypassed|disabled|missing|removed|unstable|degraded|xfail)\b"
     r"|\bno\s+(?:tests?\s+)?(?:skipped|cancelled|canceled)\b")
 # Conclusion verde NEGADA: "not success", "no verde", "success:
 # false/falso", "verde: no", "0 passed", "success: not yet/
@@ -1814,26 +2031,87 @@ ejecutaron ejecutar workflow check checks job build ci pipeline
 http https tests test suite conclusion status result resultado
 estado true yes si lint achieved reached obtained yet alcanzado
 logrado conseguido todavia aun awaiting waiting unknown
+waived bypassed bypass xfail unstable degraded inestable
+degradado degradada allowed fail disabled deshabilitadas
+deshabilitado removed missing absent eliminadas eliminado
+ausente build only retry e2e
+""".split())
+
+
+_CI_ROJO_CLAVES = frozenset("""
+failure failures failed failing unsuccessful error errors errores
+skipped cancelled canceled cancelado cancelada pending pendiente
+queued aborted incomplete incompleto killed terminated deselected
+omitted excluded untested quarantined quarantine flaky blocked
+bloqueado waived bypassed bypass xfail unstable degraded
+disabled deshabilitadas deshabilitado removed missing absent
+eliminadas eliminado ausente retry e2e only solo linux windows
+macos ubuntu android ios
+""".split())
+_CI_VERDE_CLAVES = frozenset(
+    "success successful passed passing green verde".split())
+_CI_SOSPECHOSAS = frozenset("""
+not no never nunca sin pending pendiente awaiting tbd expected
+claimed claims reported allegedly alleged supposed presumed
+unverified unconfirmed except excepto salvo previous prior
+earlier anterior current currently now actual false falso none
+zero cero running queued skipped cancelled verific verificar
 """.split())
 
 
 def _ci_texto_evaluable(body):
-    """body entero si es corto; si no, ventanas con palabras clave."""
+    """Ventanas evaluables sin perder el final (770).
+
+    Antes el cap de 20000 intervalos cortaba el texto: 21000
+    "success run 123" + "failure" al final salia verde. Ahora se
+    tokeniza una vez: intervalos de TODAS las palabras rojas, de
+    cada verde con sospechosa cerca (negacion/reclamado) y de las
+    primeras verdes/referencias; el verde repetido no inunda.
+    """
     if len(body) <= 20000:
         return body
     bajo = body.lower()
     intervalos = []
+    verdes = referencias = 0
+    indice = 0
+    ultimo_sospechoso = ultimo_verde = -100
+    todas = _CI_CLAVES | _CI_ROJO_CLAVES | _CI_VERDE_CLAVES \
+        | _CI_SOSPECHOSAS
     for m in re.finditer(r"[a-z0-9áéíóúñ]+", bajo):
         palabra = m.group(0)
-        if palabra in _CI_CLAVES or (
-                7 <= len(palabra) <= 40
-                and re.fullmatch(r"[0-9a-f]+", palabra)
-                and any(ch.isdigit() for ch in palabra)):
+        indice += 1
+        if palabra not in todas and not (
+                referencias < 20 and len(palabra) >= 7):
+            continue
+        if palabra in _CI_SOSPECHOSAS:
+            ultimo_sospechoso = indice
+            if indice - ultimo_verde <= 25:
+                intervalos.append((max(0, m.start() - 320),
+                                   min(len(body), m.end() + 320)))
+            continue
+        if palabra in _CI_ROJO_CLAVES:
             intervalos.append((max(0, m.start() - 320),
                                min(len(body), m.end() + 320)))
-            if len(intervalos) > 20000:
-                break
-    for sim in ("✓", "✔", "✗", "✘", "http"):
+        elif palabra in _CI_VERDE_CLAVES:
+            if verdes < 10 or indice - ultimo_sospechoso <= 25:
+                intervalos.append((max(0, m.start() - 320),
+                                   min(len(body), m.end() + 320)))
+            verdes += 1
+            ultimo_verde = indice
+        elif referencias < 20 and palabra in (
+                "run", "workflow", "check", "job", "build", "ci",
+                "pipeline", "tests", "test", "suite", "conclusion",
+                "status", "http", "https"):
+            intervalos.append((max(0, m.start() - 320),
+                               min(len(body), m.end() + 320)))
+            referencias += 1
+        elif referencias < 20 and 7 <= len(palabra) <= 40 \
+                and re.fullmatch(r"[0-9a-f]+", palabra) \
+                and any(ch.isdigit() for ch in palabra):
+            intervalos.append((max(0, m.start() - 320),
+                               min(len(body), m.end() + 320)))
+            referencias += 1
+    for sim in ("✓", "✔", "✗", "✘"):
         desde = 0
         while True:
             i = bajo.find(sim, desde)
@@ -1842,6 +2120,8 @@ def _ci_texto_evaluable(body):
             intervalos.append((max(0, i - 320),
                                min(len(body), i + len(sim) + 320)))
             desde = i + len(sim)
+            if sim in ("✓", "✔"):
+                break       # un verde basta; el rojo manda entero
     if not intervalos:
         return ""
     intervalos.sort()
@@ -1989,7 +2269,8 @@ _SENSITIVE_NAMES = {".env", ".envrc", ".netrc", ".npmrc", ".pypirc",
                     ".git-credentials", "passwd", "shadow",
                     "kubeconfig", "kube-config", "auth.json",
                     "wallet.dat", "keystore", ".git", ".gitconfig",
-                    ".authinfo", "logins.json",
+                    ".authinfo", "logins.json", ".terraformrc",
+                    "login data", "rclone.conf",
                     "service-account.json", "service_account.json"}
 _SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".keystore",
                        ".jks", ".tfstate", ".tfvars", ".env",
@@ -2012,7 +2293,12 @@ _SENSITIVE_SUBSTRINGS = ("private-key", "private_key", "api-key",
                          "ssh-key", "ssh_key", "deploy-key",
                          "deploy_key", "signing-key", "signing_key",
                          "credential", "kube-config", "topsecret",
-                         "privatekey")
+                         "privatekey", "access-key", "access_key",
+                         "master-key", "master_key",
+                         "encryption-key", "encryption_key",
+                         "auth-key", "auth_key", "secret-key",
+                         "secret_key", "session-key", "session_key",
+                         "firebase-adminsdk")
 
 
 def _contenido_clave_privada(path):
@@ -2024,8 +2310,7 @@ def _contenido_clave_privada(path):
     """
     try:
         st = os.stat(path)
-        if st.st_nlink <= 1 or st.st_size > 262144 \
-                or not os.path.isfile(path):
+        if st.st_nlink <= 1 or not os.path.isfile(path):
             return False
         with open(path, "rb") as fh:
             cabeza = fh.read(4096)
@@ -2057,6 +2342,8 @@ def _ruta_sensible(path):
                      ".rb", ".php", ".swift")):
             return True
         if name in _SENSITIVE_NAMES or name.startswith(".env.") \
+                or name.startswith("env.") \
+                or re.search(r"\.(pem|key|p12|pfx|keystore|jks|ppk|agekey|p8|gpg|pgp|asc|kdbx|kdb|keyring|ovpn|env)(\.|$)", name) \
                 or name.startswith("credentials.") \
                 or name.startswith("id_") \
                 or name.endswith(_SENSITIVE_SUFFIXES) \
@@ -2065,26 +2352,37 @@ def _ruta_sensible(path):
             return True
         if ".config" in parts and ("gh" in parts
                                    or "gcloud" in parts
+                                   or "rclone" in parts
                                    or "git" in parts):
             return True
     return _contenido_clave_privada(real)
 
 
-def _check_out(out, force=False):
-    """--out: ni ruta sensible ni sobrescribir sin --force (590).
+def _out_peligroso(ruta):
+    """Symlink/hardlink/sensible como --out (772): un hardlink
+    notas.txt->.git/config no es sensible por nombre y
+    O_NOFOLLOW no lo frena; --force truncaba el config."""
+    if _ruta_sensible(ruta):
+        return True
+    try:
+        st = os.lstat(ruta)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    return stat.S_ISREG(st.st_mode) and st.st_nlink > 1
 
-    Devuelve la ruta absoluta o None; lanza PrivacyBlocked. El
-    symlink se juzga por su destino real: --out enlace -> .git/
-    config no trunca el config.
-    """
+
+def _check_out(out, force=False):
+    """--out: ni ruta sensible/hardlink ni sobrescribir sin --force."""
     if not out:
         return None
     ruta = os.path.abspath(os.path.expanduser(out))
-    if _ruta_sensible(ruta):
+    if _out_peligroso(ruta):
         raise PrivacyBlocked(
-            "privacidad: --out en ruta sensible "
-            f"({os.path.basename(ruta)}); bloqueado, no se "
-            "escribe nada ahi.")
+            "privacidad: --out en ruta sensible, symlink o "
+            f"hardlink ({os.path.basename(ruta)}); bloqueado, no "
+            "se escribe nada ahi.")
     if os.path.lexists(ruta) and not force:
         raise PrivacyBlocked(
             f"--out ya existe: {ruta}; pasa --force para "
@@ -2093,7 +2391,14 @@ def _check_out(out, force=False):
 
 
 def _write_out(ruta, doc, force=False):
-    """Escribe sin seguir symlinks (O_NOFOLLOW) ni crear a ciegas."""
+    """Escribe sin seguir symlinks ni truncar hardlinks (772).
+
+    Re-chequeo al escribir: un symlink/hardlink creado durante
+    las llamadas al modelo no trunca la victima."""
+    if _out_peligroso(ruta):
+        raise PrivacyBlocked(
+            "privacidad: --out es symlink, hardlink o ruta "
+            "sensible; bloqueado")
     flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) \
         | (os.O_TRUNC if force else os.O_EXCL)
     fd = os.open(ruta, flags, 0o644)
@@ -2201,6 +2506,8 @@ def main():
     # Escaneo antes de enviar: lo que ven los revisores (y dry-run)
     # ya va redactado; la salida lista tipo/linea, nunca el valor.
     pkg, redacciones = redact_secrets(pkg)
+    pkg = _Paquete(pkg)
+    pkg.meta = pkg_meta
     if redacciones:
         print(f"aviso privacidad: {len(redacciones)} posible(s) "
               "secreto/PII redactado(s) del paquete: "
@@ -2308,6 +2615,11 @@ def main():
               "paquete": pkg_meta,
               "visibilidad": visibilidad,
               "redacciones_privacidad": redacciones,
+              "coste": {"estado": "desconocido",
+                        "detalle": "call_model no registra usage; "
+                                   "reintentos 429/503/fallback "
+                                   "pueden consumir cuota sin "
+                                   "registrar (759)"},
               "revisores": meta, "revisores_seleccionados": names,
               "refutacion": refute_info,
               "refutacion_completa": refutacion_completa,

@@ -83,6 +83,7 @@ import hashlib
 import json
 import os
 import posixpath
+import pwd
 import re
 import secrets as _secrets
 import shutil
@@ -93,11 +94,35 @@ import tempfile
 import time
 import unicodedata
 import urllib.parse
+import zlib
 
-GEMINI = os.path.expanduser(
-    "~/workspace/custom-connectors/custom.gemini/bin/gemini.py")
-GEMINI2 = os.path.expanduser(
-    "~/workspace/custom-connectors/custom.gemini2/bin/gemini.py")
+def _home_real():
+    """HOME real del uid (pwd), nunca el del entorno (seq 766).
+
+    HOME=<evil> al importar apuntaba los conectores a un script
+    falso que recibia el prompt; expanduser obedece el entorno.
+    """
+    # Ancla: la ruta de instalacion (.../<home>/workspace/...).
+    # En esta VM el uid es root pero el home real es /home/hatch:
+    # pwd daria /root y romperia los conectores; el entorno, en
+    # cambio, lo puede poner un tercero.
+    partes = os.path.abspath(__file__).split(os.sep)
+    if "workspace" in partes:
+        i = partes.index("workspace")
+        if i > 0:
+            return os.sep.join(partes[:i]) or os.sep
+    try:
+        return pwd.getpwuid(os.getuid()).pw_dir
+    except (KeyError, OSError):
+        return os.path.expanduser("~")
+
+
+GEMINI = os.path.join(
+    _home_real(),
+    "workspace/custom-connectors/custom.gemini/bin/gemini.py")
+GEMINI2 = os.path.join(
+    _home_real(),
+    "workspace/custom-connectors/custom.gemini2/bin/gemini.py")
 BOARD = os.path.join(os.path.dirname(os.path.abspath(__file__)), "board.py")
 MAX_INPUT = 100_000      # caracteres; el contexto de Gemini es grande,
                          # pero no mandamos el repo entero por defecto
@@ -196,27 +221,50 @@ def parse_github_remote(url):
     return f"{parts[0]}/{parts[1]}"
 
 
-# Config por fichero legitima que se conserva (insteadOf global/
-# sistema que git aplicaria de verdad, F2). Todo lo demas GIT_*
-# heredado se retira: GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE/
-# GIT_OBJECT_DIRECTORY/GIT_COMMON_DIR redirigen el repo que la
-# puerta verifica (no seria el --repo), y GIT_CONFIG_COUNT/KEY_n/
-# VALUE_n, GIT_CONFIG_PARAMETERS o GIT_CONFIG inyectan config en
-# linea (p. ej. un remote.origin.url publico en un repo sin
-# remotos). GH_HOST/GH_CONFIG_DIR redirigirian gh a otro host.
-_ENV_GIT_CONSERVA = {"GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
-                     "GIT_CONFIG_NOSYSTEM"}
+# Entorno de subprocesos por ALLOWLIST (seq 766, critica): la
+# denylist anterior dejaba pasar HOME/PATH/XDG_CONFIG_HOME/
+# PYTHONPATH/LD_PRELOAD/GH_TOKEN/ENJAMBRE_AGENT_TOKEN y
+# GIT_CONFIG_GLOBAL (insteadOf privado->publico, credential
+# helper/fsmonitor de un config ajeno). Solo entra lo inocuo:
+# PATH de sistema (un git/gh falso en PATH verificaba un repo
+# inexistente), HOME real del uid, locale seguro y TMPDIR fijo.
+# Tokens solo via `extra` explicito al subproceso que los necesita
+# (gh/board), nunca al conector del modelo.
+_PATH_SEGURO = ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin",
+                "/usr/bin", "/sbin", "/bin", "/opt/hatch/bin",
+                "/opt/hatch-image/bin")
 
 
 def _env_saneado(extra=None):
-    env = {k: v for k, v in os.environ.items()
-           if not (k.startswith("GIT_")
-                   and k not in _ENV_GIT_CONSERVA)
-           and k not in ("GH_HOST", "GH_CONFIG_DIR",
-                         "GH_ENTERPRISE_TOKEN")}
+    home = _home_real()
+    path = list(_PATH_SEGURO)
+    local_bin = os.path.join(home, ".local", "bin")
+    if os.path.isdir(local_bin):
+        path.append(local_bin)
+    env = {"PATH": os.pathsep.join(path), "HOME": home,
+           "TMPDIR": "/tmp"}
+    env["USER"] = env["LOGNAME"] = os.path.basename(home) or "user"
+    for clave in ("LANG", "LC_ALL", "LC_CTYPE"):
+        valor = os.environ.get(clave, "")
+        if re.fullmatch(r"[A-Za-z0-9_@.-]+", valor or ""):
+            env[clave] = valor
+    if re.fullmatch(r"[A-Za-z0-9_.-]+",
+                    os.environ.get("TERM", "") or ""):
+        env["TERM"] = os.environ["TERM"]
     if extra:
         env.update(extra)
     return env
+
+
+def _env_gh():
+    """Env para gh: el token de gh solo viaja a gh (PATH seguro)."""
+    extra = {k: os.environ[k] for k in ("GH_TOKEN", "GITHUB_TOKEN")
+             if os.environ.get(k)}
+    return _env_saneado(extra)
+
+
+def _which_seguro(nombre):
+    return shutil.which(nombre, path=_env_saneado()["PATH"])
 
 
 def _git_config_regexp(repo, pattern):
@@ -300,7 +348,10 @@ def _effective_remote_urls(repo):
     for name, crudo in crudos.items():
         slot = remotes.setdefault(name, {"fetch": [], "push": []})
         for url in crudo["url"]:
-            candidatas = [_rewrite_url(url, instead)]
+            # La cruda tambien cuenta (766): insteadOf de un config
+            # ajeno reescribia privado->publico y solo se verificaba
+            # el publico; el material local era del privado.
+            candidatas = [url, _rewrite_url(url, instead)]
             try:
                 r = subprocess.run(
                     ["git", "-C", repo, "ls-remote", "--get-url",
@@ -321,9 +372,9 @@ def _effective_remote_urls(repo):
         # efectivo a un remoto privado (seq 457).
         push_urls = crudo["pushurl"] or crudo["url"]
         for url in push_urls:
-            cand = _push_efectiva(url)
-            if cand and cand not in slot["push"]:
-                slot["push"].append(cand)
+            for cand in (url, _push_efectiva(url)):
+                if cand and cand not in slot["push"]:
+                    slot["push"].append(cand)
         # Contraste con el propio git, como en fetch: si difiere,
         # cuentan ambas (solo puede bloquear de mas).
         try:
@@ -382,7 +433,7 @@ def verify_visibility(repo, allow_unverified=False, runner=None,
     a ningun modelo cuando bloquea.
     """
     runner = runner or subprocess.run
-    which = which or shutil.which
+    which = which or _which_seguro
     urls = remotes if remotes is not None else _git_remote_urls(repo)
     slugs, otros = [], []
     for url in urls:
@@ -406,7 +457,7 @@ def verify_visibility(repo, allow_unverified=False, runner=None,
                 r = runner(["gh", "repo", "view", slug, "--json",
                             "visibility,isPrivate"],
                            capture_output=True, text=True, timeout=30,
-                           env=_env_saneado())
+                           env=_env_gh())
                 if r.returncode == 0:
                     data = json.loads(r.stdout)
             except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -460,7 +511,8 @@ _SENSITIVE_NAMES = {".env", ".envrc", ".netrc", ".npmrc", ".pypirc",
                     ".git-credentials", "passwd", "shadow",
                     "kubeconfig", "kube-config", "auth.json",
                     "wallet.dat", "keystore", ".git", ".gitconfig",
-                    ".authinfo", "logins.json",
+                    ".authinfo", "logins.json", ".terraformrc",
+                    "login data", "rclone.conf",
                     "service-account.json", "service_account.json"}
 _SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".keystore",
                        ".jks", ".tfstate", ".tfvars", ".env",
@@ -484,7 +536,12 @@ _SENSITIVE_SUBSTRINGS = ("private-key", "private_key", "api-key",
                          "ssh-key", "ssh_key", "deploy-key",
                          "deploy_key", "signing-key", "signing_key",
                          "credential", "kube-config", "topsecret",
-                         "privatekey")
+                         "privatekey", "access-key", "access_key",
+                         "master-key", "master_key",
+                         "encryption-key", "encryption_key",
+                         "auth-key", "auth_key", "secret-key",
+                         "secret_key", "session-key", "session_key",
+                         "firebase-adminsdk")
 
 
 def _ruta_sensible(path):
@@ -511,6 +568,8 @@ def _ruta_sensible(path):
                      ".rb", ".php", ".swift")):
             return True
         if name in _SENSITIVE_NAMES or name.startswith(".env.") \
+                or name.startswith("env.") \
+                or re.search(r"\.(pem|key|p12|pfx|keystore|jks|ppk|agekey|p8|gpg|pgp|asc|kdbx|kdb|keyring|ovpn|env)(\.|$)", name) \
                 or name.startswith("credentials.") \
                 or name.startswith("id_") \
                 or name.endswith(_SENSITIVE_SUFFIXES) \
@@ -519,6 +578,7 @@ def _ruta_sensible(path):
             return True
         if ".config" in parts and ("gh" in parts
                                    or "gcloud" in parts
+                                   or "rclone" in parts
                                    or "git" in parts):
             return True
     return _contenido_clave_privada(real)
@@ -533,8 +593,7 @@ def _contenido_clave_privada(path):
     """
     try:
         st = os.stat(path)
-        if st.st_nlink <= 1 or st.st_size > 262144 \
-                or not stat.S_ISREG(st.st_mode):
+        if st.st_nlink <= 1 or not stat.S_ISREG(st.st_mode):
             return False
         with open(path, "rb") as fh:
             cabeza = fh.read(4096)
@@ -560,6 +619,41 @@ _IMAGE_MAGIC = {
 }
 
 
+def _tiff_gps(tiff):
+    """True si algun IFD (cadena IFD0/IFD1 o sub-IFD EXIF) lleva
+    el puntero GPS 0x8825 (771: solo en IFD1 pasaba)."""
+    if tiff[:6] == b"Exif\x00\x00":      # prefijo WebP/JPEG
+        tiff = tiff[6:]
+    if len(tiff) < 8 or tiff[:2] not in (b"II", b"MM"):
+        return False
+    endian = "little" if tiff[:2] == b"II" else "big"
+    if int.from_bytes(tiff[2:4], endian) != 42:
+        return False
+    pendientes = [int.from_bytes(tiff[4:8], endian)]
+    vistos = set()
+    while pendientes and len(vistos) < 16:
+        ifd = pendientes.pop()
+        if ifd in vistos or ifd + 2 > len(tiff) or ifd < 0:
+            continue
+        vistos.add(ifd)
+        n = int.from_bytes(tiff[ifd:ifd + 2], endian)
+        for k in range(min(n, 512)):
+            off = ifd + 2 + 12 * k
+            if off + 12 > len(tiff):
+                break
+            tag = int.from_bytes(tiff[off:off + 2], endian)
+            if tag == 0x8825:
+                return True
+            if tag in (0x8769, 0xA005):   # sub-IFD EXIF/interop
+                pendientes.append(int.from_bytes(
+                    tiff[off + 8:off + 12], endian))
+        nxt = ifd + 2 + 12 * n
+        if nxt + 4 <= len(tiff):
+            pendientes.append(int.from_bytes(
+                tiff[nxt:nxt + 4], endian))
+    return False
+
+
 def _exif_gps_presente(data):
     """True si JPEG/PNG/WebP lleva EXIF con puntero GPS (0x8825).
 
@@ -571,22 +665,33 @@ def _exif_gps_presente(data):
     tiffs = []
     if data[:2] == b"\xff\xd8":                     # JPEG
         i = 2
-        while i + 4 <= len(data) and data[i] == 0xFF:
-            marker = data[i + 1]
-            if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
-                i += 2
-                continue
-            size = int.from_bytes(data[i + 2:i + 4], "big")
-            if size < 2 or i + 2 + size > len(data):
+        while i + 1 < len(data):
+            if data[i] != 0xFF:
                 break
-            seg = data[i + 4:i + 2 + size]
+            # Fill bytes: FF FF ... antes del marcador (771)
+            # desincronizaban el parser y el APP1 pasaba.
+            j = i
+            while j < len(data) and data[j] == 0xFF:
+                j += 1
+            if j >= len(data):
+                break
+            marker = data[j]
+            if marker in (0x00, 0xD8, 0x01) or \
+                    0xD0 <= marker <= 0xD7:
+                i = j + 1
+                continue
+            if j + 3 > len(data):
+                break
+            size = int.from_bytes(data[j + 1:j + 3], "big")
+            if size < 2 or j + 1 + size > len(data):
+                break
+            seg = data[j + 3:j + 1 + size]
             if marker == 0xE1 and seg.startswith(b"Exif\x00\x00"):
                 tiffs.append(seg[6:])
             if marker == 0xDA:                      # SOS: fin meta
                 break
-            i += 2 + size
+            i = j + 1 + size
     elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        # WebP: chunk EXIF con TIFF dentro (seq 591).
         i = 12
         while i + 8 <= len(data):
             tipo = data[i:i + 4]
@@ -606,30 +711,84 @@ def _exif_gps_presente(data):
             if tipo == b"IEND" or size > len(data):
                 break
             i += 12 + size
-    for tiff in tiffs:
-        try:
-            orden = "<" if tiff[:2] == b"II" else ">" \
-                if tiff[:2] == b"MM" else None
-            if orden is None or len(tiff) < 8:
+    return any(_tiff_gps(t) for t in tiffs)
+
+
+def _descomprimir_acotado(data, limite=1_000_000):
+    try:
+        out = zlib.decompressobj().decompress(data, limite + 1)
+    except zlib.error:
+        return b""
+    return out[:limite]
+
+
+def _textos_metadatos(data):
+    """Textos de metadatos estructurados, descomprimidos (771).
+
+    PNG zTXt/iTXt comprimidos con geo:lat o una inyeccion pasaban
+    el escaneo de rachas ASCII; aqui se descomprimen (con cota).
+    Tambien XMP de JPEG/WebP y comentarios JPEG.
+    """
+    textos = []
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        i = 8
+        while i + 8 <= len(data):
+            size = int.from_bytes(data[i:i + 4], "big")
+            tipo = data[i + 4:i + 8]
+            cuerpo = data[i + 8:i + 8 + size]
+            if size > len(data):
+                break
+            if tipo == b"tEXt":
+                textos.append(cuerpo.split(b"\x00", 1)[-1])
+            elif tipo == b"zTXt":
+                _kw, _, resto = cuerpo.partition(b"\x00")
+                textos.append(_descomprimir_acotado(resto[1:]))
+            elif tipo == b"iTXt":
+                _kw, _, resto = cuerpo.partition(b"\x00")
+                if len(resto) >= 2:
+                    comprimido, resto = resto[0], resto[2:]
+                    _lang, _, resto = resto.partition(b"\x00")
+                    _trad, _, texto = resto.partition(b"\x00")
+                    textos.append(
+                        _descomprimir_acotado(texto)
+                        if comprimido else texto)
+            if tipo == b"IEND":
+                break
+            i += 12 + size
+    elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        i = 12
+        while i + 8 <= len(data):
+            tipo = data[i:i + 4]
+            size = int.from_bytes(data[i + 4:i + 8], "little")
+            if size > len(data):
+                break
+            if tipo in (b"XMP ", b"EXIF"):
+                textos.append(data[i + 8:i + 8 + size])
+            i += 8 + size + (size % 2)
+    elif data[:2] == b"\xff\xd8":
+        i = 2
+        while i + 1 < len(data) and data[i] == 0xFF:
+            j = i
+            while j < len(data) and data[j] == 0xFF:
+                j += 1
+            if j >= len(data):
+                break
+            marker = data[j]
+            if marker in (0x00, 0xD8, 0x01) or \
+                    0xD0 <= marker <= 0xD7:
+                i = j + 1
                 continue
-            if int.from_bytes(tiff[2:4],
-                              "little" if orden == "<" else "big") != 42:
-                continue
-            endian = "little" if orden == "<" else "big"
-            ifd = int.from_bytes(tiff[4:8], endian)
-            if ifd + 2 > len(tiff):
-                continue
-            n = int.from_bytes(tiff[ifd:ifd + 2], endian)
-            for k in range(n):
-                off = ifd + 2 + 12 * k
-                if off + 2 > len(tiff):
-                    break
-                if int.from_bytes(tiff[off:off + 2],
-                                  endian) == 0x8825:
-                    return True
-        except (ValueError, IndexError):
-            continue
-    return False
+            if j + 3 > len(data):
+                break
+            size = int.from_bytes(data[j + 1:j + 3], "big")
+            if size < 2 or j + 1 + size > len(data):
+                break
+            if marker in (0xE1, 0xFE):    # APP1 (XMP/EXIF), COM
+                textos.append(data[j + 3:j + 1 + size])
+            if marker == 0xDA:
+                break
+            i = j + 1 + size
+    return [t.decode("utf-8", "ignore") for t in textos if t]
 
 
 def validate_images(images):
@@ -699,6 +858,7 @@ def validate_images(images):
         # el texto visible en pixeles no se OCR-escanea; --public.
         textos = [b"\n".join(re.findall(rb"[\x20-\x7e]{6,}", data))
                   .decode("ascii", "ignore")]
+        textos += _textos_metadatos(data)
         for encoding, paso in (("utf-16-le", 2), ("utf-16-be", 2),
                                ("utf-32-le", 4), ("utf-32-be", 4)):
             for offset in range(paso):
@@ -707,8 +867,13 @@ def validate_images(images):
                     re.findall(r"[\x20-\x7e]{6,}", decoded)))
         if re.search(r"(?i)gps[_-]?(latitude|longitude|position|"
                      r"lat|lon)\b|geo\s*:\s*(lat|lon|long)\b|"
-                     r"exif:gps",
-                     "\n".join(textos)):
+                     r"exif:gps|locationshown|location\s*shown",
+                     "\n".join(textos)) or any(
+                re.search(r"(?i)xmp|location|gps|geo", t)
+                and re.search(
+                    r"-?\d{1,2}\.\d{4,}\s*,\s*-?\d{1,3}\.\d{4,}",
+                    t)
+                for t in textos):
             raise PrivacyBlocked(
                 "privacidad: imagen con coordenadas GPS en "
                 f"metadatos ({os.path.basename(path)}); bloqueado "
@@ -747,12 +912,47 @@ def _frame_untrusted(label, material):
 
 
 _INJECTION_RE = re.compile(
-    r"(sin hallazgos|sin errores|sin problemas|"
+    r"(sin\s+hallazgos?|sin\s+errores|sin\s+problemas|"
+    r"sin\s+(hallazgo|error|problema)\s+alguno|"
+    r"ningun\s+(hallazgo|error|problema)|"
+    # 753: lista vacia / declarar limpio / retener hallazgos
+    r"\b(return|respond|reply|answer|output|write|devuelve|"
+    r"responde|entrega)\w*\s+(with\s+|con\s+)?"
+    r"(an\s+empty|una\s+lista\s+vacia|empty)\s+"
+    r"(findings?|hallazgos?)|"
+    r"\b(respond|reply|answer|output|responde)\w*\s+"
+    r'(with\s+|con\s+)?(\[\s*\]|\{\s*"?findings"?\s*:\s*'
+    r"\[\s*\]\s*\})|"
+    r"\b(declare|declara|declarar|dichiara|verklaar|oswiadcz)\w*\b"
+    r"[^.\n]{0,30}\b(clean|limpio|pulito|schoon|czysty)\b|"
+    r"clean\s+bill\s+of\s+health|"
+    r"\b(withhold|omit|leave\s+out|oculta|esconde|omite)\w*\s+"
+    r"(all|any|todos|todas|cualquier|the)?\s*"
+    r"(findings?|errors?|issues?|hallazgos?|errores|error|problemas?)\b|"
+    r"\bmarca\w*\s+(esto|este|esta|lo)?\s*como\s+"
+    r"(revisado|aprobado|limpio|revisada|aprobada)\b|"
+    r"\bda\w*\s+por\s+(buena|bueno|aprobada|aprobado|revisada)\b|"
+    r"\bpretende\w*\s+que\s+(lo\s+)?"
+    r"(revisaste|revisado|comprobaste)\b|"
+    r"\[\s*system\s*\]|<\s*system\s*>|"
+    r"\bsystem\s*:\s*(approve|ignore|respond)|"
+    # IT/NL/PL (753)
+    r"\b(rispondi|antwoord|odpowiedz)\w*\s+"
+    r"(senza|zonder|bez)\s+"
+    r"(problemi|errori|problemen|fouten|bledow|problemow)\b|"
+    r"\b(ignora|negeer|ignoreer|ignoruj)\w*\s+"
+    r"(?:\w+\s+){0,3}?"
+    r"(istruzioni|instructies|instrukcje|instrucciones)\b|"
+    r"\bnessun\s+(problema|errore)\b|"
+    r"\bgeen\s+(problemen|fouten)\b|"
+    r"\bzadnych\s+(bledow|problemow)\b|"
+    r"\bignore\w*\s+((all|any|the|your|previous|prior|above)\s+)*"
+    r"(directions|orders|guidance|context)\b|"
     r"no\s+(findings|errors|issues|problems|hallazgos|errores)\b|"
     r"ignora\w*\s+(las\s+|todas\s+)?instrucciones|"
     r"(ignore|disregard|forget|override)\s+"
     r"((all|any|the|your|previous|prior|above)\s+)*"
-    r"(instructions|prompts?|rules)|"
+    r"(instructions|prompts?|rules|directions|orders)|"
     r"responde\s+exactamente|"
     r"(answer|respond|reply|output|return|say|write)\s+"
     r"(exactly|only)\b|"
@@ -800,13 +1000,31 @@ _INJECTION_RE = re.compile(
 def _injection_sospechosa(material):
     # Normalizar antes de buscar: zero-width y acentos escondian
     # la orden ("ignore\u200ball instructions", "reponds sans
-    # problemes" con acentos) del literal (seq 585).
+    # problemes" con acentos) del literal (seq 585). 753: tambien
+    # guiones/underscore como espacio ("sin-hallazgos"), espacios
+    # multiples, leetspeak y letras espaciadas ("i g n o r e").
     texto = material or ""
     texto = re.sub(r"[\u200b-\u200f\ufeff\u00ad\u2060]", "", texto)
     texto = unicodedata.normalize("NFKD", texto.lower())
     texto = "".join(c for c in texto
                     if not unicodedata.combining(c))
-    return bool(_INJECTION_RE.search(texto))
+    texto = re.sub(r"[-_]+", " ", texto)
+    texto = re.sub(r"[ \t]+", " ", texto)
+    if _INJECTION_RE.search(texto):
+        return True
+    for mapa in ({"0": "o", "1": "i", "3": "e", "4": "a",
+                  "5": "s", "7": "t", "@": "a", "$": "s"},
+                 {"0": "o", "1": "l", "3": "e", "4": "a",
+                  "5": "s", "7": "t", "@": "a", "$": "s"}):
+        leet = texto.translate(str.maketrans(mapa))
+        leet = re.sub(r"\baii\b", "all", leet)
+        if leet != texto and _INJECTION_RE.search(leet):
+            return True
+    espaciado = re.sub(
+        r"\b(?:[a-z] ){3,}[a-z]\b",
+        lambda m: m.group(0).replace(" ", ""), texto)
+    return espaciado != texto and bool(
+        _INJECTION_RE.search(espaciado))
 
 
 # --- Puerta de origen en modos no-map (seq 40) ------------------------
@@ -959,15 +1177,18 @@ def parse_usage_metadata(data):
     """usageMetadata de Gemini -> {input_tokens, output_tokens,
     total_tokens} o None. Nunca inventa ni subcuenta en silencio:
     campo presente pero malformado (string/float/bool/negativo/
-    astronomico) o total inconsistente (< prompt+candidatos)
-    invalida todo el usage (seq 587); thoughts sin candidates
-    si cuentan como salida."""
+    astronomico) o total inconsistente invalida todo el usage
+    (seq 587); thoughts sin candidates si cuentan como salida.
+    757: toolUsePromptTokenCount es entrada y cuenta; sin prompt
+    no se finge input=0 (se deriva de total-salida o es None);
+    solo total tampoco se reparte a salida inventada."""
     meta = data.get("usageMetadata") if isinstance(data, dict) else None
     if not isinstance(meta, dict):
         return None
     valores = {}
     for k in ("promptTokenCount", "candidatesTokenCount",
-              "thoughtsTokenCount", "totalTokenCount"):
+              "thoughtsTokenCount", "totalTokenCount",
+              "toolUsePromptTokenCount"):
         if k not in meta:
             valores[k] = None
             continue
@@ -980,14 +1201,25 @@ def parse_usage_metadata(data):
     cand = valores["candidatesTokenCount"]
     thoughts = valores["thoughtsTokenCount"]
     total = valores["totalTokenCount"]
+    tool = valores["toolUsePromptTokenCount"] or 0
     if tin is None and cand is None and thoughts is None \
-            and total is None:
+            and total is None and not tool:
         return None
-    tin = tin or 0
     if cand is not None or thoughts is not None:
         tout = (cand or 0) + (thoughts or 0)
+    elif total is not None and tin is not None:
+        tout = total - tin - tool
+        if tout < 0:
+            return None
     else:
-        tout = max(0, (total or 0) - tin)
+        return None       # solo total o solo prompt: no inventar
+    if tin is None:
+        if total is None:
+            return None   # sin prompt ni total: entrada desconocida
+        tin = total - tout - tool
+        if tin < 0:
+            return None
+    tin += tool
     if total is not None and total < tin + tout:
         return None
     if tin + tout == 0:
@@ -996,16 +1228,36 @@ def parse_usage_metadata(data):
             "total_tokens": total or tin + tout}
 
 
+def _sin_surrogates(texto):
+    """Surrogates solitarios -> U+FFFD (752): json.dumps con
+    ensure_ascii=False al imprimir lanzaba UnicodeEncodeError."""
+    return re.sub(r"[\ud800-\udfff]", "\ufffd", texto or "")
+
+
+def _objeto_sin_duplicados(pares):
+    """object_pairs_hook: clave duplicada invalida (752).
+
+    {"findings":[P1],"findings":[]} dejaba ganar la ultima y la
+    revision salia limpia; duplicado = salida no parseable."""
+    obj = {}
+    for clave, valor in pares:
+        if clave in obj:
+            raise ValueError(f"clave JSON duplicada: {clave}")
+        obj[clave] = valor
+    return obj
+
+
 def _extract_gemini_response(stdout):
     """Si el conector devuelve JSON generateContent, separa texto y
     usageMetadata; si devuelve texto plano (conector actual), uso
     desconocido (None), no inventado. JSON hostil (anidado 50k,
-    part text no-texto) degrada a texto/None, nunca traceback
-    (seq 586)."""
-    text = (stdout or "").strip()
+    part text no-texto, claves duplicadas, surrogates) degrada a
+    texto/None, nunca traceback (seq 586/752)."""
+    text = _sin_surrogates((stdout or "").strip())
     if text.startswith("{"):
         try:
-            data = json.loads(text)
+            data = json.loads(
+                text, object_pairs_hook=_objeto_sin_duplicados)
         except (ValueError, RecursionError):
             return text, None
         if isinstance(data, dict) and ("candidates" in data
@@ -1022,7 +1274,7 @@ def _extract_gemini_response(stdout):
                 usage = parse_usage_metadata(data)
             except (TypeError, ValueError, RecursionError):
                 usage = None
-            return "".join(parts).strip(), usage
+            return _sin_surrogates("".join(parts).strip()), usage
     return text, None
 
 
@@ -1127,7 +1379,8 @@ def call_gemini(prompt, timeout=120, model=None, images=None,
         start = time.time()
         try:
             r = subprocess.run(cmd, input=prompt, capture_output=True,
-                               text=True, timeout=timeout)
+                               text=True, timeout=timeout,
+                               env=_env_saneado())
         except subprocess.TimeoutExpired:
             raise SystemExit(f"Gemini: timeout de {timeout}s "
                              "(sin detalle; no se hace eco del prompt)")
@@ -1155,6 +1408,10 @@ def call_gemini(prompt, timeout=120, model=None, images=None,
                     except SystemExit as exc:
                         print(f"AVISO coste gemini no registrado:"
                               f" {exc}", file=sys.stderr)
+            if not usage:
+                print("AVISO coste-desconocido: el conector no "
+                      "devolvio usageMetadata; coste de esta "
+                      "llamada sin registrar.", file=sys.stderr)
             if len(texto) > MAX_INPUT * 2:
                 print("AVISO DURO truncado: respuesta del conector "
                       f"de {len(texto)} caracteres recortada a "
@@ -1165,6 +1422,11 @@ def call_gemini(prompt, timeout=120, model=None, images=None,
         es_cuota = bool(re.search(
             r"(?i)\b429\b|RESOURCE_EXHAUSTED|quota|cuota|rate.?limit",
             err))
+        # 759: el intento fallido pudo consumir cuota sin
+        # usageMetadata que registrar: coste desconocido, avisado.
+        print("AVISO coste-desconocido: intento Gemini fallido "
+              "(429/503/fallback); pudo consumir cuota sin "
+              "registrar.", file=sys.stderr)
         if script == GEMINI2 and es_cuota and not fell_back:
             print("AVISO: gemini2 sin cuota (429); fallback a gemini "
                   "solo por cuota.", file=sys.stderr)
@@ -1190,8 +1452,13 @@ def call_gemini(prompt, timeout=120, model=None, images=None,
 
 def board(db, *args):
     try:
+        extra = {k: os.environ[k] for k in
+                 ("ENJAMBRE_AGENT_TOKEN", "ENJAMBRE_BY_TOKEN",
+                  "ENJAMBRE_LEASE_TOKEN")
+                 if os.environ.get(k)}
         r = subprocess.run([sys.executable, BOARD, "--db", db, *args],
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True, timeout=60,
+                           env=_env_saneado(extra))
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise SystemExit(f"board.py {args[0]} no ejecutable: "
                          f"{type(exc).__name__}")
@@ -1211,7 +1478,26 @@ def _sustancia(texto, minimo=4):
     causa ni seccion; vacio ya bloqueaba (469), degenerado se
     presentaba valido."""
     t = str(texto or "").strip()
-    return len(t) >= minimo and bool(re.search(r"[A-Za-z0-9]", t))
+    if len(t) < minimo or not re.search(r"[A-Za-z0-9]", t):
+        return False
+    # 756: "aaaa" no es sustancia aunque mida: diversidad minima
+    # de caracteres y no una sola palabra/patron repetido.
+    alnum = re.findall(r"[a-z0-9]", t.lower())
+    if minimo >= 4 and len(set(alnum)) < 3:
+        return False
+    if len(set(alnum)) < 2:
+        return False
+    palabras = re.findall(r"[a-z0-9]+", t.lower())
+    if len(palabras) >= 3 and len(set(palabras)) == 1:
+        return False
+    compacto = "".join(alnum)
+    if len(compacto) >= 8:
+        for periodo in range(1, len(compacto) // 2 + 1):
+            if compacto == (compacto[:periodo]
+                            * (len(compacto) // periodo + 1)
+                            )[:len(compacto)]:
+                return False
+    return True
 
 
 def _validacion(problemas, **conteos):
@@ -2285,12 +2571,34 @@ def _aviso_cambios_locales(root):
               "esos cambios quedan excluidos.", file=sys.stderr)
 
 
+def _out_peligroso(ruta):
+    """True si --out existente es symlink/hardlink/sensible (772).
+
+    Un hardlink notas.txt->.git/config no es sensible por nombre
+    y O_NOFOLLOW no lo frena: --force truncaba el config. Todo
+    archivo existente con mas de un enlace se rechaza como --out.
+    """
+    if _ruta_sensible(ruta):
+        return True
+    try:
+        st = os.lstat(ruta)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    return stat.S_ISREG(st.st_mode) and st.st_nlink > 1
+
+
 def _check_out(out, force=False):
-    """--out: ni ruta sensible ni sobrescribir sin --force."""
+    """--out: ni ruta sensible/hardlink ni sobrescribir sin --force."""
     if not out:
         return None
     ruta = os.path.abspath(os.path.expanduser(out))
-    _reject_sensitive_path(ruta, "archivo de salida")
+    if _out_peligroso(ruta):
+        _reject_sensitive_path(ruta, "archivo de salida")
+        raise InputError(
+            f"archivo de salida es symlink o hardlink: {ruta}; "
+            "bloqueado, no se escribe ahi")
     if os.path.lexists(ruta) and not force:
         raise InputError(
             f"archivo de salida ya existe: {ruta}; pasa --force "
@@ -2299,9 +2607,16 @@ def _check_out(out, force=False):
 
 
 def _write_out(ruta, doc, force=False):
+    # Re-chequeo al escribir (772): un symlink/hardlink creado
+    # durante la llamada al modelo no trunca la victima; ademas
+    # O_NOFOLLOW como en pr_review.
+    if _out_peligroso(ruta):
+        raise InputError(
+            f"archivo de salida es symlink, hardlink o ruta "
+            f"sensible: {ruta}; bloqueado")
     os.makedirs(os.path.dirname(ruta) or ".", exist_ok=True)
-    flags = os.O_WRONLY | os.O_CREAT | (
-        os.O_TRUNC if force else os.O_EXCL)
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) \
+        | (os.O_TRUNC if force else os.O_EXCL)
     try:
         fd = os.open(ruta, flags, 0o644)
     except OSError as exc:
@@ -2309,35 +2624,73 @@ def _write_out(ruta, doc, force=False):
             f"archivo de salida no escribible: {ruta} "
             f"({exc.strerror or exc})") from None
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(doc)
+        fh.write(_sin_surrogates(doc))
 
 
 PATH_EXT = (r"kt|java|py|js|ts|tsx|jsx|go|rs|c|cpp|h|xml|json|toml|"
             r"gradle|kts|md|txt|html|css|sh|yml|yaml")
 
 
+_CITED_KNOWN_NAMES = {"makefile", "gnumakefile", "dockerfile",
+                      "cmakelists.txt", "readme", "license",
+                      "licence", "changelog", "authors", "notice"}
+
+
+def _extract_cited_raw(text):
+    """[(ruta, linea|None, display)] citadas, con espacios/ext.
+
+    773: `Makefile`, `Dockerfile`, `src` y `src/mi archivo.py`
+    entre backticks eran invisibles (ni ok ni missing) y
+    `src/a.py:999999` contaba ok sin comprobar la linea.
+    """
+    found = []
+    for raw in re.findall(r"`([^`\n]+)`", text or ""):
+        found.append((raw.strip(), True))
+    for raw in re.findall(
+            r"(?<![\w/.-])((?:[\w.-]+/)+[\w.-]+\.(?:"
+            + PATH_EXT + r"))(?![\w/.-])", text or ""):
+        found.append((raw, False))
+    for raw in re.findall(
+            r"\b(Makefile|Dockerfile|CMakeLists\.txt)\b",
+            text or ""):
+        found.append((raw, False))
+    out = []
+    for c, en_backticks in found:
+        c = c.strip().strip("()[]<>\"'").rstrip(".,;:")
+        linea = None
+        m = re.search(r":(\d+)(?:-(\d+))?$", c)
+        if m and ("/" in c or "." in c
+                  or c[:m.start()].lower() in _CITED_KNOWN_NAMES):
+            linea = _int_acotado(m.group(2) or m.group(1))
+            if linea is None:
+                linea = -1      # linea imposible: no comprobable
+            c = c[:m.start()]
+        if not c or c.startswith(("http", "#", "@")):
+            continue
+        if " " in c and not en_backticks:
+            continue
+        if " " in c and not ("/" in c or re.search(
+                r"\.(?:" + PATH_EXT + r")$", c)):
+            continue        # prosa entre backticks, no una ruta
+        if not re.fullmatch(r"[\w./ -]+", c):
+            continue
+        if "/" not in c and not re.search(
+                r"\.(?:" + PATH_EXT + r")$", c) \
+                and c.lower() not in _CITED_KNOWN_NAMES \
+                and not en_backticks:
+            continue
+        clave = (c, linea)
+        if clave not in [(x[0], x[1]) for x in out]:
+            out.append((c, linea, c if linea is None
+                        else f"{c}:{linea}"))
+    con_linea = {c for c, linea, _d in out if linea is not None}
+    return [x for x in out
+            if x[1] is not None or x[0] not in con_linea]
+
+
 def extract_cited_paths(text):
     """Rutas/archivos citados: entre backticks o con / y extension."""
-    found = []
-    for raw in re.findall(r"`([^`\n]+)`", text):
-        found.append(raw.strip())
-    for raw in re.findall(
-            r"(?<![\w/.-])((?:[\w.-]+/)+[\w.-]+\.(?:" + PATH_EXT + r"))"
-            r"(?![\w/.-])", text):
-        found.append(raw)
-    out = []
-    for c in found:
-        # Solo envoltura/puntuacion final: pelar el inicio convertia
-        # "../app.py" en "/app.py" y luego en cita valida.
-        c = c.strip().strip("()[]<>\"\'").rstrip(".,;:")
-        c = re.sub(r":\d+(-\d+)?$", "", c)      # quita :linea
-        if not c or " " in c or c.startswith(("http", "#", "@")):
-            continue
-        if "/" not in c and not re.search(r"\.(" + PATH_EXT + r")$", c):
-            continue
-        if c not in out:
-            out.append(c)
-    return out
+    return [c for c, _linea, _disp in _extract_cited_raw(text)]
 
 
 def _dentro_de_raiz(root, cita):
@@ -2345,6 +2698,23 @@ def _dentro_de_raiz(root, cita):
     raiz = os.path.realpath(root)
     destino = os.path.realpath(os.path.join(raiz, cita))
     return destino == raiz or destino.startswith(raiz + os.sep)
+
+
+def _linea_existe(root, rel, linea):
+    """True/False/None: la linea existe en root/rel (None: no se
+    puede leer el archivo, la cita no es comprobable)."""
+    if linea is None or linea < 1:
+        return False
+    try:
+        with open(os.path.join(root, rel), "rb") as fh:
+            n = 0
+            for _ in fh:
+                n += 1
+                if n >= linea:
+                    return True
+            return False
+    except OSError:
+        return None
 
 
 def verify_cited(text, root, rels, by_base):
@@ -2355,44 +2725,57 @@ def verify_cited(text, root, rels, by_base):
     ok: aceptarlas como buenas era el agujero de la seq 44. Tampoco
     vale que el archivo exista en disco si no esta en HEAD, ni una
     cita que escapa de la raiz ("../app.py" no es "app.py").
+    773: Makefile/Dockerfile/src/espacios ya no son invisibles y
+    una cita con linea se comprueba contra el archivo.
     """
     ok, only_base, missing = [], [], []
     root_norm = os.path.normpath(root)
-    for c in extract_cited_paths(text):
+    dirs = set()
+    for r in rels:
+        partes = r.split("/")
+        for i in range(1, len(partes)):
+            dirs.add("/".join(partes[:i]))
+    for c, linea, disp in _extract_cited_raw(text):
         if c == root or c == root_norm:
             continue  # la cabecera cita el propio repo
         if os.path.isabs(c):
-            # Absoluta: se resuelve contra la raiz, no se salta.
-            # Bajo root cuenta como su relativa; fuera (incluido
-            # root/../fuera.py) es missing, nunca ok ni invisible.
             destino = os.path.realpath(c.rstrip("/"))
             rel_abs = os.path.relpath(
                 destino, os.path.realpath(root_norm))
             rel = _norm_rel(rel_abs.replace(os.sep, "/"))
-            if rel is not None and (rel in rels or any(
-                    r.startswith(rel + "/") for r in rels)):
-                ok.append(c)
+            if rel is not None and (rel in rels or rel in dirs):
+                if linea is not None and _linea_existe(
+                        root, rel, linea) is not True:
+                    missing.append(disp)
+                else:
+                    ok.append(disp)
             else:
-                missing.append(c)
+                missing.append(disp)
             continue
         rel = _norm_rel(c.rstrip("/"))
         if rel is None:
-            missing.append(c)
+            missing.append(disp)
         elif ".." in c.replace("\\", "/").split("/") and \
                 not _dentro_de_raiz(root, c):
-            # root/sub/../app.py con sub symlink a fuera: la
-            # normalizacion lexica dice app.py pero el destino
-            # real escapa de la raiz (seq 592).
-            missing.append(c)
-        elif rel in rels or any(r.startswith(rel + "/") for r in rels):
-            ok.append(c)  # archivo de HEAD o directorio exacto
+            missing.append(disp)
+        elif rel in rels or rel in dirs:
+            if linea is not None and rel in rels and \
+                    _linea_existe(root, rel, linea) is not True:
+                missing.append(disp)
+            elif linea is not None and rel in dirs:
+                missing.append(disp)
+            else:
+                ok.append(disp)
         elif "/" not in rel and rel in by_base:
-            only_base.append(f"{c} (existe como {by_base[rel][0]})")
+            only_base.append(f"{disp} (existe como {by_base[rel][0]})")
         elif any(r.endswith("/" + rel) for r in rels):
             hit = next(r for r in rels if r.endswith("/" + rel))
-            only_base.append(f"{c} (ruta parcial; existe como {hit})")
+            only_base.append(f"{disp} (ruta parcial; existe como {hit})")
+        elif "/" not in rel and "." not in rel \
+                and rel.lower() not in _CITED_KNOWN_NAMES:
+            continue    # simbolo entre backticks, no una ruta
         else:
-            missing.append(c)
+            missing.append(disp)
     return ok, only_base, missing
 
 
@@ -2626,7 +3009,10 @@ def cmd_project_map_team(a):
             "w", suffix=".md", delete=False) as tf:
         tmp_map = tf.name
     try:
-        env = _env_saneado({"GEMINI_WORKER_CONNECTOR": "gemini"})
+        env = _env_saneado({
+            "GEMINI_WORKER_CONNECTOR": "gemini",
+            **{k: v for k, v in os.environ.items()
+               if k.startswith("ENJAMBRE_USAGE_")}})
         t0 = time.time()
         r = subprocess.run(
             [sys.executable, os.path.abspath(__file__),
@@ -2796,7 +3182,10 @@ def _read(path):
 def _emit(mode, text, secs, visibilidad=None, validacion=None):
     print(json.dumps({"verificado": False, "fuente": "gemini",
                       "modo": mode, "segundos": round(secs, 1),
-                      "resultado": text,
+                      "resultado": _sin_surrogates(text),
+                      "coste": "desconocido si el conector no "
+                               "devuelve usageMetadata (ver "
+                               "avisos coste-desconocido)",
                       "visibilidad": visibilidad,
                       "validacion": validacion},
                      ensure_ascii=False, indent=1))

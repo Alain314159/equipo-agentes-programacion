@@ -372,7 +372,14 @@ obligatorio (una línea), `agents` y `tasks` no vacías, y opcionales
 `coordinator` (un agente del plan; defecto el primero),
 `presupuesto_bytes` (entero positivo: bytes de arranque por agente;
 explícito es puerta en `validate` y `launch`, el defecto 81920 solo
-avisa), `perfiles_dir` y `skills_dir`. Cada agente: `name`
+avisa; es el mismo tope que `limites.max_bytes_arranque_agente`),
+`limites` (topes duros: legado Capy2
+`max_agentes`/`max_coste_usd`/`max_tiempo_s` todo-o-nada si viene, y/o
+contables F1 `max_agentes_intento`/`max_concurrencia`/`max_rondas`/
+`max_minutos_pared_agente`/`max_minutos_pared_run`/
+`max_bytes_arranque_agente`/`max_bytes_arranque_total` impuestos en la
+reserva atómica de la pizarra, con defecto seguro por nivel si faltan),
+`perfiles_dir` y `skills_dir`. Cada agente: `name`
 obligatorio y opcionales `role`, `perfil`, `skills`, `permisos`,
 `sin_perfil_motivo`. Cada tarea: `id`, `agent` y los textos
 `dentro`/`fuera`/`contrato`/`evidencia`/`parada` obligatorios, y

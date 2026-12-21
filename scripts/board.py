@@ -29,6 +29,15 @@ Excepcion anti-alias (500): approval independence:<norm_a>:
 <norm_b> de lider autenticado ajeno a la pareja declara
 independientes dos nombres legitimos que colisionan.
 Db, sidecars WAL y backup nacen/quedan 0600 (603).
+Datos v4 (F1): task_deps/task_attempts/artifacts/run_limites
+aditivas, sin estados de tarea nuevos (ready/claimed/dead se
+derivan); limites contables duros con reserva atomica en
+claim/reserva-intento (agentes-intento con follow-ups,
+concurrencia, rondas, minutos pared, bytes de arranque
+total/por agente; defecto seguro por nivel; ampliar solo con
+approval limites:<campo>:<valor> registrada; nada de USD ni
+tokens ficticios como tope). Migrar desde uv<4 deja backup
+previo <db>.bak-v<uv>-<ts>-<hex> 0600 o no migra.
 Residual declarado: mismo uid puede leer briefs ajenos o la db;
 es integridad de proceso, no frontera OS. El lease_token nunca
 se revela por nombre ni token_hash en salidas.
@@ -56,7 +65,7 @@ import urllib.parse
 import uuid
 from datetime import datetime, timedelta, timezone
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 LEASE_MINUTES = 15
 RESERVATION_TTL_MINUTES = 60
 
@@ -148,6 +157,50 @@ CREATE TABLE IF NOT EXISTS verdicts(
   by_agent TEXT NOT NULL REFERENCES agents(name),
   status TEXT NOT NULL, final_severity TEXT, reason TEXT NOT NULL,
   evidence TEXT DEFAULT '', ts TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS task_deps(
+  task_id TEXT NOT NULL REFERENCES tasks(id),
+  depends_on TEXT NOT NULL REFERENCES tasks(id),
+  PRIMARY KEY(task_id, depends_on),
+  CHECK(task_id<>depends_on));
+CREATE TABLE IF NOT EXISTS task_attempts(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT, task_id TEXT REFERENCES tasks(id),
+  agent TEXT NOT NULL REFERENCES agents(name),
+  ronda INTEGER NOT NULL DEFAULT 1 CHECK(ronda>=1),
+  kind TEXT NOT NULL DEFAULT 'claim',
+  bytes_arranque INTEGER NOT NULL DEFAULT 0
+    CHECK(bytes_arranque>=0),
+  token_hash TEXT, reserved_at TEXT NOT NULL,
+  claimed_at TEXT, deadline_at TEXT, ended_at TEXT,
+  outcome TEXT);
+CREATE TABLE IF NOT EXISTS artifacts(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  run_id TEXT, task_id TEXT REFERENCES tasks(id),
+  agent TEXT REFERENCES agents(name),
+  path TEXT NOT NULL,
+  sha256 TEXT NOT NULL CHECK(length(sha256)=64),
+  bytes INTEGER CHECK(bytes IS NULL OR bytes>=0),
+  kind TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS run_limites(
+  id INTEGER PRIMARY KEY CHECK(id=1), run_id TEXT,
+  activo INTEGER NOT NULL DEFAULT 1 CHECK(activo IN (0,1)),
+  origen TEXT NOT NULL DEFAULT 'defecto',
+  max_agentes_intento INTEGER NOT NULL
+    CHECK(max_agentes_intento>0),
+  max_concurrencia INTEGER NOT NULL CHECK(max_concurrencia>0),
+  max_rondas INTEGER NOT NULL CHECK(max_rondas>0),
+  max_minutos_pared_agente INTEGER NOT NULL
+    CHECK(max_minutos_pared_agente>0),
+  max_minutos_pared_run INTEGER NOT NULL
+    CHECK(max_minutos_pared_run>0),
+  max_bytes_arranque_agente INTEGER NOT NULL
+    CHECK(max_bytes_arranque_agente>0),
+  max_bytes_arranque_total INTEGER NOT NULL
+    CHECK(max_bytes_arranque_total>0),
+  ronda_actual INTEGER NOT NULL DEFAULT 1
+    CHECK(ronda_actual>=1),
+  ampliaciones TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 """
 
 INDEXES = [
@@ -247,6 +300,43 @@ INDEXES = [
      "CREATE INDEX IF NOT EXISTS idx_events_supersedes_run"
      " ON events(run_id, supersedes)"
      " WHERE supersedes IS NOT NULL AND status<>'rejected'"),
+    # v4: ready (pending del run en orden), lease (caducadas),
+    # usage por agente/tarea, deps inversas, intentos vivos y
+    # artefactos por tarea/hash sin SCAN.
+    ("idx_tasks_ready",
+     "CREATE INDEX IF NOT EXISTS idx_tasks_ready"
+     " ON tasks(run_id, status, created_at, id)"
+     " WHERE status='pending'"),
+    ("idx_tasks_lease",
+     "CREATE INDEX IF NOT EXISTS idx_tasks_lease"
+     " ON tasks(lease_expires_at)"
+     " WHERE status IN ('running','blocked','review')"
+     " AND owner IS NOT NULL"),
+    ("idx_usage_run_agent",
+     "CREATE INDEX IF NOT EXISTS idx_usage_run_agent"
+     " ON usage(run_id, agent, ts)"),
+    ("idx_usage_task",
+     "CREATE INDEX IF NOT EXISTS idx_usage_task"
+     " ON usage(task_id, run_id)"),
+    ("idx_task_deps_dep",
+     "CREATE INDEX IF NOT EXISTS idx_task_deps_dep"
+     " ON task_deps(depends_on, task_id)"),
+    ("idx_attempts_run_vivo",
+     "CREATE INDEX IF NOT EXISTS idx_attempts_run_vivo"
+     " ON task_attempts(run_id, ended_at, deadline_at)"),
+    ("idx_attempts_task",
+     "CREATE INDEX IF NOT EXISTS idx_attempts_task"
+     " ON task_attempts(task_id, agent, ended_at)"),
+    ("idx_attempts_token",
+     "CREATE UNIQUE INDEX IF NOT EXISTS idx_attempts_token"
+     " ON task_attempts(token_hash)"
+     " WHERE token_hash IS NOT NULL"),
+    ("idx_artifacts_task",
+     "CREATE INDEX IF NOT EXISTS idx_artifacts_task"
+     " ON artifacts(task_id, sha256)"),
+    ("idx_artifacts_sha",
+     "CREATE INDEX IF NOT EXISTS idx_artifacts_sha"
+     " ON artifacts(sha256)"),
 ]
 
 EVENT_TYPES = {"discovery", "blocker", "question", "decision",
@@ -605,7 +695,300 @@ LEGACY_MIGRATABLE_COLUMNS = {
 }
 SCHEMA_TABLES = {"run", "agents", "tasks", "events", "deliveries",
                  "reservations", "agent_topics", "agent_files", "agent_seen",
-                 "usage", "verdicts"}
+                 "usage", "verdicts", "task_deps", "task_attempts",
+                 "artifacts", "run_limites"}
+# Tablas v4: una pizarra uv<=3 a la que solo le faltan estas
+# (y sus indices) es legado migrable, no esquema manipulado.
+V4_TABLES = {"task_deps", "task_attempts", "artifacts",
+             "run_limites"}
+# Limites contables (F1): lo unico imponible sin medidor de
+# coste. Defecto seguro por nivel cuando el plan no fija
+# topes; el plan puede estrecharlos (o fijarlos) en el mismo
+# bloque `limites` Capy2, sin bloque duplicado. Bytes por
+# agente = presupuesto de arranque ya existente (81920).
+LIMITES_CAMPOS = ("max_agentes_intento", "max_concurrencia",
+                  "max_rondas", "max_minutos_pared_agente",
+                  "max_minutos_pared_run",
+                  "max_bytes_arranque_agente",
+                  "max_bytes_arranque_total")
+LIMITES_DEFECTO = {
+    "expres": {"max_agentes_intento": 12, "max_concurrencia": 4,
+               "max_rondas": 3, "max_minutos_pared_agente": 90,
+               "max_minutos_pared_run": 240,
+               "max_bytes_arranque_agente": 81920,
+               "max_bytes_arranque_total": 12 * 81920},
+    "estandar": {"max_agentes_intento": 200,
+                 "max_concurrencia": 32, "max_rondas": 8,
+                 "max_minutos_pared_agente": 240,
+                 "max_minutos_pared_run": 1440,
+                 "max_bytes_arranque_agente": 81920,
+                 "max_bytes_arranque_total": 200 * 81920},
+    "profundo": {"max_agentes_intento": 600,
+                 "max_concurrencia": 64, "max_rondas": 16,
+                 "max_minutos_pared_agente": 480,
+                 "max_minutos_pared_run": 4320,
+                 "max_bytes_arranque_agente": 81920,
+                 "max_bytes_arranque_total": 600 * 81920},
+}
+ATTEMPT_KINDS = {"claim", "follow-up", "review", "reclaim",
+                 "recover", "reserva", "legado"}
+
+def limites_defecto(level):
+    return dict(LIMITES_DEFECTO.get(level or "estandar",
+                                    LIMITES_DEFECTO["estandar"]))
+
+
+def _limites_validar(valores, quien="limites"):
+    """Dict parcial de topes contables -> dict validado. Solo
+    enteros positivos de campos conocidos: un typo o un USD
+    disfrazado no desactiva ni inventa un tope."""
+    if valores is None:
+        return {}
+    if not isinstance(valores, dict):
+        raise SystemExit(f"{quien} debe ser objeto JSON de topes")
+    out = {}
+    for k, v in valores.items():
+        if k not in LIMITES_CAMPOS:
+            raise SystemExit(
+                f"{quien}: campo desconocido {k!r} (validos: "
+                f"{list(LIMITES_CAMPOS)}; USD/tokens no son tope "
+                "duro sin medidor)")
+        if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+            raise SystemExit(
+                f"{quien}.{k} debe ser entero positivo, no {v!r}")
+        out[k] = v
+    return out
+
+
+def _limites_resolver(level, valores=None):
+    cfg = limites_defecto(level)
+    explicitos = _limites_validar(valores)
+    cfg.update(explicitos)
+    if "max_bytes_arranque_total" not in explicitos:
+        cfg["max_bytes_arranque_total"] = (
+            cfg["max_agentes_intento"]
+            * cfg["max_bytes_arranque_agente"])
+    if cfg["max_concurrencia"] > cfg["max_agentes_intento"]:
+        if "max_concurrencia" in explicitos:
+            raise SystemExit(
+                "limites.max_concurrencia mayor que "
+                "max_agentes_intento: nunca se alcanzaria")
+        cfg["max_concurrencia"] = cfg["max_agentes_intento"]
+    if cfg["max_bytes_arranque_total"] < \
+            cfg["max_bytes_arranque_agente"]:
+        raise SystemExit(
+            "limites.max_bytes_arranque_total menor que "
+            "max_bytes_arranque_agente: ningun agente cabria")
+    return cfg
+
+
+def _limites_row(db):
+    if "run_limites" not in _tables(db):
+        return None
+    return db.execute(
+        "SELECT * FROM run_limites WHERE id=1").fetchone()
+
+
+def _limites_guardar(db, run, cfg, activo, origen):
+    db.execute(
+        "INSERT INTO run_limites(id,run_id,activo,origen,"
+        + ",".join(LIMITES_CAMPOS)
+        + ",ronda_actual,ampliaciones,created_at,updated_at)"
+        " VALUES(1,?,?,?,"
+        + ",".join("?" * len(LIMITES_CAMPOS))
+        + ",1,'[]',?,?)"
+        " ON CONFLICT(id) DO UPDATE SET run_id=excluded.run_id,"
+        " activo=excluded.activo, origen=excluded.origen,"
+        + ",".join(f"{c}=excluded.{c}" for c in LIMITES_CAMPOS)
+        + ",ronda_actual=1,ampliaciones='[]',"
+        " updated_at=excluded.updated_at",
+        (run["run_id"] if run else None, 1 if activo else 0,
+         origen, *[cfg[c] for c in LIMITES_CAMPOS],
+         now(), now()))
+
+
+def _limites_uso(db, run_id):
+    row = db.execute(
+        "SELECT COUNT(*) intentos,"
+        " SUM(ended_at IS NULL AND (deadline_at IS NULL"
+        "     OR deadline_at>=?)) vivos,"
+        " COALESCE(SUM(bytes_arranque),0) bytes_total,"
+        " SUM(bytes_arranque=0) sin_bytes,"
+        " SUM(ended_at IS NULL AND deadline_at IS NOT NULL"
+        "     AND deadline_at<?) vencidos"
+        " FROM task_attempts WHERE run_id IS ?"
+        .replace("run_id IS ?", "run_id=?" if run_id
+                 else "run_id IS NULL"),
+        (now(), now(), run_id) if run_id else (now(), now())
+        ).fetchone()
+    return {"intentos": row[0] or 0, "vivos": row[1] or 0,
+            "bytes_arranque_total_declarado": row[2] or 0,
+            "intentos_sin_bytes_declarados": row[3] or 0,
+            "vencidos_sin_cerrar": row[4] or 0}
+
+
+def _limites_dict(db, run):
+    row = _limites_row(db)
+    if row is None:
+        return None
+    cfg = {c: row[c] for c in LIMITES_CAMPOS}
+    uso = _limites_uso(db, run["run_id"] if run else row["run_id"])
+    deadline_run = None
+    if run and run["created_at"]:
+        try:
+            base = datetime.fromisoformat(run["created_at"])
+            deadline_run = (base + timedelta(
+                minutes=cfg["max_minutos_pared_run"])
+                ).isoformat(timespec="milliseconds")
+        except (ValueError, TypeError):
+            deadline_run = None
+    try:
+        ampliaciones = json.loads(row["ampliaciones"] or "[]")
+    except ValueError:
+        ampliaciones = []
+    return {"activo": bool(row["activo"]), "origen": row["origen"],
+            **cfg, "ronda_actual": row["ronda_actual"],
+            "deadline_run": deadline_run, "uso": uso,
+            "ampliaciones": ampliaciones}
+
+
+def _attempt_vivo(db, task_id, agent):
+    return db.execute(
+        "SELECT * FROM task_attempts WHERE task_id=? AND agent=?"
+        " AND ended_at IS NULL ORDER BY id DESC LIMIT 1",
+        (task_id, agent)).fetchone()
+
+
+def _attempt_cerrar(db, task_id, agent, outcome):
+    """Cierra el intento vivo de (tarea,agente) si lo hay; el
+    historial queda en task_attempts (reclaim ya no pisa owner
+    sin rastro)."""
+    if "task_attempts" not in _tables(db):
+        return 0
+    return db.execute(
+        "UPDATE task_attempts SET ended_at=?,outcome=?"
+        " WHERE task_id=? AND agent=? AND ended_at IS NULL",
+        (now(), outcome, task_id, agent)).rowcount
+
+
+def _reservar_intento(db, run, task_id, agent, bytes_arranque=0,
+                      ronda=None, kind="claim", token_hash=None):
+    """Reserva atomica de un agente-intento. DEBE correr dentro
+    de write_txn (BEGIN IMMEDIATE): el conteo y el INSERT son
+    la misma transaccion, asi N coordinadores en carrera no
+    superan ningun tope (100 claims/tope 10 = 10 vivos).
+    Sin fila de limites o con limites inactivos (legado
+    migrado) registra el intento sin imponer topes nuevos a
+    un run que nacio sin ellos. Devuelve la fila creada."""
+    if kind not in ATTEMPT_KINDS:
+        raise SystemExit(f"kind de intento invalido: {kind!r}")
+    if isinstance(bytes_arranque, bool) or \
+            not isinstance(bytes_arranque, int) or \
+            bytes_arranque < 0:
+        raise SystemExit("bytes de arranque entero >=0")
+    if ronda is not None and (isinstance(ronda, bool)
+                              or not isinstance(ronda, int)
+                              or ronda < 1):
+        raise SystemExit("ronda entera >=1")
+    row = _limites_row(db)
+    cfg = {c: row[c] for c in LIMITES_CAMPOS} if row else None
+    activo = bool(row and row["activo"]
+                  and row["run_id"] == run["run_id"])
+    ronda_ef = ronda or (row["ronda_actual"] if row else 1)
+    deadline = None
+    if activo:
+        # Barrido de vencidos: un intento pasado su deadline de
+        # minutos pared deja de contar como vivo (parada
+        # cooperativa verificable, no resucita).
+        db.execute(
+            "UPDATE task_attempts SET ended_at=deadline_at,"
+            "outcome='vencido' WHERE run_id=? AND ended_at IS NULL"
+            " AND deadline_at IS NOT NULL AND deadline_at<?",
+            (run["run_id"], now()))
+        uso = _limites_uso(db, run["run_id"])
+        def _tope(campo, actual, limite):
+            raise SystemExit(
+                f"limites.{campo}={limite} alcanzado "
+                f"(uso {actual}); parada cooperativa: ampliar "
+                "solo con approval registrada "
+                f"limites:{campo}:<nuevo> y limites-ampliar")
+        if ronda_ef > cfg["max_rondas"]:
+            _tope("max_rondas", ronda_ef, cfg["max_rondas"])
+        if uso["intentos"] + 1 > cfg["max_agentes_intento"]:
+            _tope("max_agentes_intento", uso["intentos"],
+                  cfg["max_agentes_intento"])
+        if uso["vivos"] + 1 > cfg["max_concurrencia"]:
+            _tope("max_concurrencia", uso["vivos"],
+                  cfg["max_concurrencia"])
+        if bytes_arranque > cfg["max_bytes_arranque_agente"]:
+            _tope("max_bytes_arranque_agente", bytes_arranque,
+                  cfg["max_bytes_arranque_agente"])
+        if uso["bytes_arranque_total_declarado"] + bytes_arranque \
+                > cfg["max_bytes_arranque_total"]:
+            _tope("max_bytes_arranque_total",
+                  uso["bytes_arranque_total_declarado"],
+                  cfg["max_bytes_arranque_total"])
+        if run["created_at"]:
+            try:
+                base = datetime.fromisoformat(run["created_at"])
+            except (ValueError, TypeError):
+                base = None
+            if base is not None and datetime.now(timezone.utc) > \
+                    base + timedelta(
+                        minutes=cfg["max_minutos_pared_run"]):
+                _tope("max_minutos_pared_run", run["created_at"],
+                      cfg["max_minutos_pared_run"])
+        deadline = _plus_minutes(cfg["max_minutos_pared_agente"])
+    cur = db.execute(
+        "INSERT INTO task_attempts(run_id,task_id,agent,ronda,"
+        "kind,bytes_arranque,token_hash,reserved_at,deadline_at)"
+        " VALUES(?,?,?,?,?,?,?,?,?)",
+        (run["run_id"], task_id, agent, ronda_ef, kind,
+         bytes_arranque, token_hash, now(), deadline))
+    if row and ronda_ef > row["ronda_actual"]:
+        db.execute("UPDATE run_limites SET ronda_actual=?,"
+                   "updated_at=? WHERE id=1", (ronda_ef, now()))
+    return db.execute("SELECT * FROM task_attempts WHERE id=?",
+                      (cur.lastrowid,)).fetchone()
+
+
+def _consumir_reserva(db, run, task_id, agent, token):
+    """Token de reserva de un uso (pre-despacho): casa agente,
+    tarea y run, no consumido ni vencido. El intento ya conto
+    al reservar; claim solo lo activa (claimed_at)."""
+    if not token:
+        return None
+    digest = hashlib.sha256(str(token).encode()).hexdigest()
+    row = db.execute(
+        "SELECT * FROM task_attempts WHERE token_hash=?",
+        (digest,)).fetchone()
+    if row is None:
+        raise SystemExit("reserva-token desconocido")
+    if row["claimed_at"] or row["ended_at"]:
+        raise SystemExit(
+            "reserva-token ya consumido o cerrado (un uso)")
+    if row["agent"] != agent or row["run_id"] != run["run_id"] \
+            or (row["task_id"] and row["task_id"] != task_id):
+        raise SystemExit(
+            "reserva-token no casa con agente/tarea/run de la "
+            "reserva")
+    if row["deadline_at"] and row["deadline_at"] < now():
+        db.execute(
+            "UPDATE task_attempts SET ended_at=deadline_at,"
+            "outcome='vencido' WHERE id=?", (row["id"],))
+        raise SystemExit(
+            "reserva vencida por minutos pared; reserva otra")
+    db.execute(
+        "UPDATE task_attempts SET claimed_at=?,task_id=?"
+        " WHERE id=?", (now(), task_id, row["id"]))
+    return db.execute("SELECT * FROM task_attempts WHERE id=?",
+                      (row["id"],)).fetchone()
+
+
+def _deadline_intento_vencido(db, task_id, agent):
+    att = _attempt_vivo(db, task_id, agent)
+    return bool(att and att["deadline_at"]
+                and att["deadline_at"] < now())
 
 
 def jlist(s):
@@ -3392,7 +3775,15 @@ def _legacy_migratable_gaps(db, version):
     if version == 2:
         bad_cols = {(t, c) for t, cols in miss_c.items() for c in cols} \
             - LEGACY_MIGRATABLE_COLUMNS
-        return (not miss_t and not bad_cols), miss_t, miss_c
+        # v4 aditiva: faltar solo tablas v4 tambien es legado.
+        return (set(miss_t) <= V4_TABLES and not bad_cols), \
+            miss_t, miss_c
+    if version == 3:
+        # Pizarra v3 genuina: solo faltan las tablas v4 (y sus
+        # indices); cualquier otra tabla/columna caida es
+        # esquema incompleto manipulado y se rechaza.
+        return (set(miss_t) <= V4_TABLES and not miss_c), \
+            miss_t, miss_c
     if version == SCHEMA_VERSION:
         # Columna aditiva posterior a uv actual (idempotency_key):
         # su ausencia migra; cualquier otro hueco sigue rechazado.
@@ -4141,6 +4532,45 @@ def _migrate(db):
         if e["location_norm"] != want:
             db.execute("UPDATE events SET location_norm=? WHERE seq=?",
                        (want, e["seq"]))
+    # v4: backfill aditivo desde lo que ya habia, sin inventar.
+    # task_deps desde tasks.depends_on (JSON sigue de espejo
+    # compatible para copias viejas); task_attempts: un intento
+    # legado por tarea viva con owner (el historial anterior no
+    # existe y no se fabrica); artifacts nace vacia.
+    _task_ids = {r[0] for r in db.execute("SELECT id FROM tasks")}
+    for _tid, _deps in db.execute(
+            "SELECT id,depends_on FROM tasks").fetchall():
+        for _dep in jlist(_deps):
+            if _dep in _task_ids and _dep != _tid:
+                db.execute(
+                    "INSERT OR IGNORE INTO task_deps"
+                    "(task_id,depends_on) VALUES(?,?)",
+                    (_tid, _dep))
+    if run and run["run_id"]:
+        for _t in db.execute(
+                "SELECT id,owner,started_at,created_at,run_id"
+                " FROM tasks WHERE owner IS NOT NULL AND status IN"
+                " ('running','blocked','review')").fetchall():
+            if not db.execute(
+                    "SELECT 1 FROM task_attempts WHERE task_id=?"
+                    " AND agent=? AND ended_at IS NULL",
+                    (_t["id"], _t["owner"])).fetchone():
+                db.execute(
+                    "INSERT INTO task_attempts(run_id,task_id,"
+                    "agent,ronda,kind,bytes_arranque,reserved_at,"
+                    "claimed_at) VALUES(?,?,?,1,'legado',0,?,?)",
+                    (_t["run_id"] or run["run_id"], _t["id"],
+                     _t["owner"],
+                     _t["started_at"] or _t["created_at"],
+                     _t["started_at"] or _t["created_at"]))
+        if _limites_row(db) is None:
+            # Run que nacio sin limites contables: defecto
+            # registrado pero INACTIVO (compatible con copias
+            # viejas en curso); activarlo exige ampliacion con
+            # approval, no una sorpresa al abrir la pizarra.
+            _limites_guardar(
+                db, run, limites_defecto(run["level"]),
+                activo=not legacy, origen="defecto")
     for _name, ddl in INDEXES:
         try:
             db.execute(ddl)
@@ -4260,7 +4690,8 @@ def _sequence_problems(db):
     if set(_cols(db, "sqlite_sequence")) != {"name", "seq"}:
         return ["sequence:sqlite_sequence:columnas ajenas"]
     autoinc = {"events": "seq", "deliveries": "id",
-               "usage": "id", "verdicts": "id"}
+               "usage": "id", "verdicts": "id",
+               "task_attempts": "id", "artifacts": "id"}
     table_sql = {r[0]: r[1] for r in db.execute(
         "SELECT name,sql FROM sqlite_master WHERE type='table'")}
     # n=-1: fila cruda de sqlite_sequence; n>=0: resumen atomico
@@ -4491,6 +4922,34 @@ def connect(path, allow_create=False, read_only=False,
                     if os.path.exists(path + suffix):
                         _chmod_private(path + suffix)
         if not read_only and _migration_needed(db):
+            _uv = db.execute("PRAGMA user_version").fetchone()[0]
+            if _uv < SCHEMA_VERSION and path != ":memory:" \
+                    and _tables(db):
+                # Migracion de version con backup previo
+                # obligatorio: copia consistente (backup API)
+                # 0600 junto a la pizarra ANTES de tocarla; si
+                # no se puede respaldar, no se migra.
+                _dest = (f"{path}.bak-v{_uv}-"
+                         + datetime.now(timezone.utc).strftime(
+                             "%Y%m%dT%H%M%S")
+                         + "-" + secrets.token_hex(3))
+                try:
+                    _fd = os.open(_dest, os.O_WRONLY | os.O_CREAT
+                                  | os.O_EXCL, 0o600)
+                    os.close(_fd)
+                    _bdb = sqlite3.connect(_dest)
+                    try:
+                        db.backup(_bdb)
+                    finally:
+                        _bdb.close()
+                    os.chmod(_dest, 0o600)
+                except (OSError, sqlite3.Error) as _e:
+                    with contextlib.suppress(OSError):
+                        os.unlink(_dest)
+                    raise SystemExit(
+                        f"migracion v{_uv}->v{SCHEMA_VERSION} "
+                        f"abortada: backup previo imposible en "
+                        f"{_dest} ({_e}); pizarra intacta")
             # La reconstruccion de tablas (665/666) exige FK OFF
             # fuera de la txn; se restaura tras el COMMIT.
             db.execute("PRAGMA foreign_keys=OFF")
@@ -5050,7 +5509,7 @@ def _expiry_within_horizon(value):
 
 _STRUCTURED_SCOPES = ("deploy:", "retest_exception:",
                       "parity_exempt:", "zone_change:",
-                      "independence:")
+                      "independence:", "limites:")
 
 
 def _independence_scope(a, b):
@@ -5173,6 +5632,10 @@ def _valid_approval_scope(scope):
                     and dest != origin)
     if scope.startswith("independence:"):
         return _parse_independence_scope(scope) is not None
+    if scope.startswith("limites:"):
+        parts = scope.split(":")
+        return (len(parts) == 3 and parts[1] in LIMITES_CAMPOS
+                and parts[2].isdigit() and int(parts[2]) > 0)
     return bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", scope))
 
 
@@ -5781,7 +6244,8 @@ def _piggyback_heartbeat(db, agent, run_id):
         "SELECT id FROM tasks WHERE owner=? AND run_id=?"
         " AND status IN ('running','blocked','review')"
         " AND (lease_expires_at IS NULL OR lease_expires_at>=?)",
-        (agent, run_id, now()))]
+        (agent, run_id, now()))
+        if not _deadline_intento_vencido(db, r[0], agent)]
     if live:
         ph = ",".join("?" * len(live))
         db.execute(
@@ -6193,6 +6657,21 @@ def publish(db, author, type_, summary, severity="info",
                 meta["scope"] = _independence_scope(
                     rows[0]["name"], rows[1]["name"])
                 ident = meta["scope"].split(":", 1)[1]
+            elif kind == "limites":
+                fila = _limites_row(db)
+                if fila is None or fila["run_id"] != run["run_id"]:
+                    raise SystemExit(
+                        "approval limites: sin limites "
+                        "registrados en este run")
+                if not is_lead(author_row):
+                    raise SystemExit(
+                        "approval limites: solo lider/coordinador "
+                        "aprueba ampliar topes")
+                if int(extra) <= fila[ident]:
+                    raise SystemExit(
+                        f"approval limites:{ident}:{extra}: no "
+                        f"amplia el tope actual {fila[ident]}; "
+                        "no se aprueba un valor que no amplia")
             else:
                 task_row = db.execute(
                     "SELECT * FROM tasks WHERE id=?",
@@ -6463,6 +6942,21 @@ def _archive_task_ids(db, old_run_id):
                    " WHERE task_id=?", (new_id, old_id))
         db.execute("UPDATE usage SET task_id=? WHERE task_id=?",
                    (new_id, old_id))
+        if "task_deps" in _tables(db):
+            db.execute(
+                "UPDATE task_deps SET task_id=? WHERE task_id=?",
+                (new_id, old_id))
+            db.execute(
+                "UPDATE task_deps SET depends_on=?"
+                " WHERE depends_on=?", (new_id, old_id))
+        if "task_attempts" in _tables(db):
+            db.execute(
+                "UPDATE task_attempts SET task_id=?"
+                " WHERE task_id=?", (new_id, old_id))
+        if "artifacts" in _tables(db):
+            db.execute(
+                "UPDATE artifacts SET task_id=? WHERE task_id=?",
+                (new_id, old_id))
         db.execute("UPDATE tasks SET parent_id=? WHERE parent_id=?",
                    (new_id, old_id))
         db.execute("UPDATE tasks SET id=? WHERE id=?",
@@ -6528,6 +7022,15 @@ def cmd_init(db, a):
             " tipo TODO)")
     # 748: objetivo/aceptacion/repo/memoria salen en snapshot;
     # repo/memoria/agent solo-credencial (rutas/nombre).
+    limites_plan = None
+    if getattr(a, "limites", None):
+        raw_lim = a.limites
+        if isinstance(raw_lim, str):
+            try:
+                raw_lim = json.loads(raw_lim)
+            except ValueError:
+                raise SystemExit("--limites debe ser JSON de topes")
+        limites_plan = _limites_resolver(level, raw_lim)
     _check_sin_secretos(
         db, [("objective", a.objective),
              ("acceptance", a.acceptance or ""),
@@ -6555,6 +7058,17 @@ def cmd_init(db, a):
                     and (not (a.memory or "").strip()
                          or (existing["memory_path"] or "")
                          == a.memory.strip()))
+            if limites_plan is not None:
+                fila = _limites_row(db)
+                actual = ({c: fila[c] for c in LIMITES_CAMPOS}
+                          if fila else None)
+                if actual != limites_plan:
+                    raise SystemExit(
+                        "init idempotente con --limites distintos "
+                        "de los registrados no los cambia en "
+                        "silencio: ampliar exige approval "
+                        "limites:<campo>:<valor> + limites-ampliar")
+                same = same and fila is not None
             if not same:
                 state = (f"cerrado ({existing['outcome']})"
                          if existing["finished_at"] else "activo")
@@ -6566,6 +7080,7 @@ def cmd_init(db, a):
             out({"ok": True, "objective": existing["objective"],
                  "memory": existing["memory_path"], "mode": mode,
                  "level": level, "run_id": existing["run_id"],
+                 "limites": _limites_dict(db, existing),
                  "recreated": bool(getattr(db, "recreated", False)),
                  "idempotent": True})
             return
@@ -6675,6 +7190,10 @@ def cmd_init(db, a):
                     "UPDATE agents SET status='active',"
                     "heartbeat_at=?,backfill_from_seq=?"
                     " WHERE status='done'", (now(), max_seq))
+        _limites_guardar(
+            db, {"run_id": run_id},
+            limites_plan or limites_defecto(level), activo=True,
+            origen="plan" if limites_plan else "defecto")
         if not existing:
             # Primera pizarra legada: eventos/tareas sin run son de este.
             db.execute("UPDATE events SET run_id=? WHERE run_id IS NULL",
@@ -6686,6 +7205,7 @@ def cmd_init(db, a):
     out({"ok": True, "objective": a.objective.strip(),
          "memory": a.memory or None, "mode": mode, "level": level,
          "run_id": run_id,
+         "limites": _limites_dict(db, current_run(db)),
          "agents_reactivated": reactivados,
          "recreated": bool(getattr(db, "recreated", False))})
 
@@ -6836,6 +7356,20 @@ def _object_fingerprint(db, kind, ident, extra=None):
         return hashlib.sha256(json.dumps(
             payload, sort_keys=True, ensure_ascii=False,
             default=str).encode()).hexdigest()
+    if kind == "limites":
+        # Huella de los limites vigentes + campo/valor
+        # aprobados: tras ampliar cambia el valor actual y la
+        # approval deja de casar (no reutilizable); si otro
+        # tope cambio entre approval y ampliacion, tampoco.
+        fila = _limites_row(db)
+        if fila is None or ident not in LIMITES_CAMPOS:
+            return None
+        payload = ["limites", fila["run_id"], ident, extra,
+                   {c: fila[c] for c in LIMITES_CAMPOS},
+                   fila["activo"]]
+        return hashlib.sha256(json.dumps(
+            payload, sort_keys=True, ensure_ascii=False,
+            default=str).encode()).hexdigest()
     if kind == "finding":
         e = db.execute("SELECT * FROM events WHERE seq=?",
                        (ident,)).fetchone()
@@ -6881,6 +7415,12 @@ def _approval_object(scope):
         left = rest.rsplit("->", 1)[0]
         task_id, origin = left.rsplit(":", 1)
         return ("zone", task_id, origin)
+    if scope.startswith("limites:"):
+        parts = scope.split(":")
+        if len(parts) == 3 and parts[1] in LIMITES_CAMPOS \
+                and parts[2].isdigit():
+            return ("limites", parts[1], parts[2])
+        return ("limites", scope, None)
     if scope.startswith("independence:"):
         if _parse_independence_scope(scope) is None:
             return ("independence", scope, None)
@@ -8599,8 +9139,9 @@ def cmd_heartbeat(db, a):
                     f" {name} en el run vigente (lease reclamado por"
                     " otro, token viejo o de otro run)")
             for t in matched:
-                if t["lease_expires_at"] and \
-                        t["lease_expires_at"] < now():
+                if (t["lease_expires_at"] and
+                        t["lease_expires_at"] < now()) or \
+                        _deadline_intento_vencido(db, t["id"], name):
                     expired.append(t["id"])
                 else:
                     cur = db.execute(
@@ -8629,8 +9170,9 @@ def cmd_heartbeat(db, a):
             # perdido el lease_token (claim lo rota). Caducado
             # sigue sin resucitar.
             for t in live:
-                if t["lease_expires_at"] and \
-                        t["lease_expires_at"] < now():
+                if (t["lease_expires_at"] and
+                        t["lease_expires_at"] < now()) or \
+                        _deadline_intento_vencido(db, t["id"], name):
                     expired.append(t["id"])
                 else:
                     cur = db.execute(
@@ -8823,18 +9365,46 @@ def cmd_task(db, a):
              json.dumps(files), now(),
              norm_topic(a.namespace) if a.namespace else None,
              a.parent, json.dumps(meta), run["run_id"]))
+        # v4: task_deps es la forma consultable; depends_on JSON
+        # queda de espejo compatible. Una sola escritura, misma
+        # transaccion: nunca divergen por esta via.
+        db.execute("DELETE FROM task_deps WHERE task_id=?",
+                   (a.id,))
+        db.executemany(
+            "INSERT OR IGNORE INTO task_deps(task_id,depends_on)"
+            " VALUES(?,?)", [(a.id, d) for d in depends])
     out({"ok": True, "task": a.id, "parent": a.parent, "meta": meta,
          "depends_on": depends})
 
 
 def deps_done(db, task):
     pending = []
-    for dep in jlist(task["depends_on"]):
+    deps = set(jlist(task["depends_on"]))
+    if "task_deps" in _tables(db):
+        deps |= {r[0] for r in db.execute(
+            "SELECT depends_on FROM task_deps WHERE task_id=?",
+            (task["id"],))}
+    for dep in sorted(deps):
         row = db.execute("SELECT status FROM tasks WHERE id=?",
                          (dep,)).fetchone()
         if not row or row["status"] != "done":
             pending.append(dep)
     return pending
+
+
+def estado_derivado(db, task):
+    """ready/claimed/dead derivados de los 6 estados actuales
+    (v4 sin estados nuevos): pending con deps done = ready,
+    pending bloqueada por deps = pending, viva con lease =
+    claimed, viva con lease caducado = dead, terminal = su
+    estado."""
+    status = task["status"]
+    if status == "pending":
+        return "pending" if deps_done(db, task) else "ready"
+    if status in ("running", "blocked", "review"):
+        lease = task["lease_expires_at"]
+        return "dead" if lease and lease < now() else "claimed"
+    return status
 
 
 def _release_task_reservations(db, owner, task_id):
@@ -8843,6 +9413,25 @@ def _release_task_reservations(db, owner, task_id):
     return db.execute(
         "DELETE FROM reservations WHERE owner=? AND task_id=?",
         (owner, task_id)).rowcount
+
+
+def _claim_reserva(db, run, task_id, agent, a, kind="claim"):
+    """Intento del claim: consume la reserva pre-despacho de un
+    uso si viene token; si no, reserva atomica aqui mismo. Sin
+    intento registrado no hay claim que valga (F1)."""
+    token = getattr(a, "reserva_token", None)
+    if token:
+        return _consumir_reserva(db, run, task_id, agent, token)
+    if getattr(a, "follow_up", False):
+        kind = "follow-up"
+    att = _reservar_intento(
+        db, run, task_id, agent,
+        bytes_arranque=getattr(a, "bytes_arranque", 0) or 0,
+        ronda=getattr(a, "ronda", None), kind=kind)
+    db.execute("UPDATE task_attempts SET claimed_at=? WHERE id=?",
+               (now(), att["id"]))
+    return db.execute("SELECT * FROM task_attempts WHERE id=?",
+                      (att["id"],)).fetchone()
 
 
 def cmd_claim(db, a):
@@ -8897,6 +9486,17 @@ def cmd_claim(db, a):
                     and task["lease_token"] \
                     and getattr(a, "lease_token", None) == \
                     task["lease_token"]:
+                if getattr(a, "reserva_token", None):
+                    raise SystemExit(
+                        "claim de renovacion con lease vivo no "
+                        "consume reserva-token (seria doble "
+                        "intento); guardala para el proximo frente")
+                if _deadline_intento_vencido(db, a.task, agent):
+                    raise SystemExit(
+                        "limites.max_minutos_pared_agente vencido "
+                        "para este intento: parada cooperativa, "
+                        "el lease no se renueva; ampliar solo con "
+                        "approval limites registrada")
                 token = task["lease_token"]
                 db.execute("UPDATE tasks SET lease_expires_at=?"
                            " WHERE id=? AND lease_token=?",
@@ -8904,10 +9504,14 @@ def cmd_claim(db, a):
                 db.execute("UPDATE agents SET status='active',"
                            "heartbeat_at=? WHERE name=?", (now(), agent))
                 backfilled = _backfill_deliveries(db, only_agent=agent)
+                att = _attempt_vivo(db, a.task, agent)
                 out({"ok": True, "task": a.task, "owner": agent,
                      "status": status,
                      "lease_token": token,
                      "lease_expires_at": lease_until(),
+                     "intento_id": att["id"] if att else None,
+                     "deadline_intento":
+                         att["deadline_at"] if att else None,
                      "released_reservations": 0,
                      "backfilled": backfilled})
                 return
@@ -8926,6 +9530,11 @@ def cmd_claim(db, a):
                 and _agent_authenticated(db, agent))
             if lider or dueno_autenticado:
                 token = new_token()
+                if owner:
+                    _attempt_cerrar(db, a.task, owner,
+                                    "recuperado")
+                att = _claim_reserva(db, run, a.task, agent, a,
+                                     kind="recover")
                 released = _release_task_reservations(
                     db, owner, a.task) if owner and \
                     norm_agent(owner) != norm_agent(agent) else 0
@@ -8947,6 +9556,9 @@ def cmd_claim(db, a):
                 out({"ok": True, "task": a.task, "owner": agent,
                      "status": status, "lease_token": token,
                      "lease_expires_at": lease_until(),
+                     "intento_id": att["id"],
+                     "deadline_intento": att["deadline_at"],
+                     "ronda": att["ronda"],
                      "lease_recovered": True,
                      "recovered_by": lider or agent,
                      "previous_owner": owner,
@@ -8961,6 +9573,13 @@ def cmd_claim(db, a):
                 " claim <tarea> <agente> --by <lider>"
                 " --recover-lease")
         token = new_token()
+        if owner:
+            _attempt_cerrar(db, a.task, owner,
+                            "vencido" if expired else "reclamado")
+        att = _claim_reserva(db, run, a.task, agent, a)
+        intento = {"intento_id": att["id"],
+                   "deadline_intento": att["deadline_at"],
+                   "ronda": att["ronda"]}
         released = _release_task_reservations(db, owner, a.task) \
             if owner and norm_agent(owner) != norm_agent(agent) else 0
         # 496: claim con lease caducado preserva blocked/review
@@ -8980,7 +9599,7 @@ def cmd_claim(db, a):
                    " WHERE name=?", (now(), agent))
         backfilled = _backfill_deliveries(db, only_agent=agent)
     out({"ok": True, "task": a.task, "owner": agent,
-         "status": new_status,
+         "status": new_status, **intento,
          "lease_token": token, "lease_expires_at": lease_until(),
          "released_reservations": released, "backfilled": backfilled})
 
@@ -9518,6 +10137,7 @@ def cmd_task_status(db, a):
                 raise SystemExit("la tarea cambio durante el cierre"
                                  " (fencing); reintenta con token vigente")
             released = _release_task_reservations(db, owner, a.task)
+            _attempt_cerrar(db, a.task, owner, "done")
             # Auto-done forzado al cerrar: sin tareas VIVAS
             # (running/blocked/review; antes solo running y un
             # blocked ajeno no frenaba el done) el agente pasa a
@@ -9549,6 +10169,12 @@ def cmd_task_status(db, a):
                  "released_reservations": released})
             return
         if a.status == "running":
+            if _deadline_intento_vencido(db, a.task, owner):
+                raise SystemExit(
+                    "limites.max_minutos_pared_agente vencido "
+                    "para este intento: parada cooperativa; "
+                    "ampliar con approval limites registrada o "
+                    "claim nuevo si el tope de intentos lo permite")
             reopen = 1 if current == "review" else 0
             token = new_token()
             cur = db.execute(
@@ -9592,6 +10218,7 @@ def cmd_task_status(db, a):
             # (claim lo reactiva si reintenta).
             result["released_reservations"] = \
                 _release_task_reservations(db, task["owner"], a.task)
+            _attempt_cerrar(db, a.task, task["owner"], "failed")
             live = db.execute(
                 "SELECT COUNT(*) c FROM tasks WHERE owner=?"
                 " AND status IN ('running','blocked','review')",
@@ -9603,6 +10230,183 @@ def cmd_task_status(db, a):
                     " FROM events) WHERE name=?", (task["owner"],))
                 result["agent_status"] = "done"
     out(result)
+
+
+def cmd_limites(db, a):
+    run = require_run(db)
+    out({"ok": True, "run_id": run["run_id"],
+         "limites": _limites_dict(db, run),
+         "nota": "topes contables; USD/tokens no son tope duro "
+                 "sin medidor (coste desconocido se declara, "
+                 "no se inventa)"})
+
+
+def cmd_reserva_intento(db, a):
+    """Reserva pre-despacho de un agente-intento con token de
+    un uso para claim --reserva-token. La firma el lider
+    (--by) o el propio agente con su token."""
+    run = require_open_run(db, "reserva-intento")
+    agent = canon_agent(db, a.agent)
+    if getattr(a, "by", None):
+        _require_authenticated_leader(
+            db, a.by, getattr(a, "by_token", None),
+            "reserva-intento")
+    else:
+        _check_agent_token(db, agent,
+                           getattr(a, "agent_token", None))
+    with write_txn(db):
+        run = require_open_run(db, "reserva-intento")
+        if a.task:
+            task = require_task(db, a.task)
+            if task["run_id"] and task["run_id"] != run["run_id"]:
+                raise SystemExit(f"tarea {a.task} es de otro run")
+        token = secrets.token_hex(24)
+        att = _reservar_intento(
+            db, run, a.task, agent,
+            bytes_arranque=a.bytes_arranque or 0,
+            ronda=a.ronda,
+            kind="follow-up" if a.follow_up else "reserva",
+            token_hash=hashlib.sha256(
+                token.encode()).hexdigest())
+    out({"ok": True, "intento_id": att["id"], "agent": agent,
+         "task": a.task, "ronda": att["ronda"],
+         "bytes_arranque": att["bytes_arranque"],
+         "deadline_intento": att["deadline_at"],
+         "reserva_token": token,
+         "uso": "claim <tarea> <agente> --reserva-token <token> "
+                "(un uso; ya conto contra los topes)"})
+
+
+def cmd_limites_ampliar(db, a):
+    """Ampliar un tope SOLO con approval registrada
+    limites:<campo>:<valor> de lider, vigente y con huella de
+    los limites actuales (tras ampliar, esa approval ya no
+    casa: no se reutiliza). Tambien activa limites legados
+    inactivos."""
+    run = require_open_run(db, "limites-ampliar")
+    lider = _require_authenticated_leader(
+        db, a.by, getattr(a, "by_token", None),
+        "limites-ampliar")["name"]
+    campo, valor = a.campo, a.valor
+    if campo not in LIMITES_CAMPOS:
+        raise SystemExit(
+            f"campo invalido {campo!r} (validos: "
+            f"{list(LIMITES_CAMPOS)})")
+    if isinstance(valor, bool) or not isinstance(valor, int) \
+            or valor <= 0:
+        raise SystemExit("valor entero positivo obligatorio")
+    with write_txn(db):
+        run = require_open_run(db, "limites-ampliar")
+        fila = _limites_row(db)
+        if fila is None or fila["run_id"] != run["run_id"]:
+            raise SystemExit("sin limites registrados en este run")
+        antes = fila[campo]
+        if valor <= antes:
+            raise SystemExit(
+                f"ampliar exige valor mayor que el actual "
+                f"({campo}={antes}); bajar topes no es esta via")
+        scope = f"limites:{campo}:{valor}"
+        approval = _approval_for(db, scope)
+        if approval is None:
+            raise SystemExit(
+                f"sin approval registrada vigente {scope} de "
+                "lider con huella de los limites actuales; "
+                "publica approval con ese scope (meta.hash y "
+                "meta.expires) y reintenta")
+        try:
+            ampliaciones = json.loads(fila["ampliaciones"] or "[]")
+            if not isinstance(ampliaciones, list):
+                ampliaciones = []
+        except ValueError:
+            ampliaciones = []
+        ampliaciones.append({
+            "campo": campo, "antes": antes, "despues": valor,
+            "approval_seq": approval["seq"], "by": lider,
+            "at": now(),
+            "activado": not bool(fila["activo"])})
+        db.execute(
+            f"UPDATE run_limites SET {campo}=?,activo=1,"
+            "origen='ampliado',ampliaciones=?,updated_at=?"
+            " WHERE id=1",
+            (valor, json.dumps(ampliaciones), now()))
+        resultado = _limites_dict(db, run)
+    out({"ok": True, "campo": campo, "antes": antes,
+         "despues": valor, "approval_seq": approval["seq"],
+         "limites": resultado})
+
+
+def cmd_artifact(db, a):
+    """Registra artefacto hash+ruta (v4). Sin --sha256 se
+    calcula del fichero si existe; con --sha256 se valida
+    forma hex64 y no se inventa el contenido."""
+    run = require_open_run(db, "artifact")
+    agent = canon_agent(db, a.agent) if a.agent else None
+    if agent:
+        _check_agent_token(db, agent,
+                           getattr(a, "agent_token", None))
+    if not a.path or len(a.path) > 4096 or \
+            any(ord(c) < 32 for c in a.path):
+        raise SystemExit("artifact --path ruta de una linea")
+    _check_sin_secretos(db, [("path", a.path, False),
+                             ("kind", a.kind or "", False)],
+                        "artifact")
+    sha = (a.sha256 or "").strip().lower()
+    size = a.bytes
+    if sha:
+        if not re.fullmatch(r"[0-9a-f]{64}", sha):
+            raise SystemExit("--sha256 debe ser hex de 64")
+    else:
+        try:
+            h = hashlib.sha256()
+            size = 0
+            with open(os.path.expanduser(a.path), "rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    h.update(chunk)
+                    size += len(chunk)
+            sha = h.hexdigest()
+        except OSError as e:
+            raise SystemExit(
+                f"artifact sin --sha256 y fichero ilegible "
+                f"{a.path}: {e}")
+    if size is not None and (isinstance(size, bool)
+                             or not isinstance(size, int)
+                             or size < 0):
+        raise SystemExit("--bytes entero >=0")
+    with write_txn(db):
+        run = require_open_run(db, "artifact")
+        if a.task:
+            task = require_task(db, a.task)
+            if task["run_id"] and task["run_id"] != run["run_id"]:
+                raise SystemExit(f"tarea {a.task} es de otro run")
+        cur = db.execute(
+            "INSERT INTO artifacts(run_id,task_id,agent,path,"
+            "sha256,bytes,kind,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (run["run_id"], a.task, agent, a.path, sha, size,
+             a.kind or "", now()))
+        art_id = cur.lastrowid
+    out({"ok": True, "artifact_id": art_id, "task": a.task,
+         "agent": agent, "path": a.path, "sha256": sha,
+         "bytes": size, "kind": a.kind or ""})
+
+
+def cmd_ready(db, a):
+    """Tareas ready derivadas (pending con deps done) usando
+    task_deps; sin estados nuevos."""
+    run = require_run(db)
+    rows = db.execute(
+        "SELECT t.* FROM tasks t WHERE t.run_id=? "
+        "AND t.status='pending' AND NOT EXISTS ("
+        " SELECT 1 FROM task_deps d JOIN tasks dep"
+        "  ON dep.id=d.depends_on"
+        " WHERE d.task_id=t.id AND dep.status<>'done')"
+        " ORDER BY t.created_at,t.id", (run["run_id"],)).fetchall()
+    # Espejo JSON legado: una dep solo en depends_on tambien
+    # bloquea (deps_done une ambas fuentes).
+    ready = [{"task": t["id"], "title": t["title"],
+              "estado_derivado": "ready"}
+             for t in rows if not deps_done(db, t)]
+    out({"ok": True, "run_id": run["run_id"], "ready": ready,
+         "count": len(ready)})
 
 
 def cmd_publish(db, a):
@@ -9860,6 +10664,22 @@ def cmd_reclaim(db, a):
                                     "pending": pending_deps})
                     continue
                 token = new_token()
+                try:
+                    # Reserva atomica en la misma txn: si el
+                    # tope llena, esta tarea queda skipped con
+                    # motivo y las demas siguen.
+                    if task["owner"]:
+                        _attempt_cerrar(db, task["id"],
+                                        task["owner"], "vencido")
+                    att = _reservar_intento(
+                        db, run_now, task["id"], by, kind="reclaim")
+                    db.execute(
+                        "UPDATE task_attempts SET claimed_at=?"
+                        " WHERE id=?", (now(), att["id"]))
+                except SystemExit as e:
+                    skipped.append({"task": task["id"],
+                                    "reason": str(e)})
+                    continue
                 released += _release_task_reservations(
                     db, task["owner"], task["id"])
                 cur = db.execute(
@@ -9872,6 +10692,9 @@ def cmd_reclaim(db, a):
                     claimed.append(task["id"])
                     tokens[task["id"]] = token
             else:
+                if task["owner"]:
+                    _attempt_cerrar(db, task["id"], task["owner"],
+                                    "vencido")
                 released += _release_task_reservations(
                     db, task["owner"], task["id"])
                 cur = db.execute(
@@ -12776,6 +13599,7 @@ def _cmd_report_uncached(db, a):
         } if cost_known else None),
         "close_history": json.loads(run.get("close_history") or "[]")
         if run else [],
+        "limites": _limites_dict(db, current_run(db)),
         "agents": agents_report,
     })
 
@@ -12807,6 +13631,8 @@ _DATA_ENUMS = [
     ("deliveries", "ack_impact",
      {"", "no-afecta", "ajusto", "bloqueado", "superado",
       "rechazado"}),
+    ("task_attempts", "kind", ATTEMPT_KINDS),
+    ("run_limites", "activo", {0, 1}),
 ]
 # Listas JSON cuyos elementos son siempre textos (769): topics=
 # [1,2] parsea como lista pero rompe suscripciones/fanout.
@@ -12827,6 +13653,12 @@ _DATA_TS = [
     ("deliveries", "ack_at"), ("reservations", "created_at"),
     ("reservations", "expires_at"), ("usage", "ts"),
     ("verdicts", "ts"),
+    ("task_attempts", "reserved_at"),
+    ("task_attempts", "claimed_at"),
+    ("task_attempts", "deadline_at"),
+    ("task_attempts", "ended_at"),
+    ("artifacts", "created_at"),
+    ("run_limites", "created_at"), ("run_limites", "updated_at"),
 ]
 _DATA_JSON = [
     ("agents", "topics", list), ("agents", "files", list),
@@ -12834,6 +13666,7 @@ _DATA_JSON = [
     ("tasks", "meta", dict), ("events", "topics", list),
     ("events", "files", list), ("events", "meta", dict),
     ("run", "modes_visited", list), ("run", "close_history", list),
+    ("run_limites", "ampliaciones", list),
 ]
 _DATA_NONNEG = [
     ("tasks", "input_tokens"), ("tasks", "output_tokens"),
@@ -12844,6 +13677,16 @@ _DATA_NONNEG = [
     ("run", "reconciled_seq"), ("agents", "last_seen_seq"),
     ("agents", "backfill_from_seq"), ("agent_seen", "last_seen_seq"),
     ("agent_topics", "since_seq"), ("agent_files", "since_seq"),
+    ("task_attempts", "ronda"), ("task_attempts", "bytes_arranque"),
+    ("artifacts", "bytes"),
+    ("run_limites", "max_agentes_intento"),
+    ("run_limites", "max_concurrencia"),
+    ("run_limites", "max_rondas"),
+    ("run_limites", "max_minutos_pared_agente"),
+    ("run_limites", "max_minutos_pared_run"),
+    ("run_limites", "max_bytes_arranque_agente"),
+    ("run_limites", "max_bytes_arranque_total"),
+    ("run_limites", "ronda_actual"),
 ]
 
 
@@ -12993,7 +13836,8 @@ def _data_problems(db):
         if n > 1:
             add(f"run-id:run:{n} filas")
     for t, pk in (("events", "seq"), ("deliveries", "id"),
-                  ("usage", "id"), ("verdicts", "id")):
+                  ("usage", "id"), ("verdicts", "id"),
+                  ("task_attempts", "id"), ("artifacts", "id")):
         if pk in cols.get(t, set()):
             n = count(f"SELECT COUNT(*) FROM {t} WHERE {pk}<=0")
             if n:
@@ -13217,6 +14061,13 @@ def _cleanup_tmp(tmp):
             os.unlink(tmp + suffix)
     with contextlib.suppress(OSError):
         os.unlink(_marker_path(tmp))
+    # Backup previo de migracion del propio tmp (restore de una
+    # copia vieja): es temporal como el tmp, no un respaldo del
+    # operador junto a su pizarra.
+    import glob as _glob
+    for _bak in _glob.glob(tmp + ".bak-v*"):
+        with contextlib.suppress(OSError):
+            os.unlink(_bak)
 
 
 def _backup_to(db, dest, force=False):
@@ -13767,6 +14618,7 @@ def _build_parser_uncached():
     s.add_argument("--agent", default=None)
     s.add_argument("--reason", default="")
     s.add_argument("--agent-token", default=None)
+    s.add_argument("--limites", default=None)
     s.set_defaults(fn=cmd_init)
 
     s = sub.add_parser("close")
@@ -13830,7 +14682,41 @@ def _build_parser_uncached():
     s.add_argument("--by", default=None)
     s.add_argument("--by-token", default=None)
     s.add_argument("--recover-lease", action="store_true")
+    s.add_argument("--reserva-token", default=None)
+    s.add_argument("--bytes-arranque", type=int, default=0)
+    s.add_argument("--ronda", type=int, default=None)
+    s.add_argument("--follow-up", action="store_true")
     s.set_defaults(fn=cmd_claim)
+
+    s = sub.add_parser("limites"); s.set_defaults(fn=cmd_limites)
+
+    s = sub.add_parser("reserva-intento")
+    s.add_argument("agent"); s.add_argument("--task", default=None)
+    s.add_argument("--bytes-arranque", type=int, default=0)
+    s.add_argument("--ronda", type=int, default=None)
+    s.add_argument("--follow-up", action="store_true")
+    s.add_argument("--by", default=None)
+    s.add_argument("--by-token", default=None)
+    s.add_argument("--agent-token", default=None)
+    s.set_defaults(fn=cmd_reserva_intento)
+
+    s = sub.add_parser("limites-ampliar")
+    s.add_argument("campo"); s.add_argument("valor", type=int)
+    s.add_argument("--by", required=True)
+    s.add_argument("--by-token", default=None)
+    s.set_defaults(fn=cmd_limites_ampliar)
+
+    s = sub.add_parser("artifact")
+    s.add_argument("--path", required=True)
+    s.add_argument("--task", default=None)
+    s.add_argument("--agent", default=None)
+    s.add_argument("--sha256", default=None)
+    s.add_argument("--bytes", type=int, default=None)
+    s.add_argument("--kind", default="")
+    s.add_argument("--agent-token", default=None)
+    s.set_defaults(fn=cmd_artifact)
+
+    s = sub.add_parser("ready"); s.set_defaults(fn=cmd_ready)
 
     s = sub.add_parser("task-status"); s.add_argument("task"); s.add_argument("status")
     s.add_argument("--evidence", default=""); s.add_argument("--result", default="")

@@ -1894,10 +1894,15 @@ class Ronda3BoardTest(H):
             for idx in ("idx_events_location", "idx_usage_run",
                         "idx_events_finding_locnull",
                         "idx_usage_idempotency", "idx_events_run_seq",
-                        "idx_events_supersedes"):
+                        "idx_events_supersedes",
+                        "idx_usage_run_agent", "idx_usage_task",
+                        "idx_tasks_ready", "idx_tasks_lease"):
                 con.execute(f"DROP INDEX IF EXISTS {idx}")
             for tabla, col in drops:
                 con.execute(f"ALTER TABLE {tabla} DROP COLUMN {col}")
+            for _t in ("task_deps", "task_attempts", "artifacts",
+            "run_limites"):
+                con.execute(f"DROP TABLE IF EXISTS {_t}")
             con.execute("PRAGMA user_version=2")
             con.commit(); con.close()
 
@@ -1915,7 +1920,7 @@ class Ronda3BoardTest(H):
         self.assertIn("arreglar/estandar", run["modes_visited"])
         con = sqlite3.connect(legado)
         self.assertEqual(
-            con.execute("PRAGMA user_version").fetchone()[0], 3)
+            con.execute("PRAGMA user_version").fetchone()[0], 4)
         # La migracion recrea los indices post-uv2 que el fixture
         # degrado (locnull c06, idempotency c04) y la columna nueva.
         indices = {r[0] for r in con.execute(
@@ -2520,10 +2525,15 @@ class Ronda4BoardTest(H):
         for idx in ("idx_events_location", "idx_usage_run",
                     "idx_events_finding_locnull",
                     "idx_usage_idempotency", "idx_events_run_seq",
-                    "idx_events_supersedes"):
+                    "idx_events_supersedes",
+                    "idx_usage_run_agent", "idx_usage_task",
+                    "idx_tasks_ready", "idx_tasks_lease"):
             con.execute(f"DROP INDEX IF EXISTS {idx}")
         for tabla, col in drops:
             con.execute(f"ALTER TABLE {tabla} DROP COLUMN {col}")
+        for _t in ("task_deps", "task_attempts", "artifacts",
+                   "run_limites"):
+            con.execute(f"DROP TABLE IF EXISTS {_t}")
         con.execute("PRAGMA user_version=2")
         con.commit(); con.close()
 
@@ -3185,10 +3195,15 @@ class Ronda5BoardTest(H):
         for idx in ("idx_events_location", "idx_usage_run",
                     "idx_events_finding_locnull",
                     "idx_usage_idempotency", "idx_events_run_seq",
-                    "idx_events_supersedes"):
+                    "idx_events_supersedes",
+                    "idx_usage_run_agent", "idx_usage_task",
+                    "idx_tasks_ready", "idx_tasks_lease"):
             con.execute(f"DROP INDEX IF EXISTS {idx}")
         for tabla, col in drops:
             con.execute(f"ALTER TABLE {tabla} DROP COLUMN {col}")
+        for _t in ("task_deps", "task_attempts", "artifacts",
+                   "run_limites"):
+            con.execute(f"DROP TABLE IF EXISTS {_t}")
         con.execute("PRAGMA user_version=2")
         con.commit(); con.close()
 
@@ -3507,7 +3522,9 @@ class Ronda6BoardTest(H):
         for idx in ("idx_events_location", "idx_usage_run",
                     "idx_events_finding_locnull",
                     "idx_usage_idempotency", "idx_events_run_seq",
-                    "idx_events_supersedes"):
+                    "idx_events_supersedes",
+                    "idx_usage_run_agent", "idx_usage_task",
+                    "idx_tasks_ready", "idx_tasks_lease"):
             con.execute(f"DROP INDEX IF EXISTS {idx}")
         for tabla, col in (("run", "close_history"),
                            ("run", "modes_visited"),
@@ -3520,6 +3537,9 @@ class Ronda6BoardTest(H):
                            ("agent_topics", "since_seq"),
                            ("agent_files", "since_seq")):
             con.execute(f"ALTER TABLE {tabla} DROP COLUMN {col}")
+        for _t in ("task_deps", "task_attempts", "artifacts",
+                   "run_limites"):
+            con.execute(f"DROP TABLE IF EXISTS {_t}")
         con.execute("PRAGMA user_version=2")
         con.commit(); con.close()
         self.ok("snapshot", "--json")  # migra

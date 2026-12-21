@@ -14,21 +14,18 @@ que aparezcan al explorar, nunca un numero fijo ni una plantilla.
 Reportar al usuario cuantos agentes van en cada fase y por que, despues
 de explorar, no antes.
 
-Herramienta: `scripts/board.py` (SQLite, solo biblioteca estandar).
-`<skill>` = carpeta de esta skill; pizarra por trabajo en una carpeta de
-trabajo elegida (`<trabajo>/board.db`), memoria de proyecto en
-`<trabajo>/memoria/<proyecto>.md` o donde el proyecto ya la guarde.
-`B` = `python3 <skill>/scripts/board.py --db <trabajo>/board.db`.
-Al crearla: `B init --objective ... --mode <modo> --level <nivel>`; al
-cerrar: `B close --outcome success|failed|dissolved|abandoned --reason ...`
-con errores antes/despues si se contaron. Cierre success exige en
-codigo: ningun important/critical sin ack y coste registrado
-(`close --input-tokens N --output-tokens N` lo captura en el propio
-cierre, o `cost` durante el trabajo: `cost` registra un **incremento**
-con `--idempotency-key` (reintento seguro, no cuenta dos veces; sin
-clave, duplicado exacto en 120 s tampoco cuenta salvo `--force`),
-mientras `close --input-tokens` declara el **total** del run) o
-desconocido explicito con `--cost-unknown-reason '<motivo>'`. Sin
+Herramienta: `scripts/board.py` (SQLite, stdlib). `<skill>` = carpeta
+de esta skill; `B` = `python3 <skill>/scripts/board.py --db
+<trabajo>/board.db`; memoria en `<trabajo>/memoria/<proyecto>.md` o
+donde el proyecto la guarde. Crear: `B init --objective ... --mode
+<modo> --level <nivel>`; cerrar: `B close --outcome
+success|failed|dissolved|abandoned --reason ...` (errores
+antes/despues si se contaron). Success exige en codigo: ningun
+important/critical sin ack y coste registrado (`cost` = **incremento**
+con `--idempotency-key`, reintento seguro; sin clave, duplicado
+exacto en 120 s tampoco cuenta salvo `--force`; `close
+--input-tokens N --output-tokens N` declara el **total**) o
+desconocido explicito (`--cost-unknown-reason '<motivo>'`). Sin
 registro no hay metrica.
 **Identidad: token por agente (residual mismo uid)**: el nombre es
 una etiqueta, no una credencial; la credencial es el token que
@@ -44,17 +41,15 @@ estructurada, nunca prosa (`detail/pizarra.md`). Siempre: `sin_tareas_abiertas` 
 puertas por artefacto pendiente (lista en `detail/pizarra.md`)
 bloquean success en cualquier modo; `integracion_profunda` tambien
 en arreglar/crear/refactorizar profundo con done solapadas.
-**Informe final en la pizarra, no en el mensaje del agente**: el
-cierre success exige ademas `--report-resultado '<hecho>'
---report-evidencia '<tests/CI/enlaces>' --report-pendiente '<falta o
-ninguno>' --agent <coordinador>`; la pizarra lo guarda como evento
-`final-report` (solo lider/coordinador, vigente y no rechazado;
-uno ajeno/rechazado/temprano no cuenta) y lo expone en `B report`
-(`final_report`). Auditar sin findings no cierra vacuo: exige
-cobertura con `close ... --report-coverage '<zonas>'` (con el
-informe) o `meta.coverage` (check `cobertura_o_findings`). Coste cero no es coste conocido: tokens/usd >0 o motivo
-desconocido, nunca ambos. El agente no conoce sus tokens y no
-los inventa: cierra con `task-status done --cost-unknown-reason
+**Informe final en la pizarra, no en el mensaje**: success exige
+`--report-resultado '<hecho>' --report-evidencia '<tests/CI/enlaces>'
+--report-pendiente '<falta o ninguno>' --agent <coordinador>`
+(evento `final-report`: solo lider/coordinador, vigente, no
+rechazado; en `B report`). Auditar sin findings no cierra vacuo:
+`close ... --report-coverage '<zonas>'` o `meta.coverage` (check
+`cobertura_o_findings`). Coste cero no es conocido: tokens/usd >0 o
+motivo desconocido, nunca ambos. El agente no inventa sus tokens:
+cierra con `task-status done --cost-unknown-reason
 'runtime no entrega usage'` y el coordinador ingiere el usage
 real con `ENJAMBRE_BY_TOKEN=<token-lider> enjambre.py --db <db>
 --by <lider> ingest-usage uso.jsonl` (idempotente por session;
@@ -77,14 +72,29 @@ sola vez en esa salida); sin token avisa y sale en
 `next-actions` (`agente-sin-token`). Liveness: publish/ack
 renuevan heartbeat/lease; agente nuevo no hereda important ya
 ack-eados.
-Tras `close` no se muta la pizarra: run nuevo solo con
-`init --force-new` explicito; re-cierre solo `close --force
+Tras `close` no se muta: run nuevo sobre activo solo con
+`init --force-new --agent <lider> --reason '<motivo>'` +
+`ENJAMBRE_AGENT_TOKEN` del lider en el entorno si hay tokens
+(reactiva a todo `done`, `agents_reactivated`; `planned` sigue:
+re-marcar con `agent-status` quien deba seguir retirado);
+re-cierre solo `close --force
 --reason '<motivo>' --agent <lider>`, con historial y sin
 duplicar coste; `close` no-success con trabajo vivo tambien exige
 `--agent <lider>` + `--reason`. Sin informe ni cierre, el
 trabajo NO esta terminado: se reanuda o se relanza solo el
 cierre, nunca se da por bueno. El brief y `enjambre.py verify`
-ya lo fuerzan en codigo.
+ya lo fuerzan en codigo. `close` deja
+`<db>.bak-auto-close-<ts>-<hex>` (launch: `bak-auto-launch`;
+rotacion 3 ultimos `.bak-auto-*`), linea en `runs.jsonl` junto a
+la db y roster reconciliado a `done` (`agents_reconciled_done`).
+Frontera OS (bubblewrap): `enjambre.py exec --raiz "$PWD"
+[--escribible <dir>]... [--lectura <dir>]... [--red]
+[--env K=V]... [--heredar-env <nombre>]...
+[--permitir-red-sin-aislar] -- <comando>` (escribible dentro de
+`--raiz` o se rechaza; defecto `lab/`+`informe/`; residual:
+socket en la zona declarada alcanzable, `.git` legible;
+`detail/brief.md`). `presupuesto_bytes` explicito es puerta en
+validate/launch; el defecto 81920 solo avisa.
 
 ## Enrutado: funcion de decision modo + nivel
 
@@ -122,13 +132,12 @@ orden de precedencia (gana la primera que aplica al entregable):
 | publicar, desplegar, release, caido | desplegar | estado del pipeline/entorno |
 | explotar, pentest, bypass, CTF, buscar fallos, CVE | seguridad | alcance y autorizacion escritos |
 | entrenar, dataset, precision, deriva | datos/ML | baseline trivial y split honesto |
-| codigo de invitacion, referidos, placements, canjes, publicar en directorios/foros de terceros | campana | ¿entregable = placement + medicion, o solo decision/asset? terminos del programa y blacklist ya escritos |
+| invitacion, referidos, placements, canjes, publicar en terceros | campana | ¿placement + medicion, o solo decision/asset? terminos/blacklist escritos |
 
 Sondas baratas: minutos, no fases — `git status/log`, `rg` acotado,
-mapa de repo, correr el test que ya existe, leer el archivo que la
-senal nombra, una busqueda de fuente primaria. Se para en cuanto una
-sonda discrimina; si dos sondas no discriminan, no seguir sondeando:
-aplicar el default y que la primera fase del modo discrimine.
+mapa de repo, test que ya existe, archivo que la senal nombra,
+busqueda de fuente primaria. Se para en cuanto una discrimina; si
+dos no, aplicar el default y que la primera fase discrimine.
 
 **Default fail-safe ante ambiguedad: nivel estandar, nunca expres.**
 Expres exige las cuatro a la vez: reversible, radio pequeno, causa o
@@ -147,41 +156,32 @@ Escala de proceso por nivel (el modo dice el tipo, el nivel el cuanto):
   leer, verificador independiente obligatorio, puerta de evidencia,
   aprobacion humana solo en irreversible/externo, retest o seguimiento.
 
-El modo es **hipotesis revisable**, no contrato. Disparadores de
-reclasificacion (al verlos, cambiar heredando lo hecho, sin rehacer
-artefactos): el bug exige decision de diseno -> crear; la feature
-resulta mecanica -> arreglar/expres; la auditoria encuentra dano en
-curso -> incidente; optimizar revela bug de correccion -> arreglar;
-investigar concluye "hay que construirlo" -> crear; refactorizar
-descubre que la conducta actual es un bug -> arreglar ese frente;
-investigar canales concluye "a publicar" -> campana; campana necesita
-un asset nuevo -> crear como subfrente sin cambiar el modo principal;
-warning en campana no reclasifica: para ese canal (parada dura);
-cualquier modo resulta pequeno -> solo y directo. Pegajoso: una vez
-escalado no oscilar hasta que una verificacion pase.
+El modo es **hipotesis revisable**: al ver un disparador, cambiar
+heredando lo hecho. Bug que exige diseno -> crear; feature mecanica
+-> arreglar/expres; dano en curso -> incidente; optimizar revela bug
+-> arreglar; investigar concluye "hay que construirlo" -> crear;
+refactorizar descubre bug -> arreglar ese frente; canales -> campana;
+campana necesita asset -> crear como subfrente; warning en campana:
+parada dura de ese canal; modo pequeno -> solo. Pegajoso: escalado,
+no oscilar hasta que una verificacion pase.
 
-**Registrar el mal-enrutado, siempre**: con pizarra,
-`B publish lider mode-change "<de> -> <a>: <evidencia>" --severity
-important --meta '{"from":"<de>","to":"<a>/<nivel>","reason":"..."}'`
-(el run refleja el modo vigente); sin pizarra, una linea en el informe
-final y, si la leccion es reutilizable, en memoria de proyecto. La
-metrica modo inicial vs final alimenta el triaje: un disparador que se
-repite se convierte en senal de la tabla.
+**Registrar el mal-enrutado, siempre**: con pizarra, `B publish
+lider mode-change "<de> -> <a>: <evidencia>" --severity important
+--meta '{"from":"<de>","to":"<a>/<nivel>","reason":"..."}'`;
+sin pizarra, linea en el informe final (+ memoria si es reutilizable).
+La metrica inicial vs final alimenta el triaje.
 
 ## Nucleo comun (solo lo que el modo necesite)
 
-- **Pizarra de hechos** si hay >=2 frentes: publicacion instantanea al
-  descubrir, suscripciones precisas por namespace/archivo, ack solo de
-  important/critical, supersedes/reject, reservas de zona, contratos
-  como decisiones verificadas, puerta de evidencia, watcher del lider.
-  Sin frentes independientes no hay pizarra: coordinar lo secuencial resta.
-- **Memoria de proyecto** en tres capas: indice corto siempre cargado,
-  memoria larga buscable en Markdown (decisiones con motivo y opciones
-  rechazadas, lecciones, callejones), y estado recomputado del repo
-  (mapa, versiones) generado por trabajo, nunca guardado como verdad.
-  Prueba de admision: si se puede recuperar mirando el repo, no se guarda.
-  Entradas con fecha, estado vigente/sustituida y evidencia; reconciliar
-  al escribir, nunca append-only.
+- **Pizarra de hechos** si hay >=2 frentes: publicar al descubrir,
+  suscripciones por namespace/archivo, ack solo important/critical,
+  supersedes/reject, reservas, contratos verificados, puerta de
+  evidencia, watcher. Sin frentes independientes no hay pizarra.
+- **Memoria de proyecto**: indice corto cargado, larga buscable en
+  Markdown (decisiones/motivo/rechazadas, lecciones) y estado
+  recomputado del repo, nunca guardado como verdad. Si se recupera
+  mirando el repo, no se guarda. Fecha, vigente/sustituida, evidencia;
+  reconciliar al escribir, nunca append-only.
 - **Verificacion automatica antes que revision IA**: compilar/tipos ->
   lint -> tests dirigidos -> tests de contrato -> screenshot si hay UI ->
   CI completo -> solo entonces revision IA por riesgo. Evidencia exacta
@@ -190,18 +190,17 @@ repite se convierte en senal de la tabla.
   casos borde, clasificacion de CI, triaje, revision visual, segunda
   opinion de diff. Sale bien a la primera con autoauditoria en el prompt
   o no se delega; si >30% hay que rehacerlo, dejar de delegar eso.
-- **Metricas de coste por exito**: tiempo de pared y tiempo-agente
-  sumado, tokens Muse vs Gemini, errores cazados antes/despues,
-  ruido de coordinacion. Si en un modo el equipo no multiplica segun
-  los datos, ese modo pasa a solo por defecto. Presupuesto de proceso:
-  si coordinar supera ~15-20% del coste sin cazar errores, disolver.
+- **Metricas de coste por exito**: pared y tiempo-agente, tokens
+  Muse vs Gemini, errores antes/despues, ruido de coordinacion.
+  Si el equipo no multiplica segun los datos, ese modo pasa a solo;
+  coordinar >~15-20% sin cazar errores: disolver.
 
 ## Carga progresiva: lee solo tu modo
 
 Este fichero es el **nucleo**: enrutado, nucleo comun y reglas duras.
 El protocolo completo no se ha recortado, vive en `detail/`; cargarlo
-entero en cada tarea quemaba ~58 KB (~14,8k tokens) aunque el modo
-usara una fraccion. Tras clasificar modo+nivel (arriba), lee **entero
+entero en cada tarea quemaba decenas de KB (tokens ~bytes/4)
+aunque el modo usara una fraccion. Tras clasificar modo+nivel (arriba), lee **entero
 solo** el detail de tu modo antes de trabajar; no leas los demas modos
 salvo reclasificacion (entonces lee el nuevo y hereda lo hecho):
 
@@ -218,13 +217,11 @@ salvo reclasificacion (entonces lee el nuevo y hereda lo hecho):
 | datos/ML | `detail/modo-datos.md` |
 | campana | `detail/modo-campana.md` |
 
-Details comunes, solo cuando apliquen: delegar o montar equipo
-(>=2 frentes) -> `detail/brief.md` (plantilla, perfil/skills,
-ambiguedad, busqueda negativa) y `detail/pizarra.md` (comandos y
-puerta de integracion); verificar o revisar -> `detail/verificacion.md`;
-delegar en Gemini -> `detail/gemini.md`. Expres de un agente no carga
-brief ni pizarra. Si un detail contradice este nucleo, manda el detail
-del modo para su procedimiento y el nucleo para enrutado/reglas.
+Details comunes si aplican: equipo (>=2 frentes) -> `detail/brief.md`
+y `detail/pizarra.md`; verificar -> `detail/verificacion.md`; Gemini
+-> `detail/gemini.md`. Expres solo no carga brief ni pizarra. Si un
+detail contradice el nucleo, manda el detail en procedimiento y el
+nucleo en enrutado/reglas.
 
 ## Reglas duras
 

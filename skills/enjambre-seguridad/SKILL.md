@@ -31,7 +31,12 @@ con `--report-resultado/--report-evidencia/--report-pendiente` y coste
 durante el trabajo registra un incremento con `--idempotency-key`,
 reintento seguro —sin clave, duplicado exacto en 120 s tampoco cuenta
 salvo `--force`—). Sin informe no hay success: `--agent <coordinador>`; `final-report` solo líder vigente no rechazado (`B report`); ack puerta cierre. Auditar sin findings: `close --report-coverage '<zonas>'` con el informe (o `meta.coverage`; check `cobertura_o_findings`), no cierra vacuo. Sin responder: leer pizarra; sin informe/cierre=NO terminado.
-Tras close no se muta; run nuevo solo `init --force-new`; re-cierre
+Tras close no se muta; run nuevo sobre activo solo
+`init --force-new --agent <lider> --reason '<motivo>'` con
+`ENJAMBRE_AGENT_TOKEN` del líder en el entorno si hay tokens
+(reactiva a todo agente `done`, `agents_reactivated`; `planned`
+sigue `planned`: re-marcar con `agent-status` quien deba seguir
+retirado); re-cierre
 solo `close --force --reason '<motivo>' --agent <lider>` y close
 no-success con trabajo vivo exige `--agent <lider>` + `--reason`.
 Coste por tarea: `task-status done --cost-unknown-reason '<motivo>'`
@@ -154,9 +159,10 @@ Severidad por impacto demostrado con prerrequisitos reales.
 | `context [--delta] [--namespace]` | paquete mínimo por referencias |
 | `reserve` / `release [--task] [--by <lider>]` (`ENJAMBRE_LEASE_TOKEN` en entorno) | dueño único; liberar tarea viva exige lease vigente o líder (fencing) |
 | `heartbeat` (`ENJAMBRE_LEASE_TOKEN` en entorno) / `reclaim [--by] [--task <id>]` / `next-actions` | alquiler; heartbeat sin token con tarea viva = `ok:false`, no renueva; caídos (todas, o solo `--task`) |
-| `snapshot [--findings\|--security\|…]` / `watch` / `report` / `cost --idempotency-key` | estado y métricas |
-| `backup <ruta> [--force]` / `restore <ruta> --yes` / `integrity` | copia validada, restauración validada antes de tocar destino, chequeo (sale 1 si corrupta) |
-| `serve --socket` / `--socket` / `batch` | muchos agentes |
+| `snapshot [--findings\|--security\|…]` / `watch` / `report` / `cost --idempotency-key` | estado y métricas; `watch` tras reemplazo emite `board-replaced` y reemite desde seq 0 |
+| `backup <ruta> [--force]` / `restore <ruta> --yes` / `integrity` | copia validada, restauración validada antes de tocar destino (aprieta a 0600), chequeo (sale 1 si corrupta); `close` deja `<db>.bak-auto-close-<ts>-<hex>` y `launch` `<db>.bak-auto-launch-<ts>-<hex>` (rotación 3), `close` añade línea a `runs.jsonl` junto a la db y reconcilia roster a `done` (`agents_reconciled_done`) |
+| `serve --socket` / `--socket` / `batch` | muchos agentes; socket muerto se borra a mano (indistinguible de bind sin listen) |
+| `remember '<texto>' [--by <agente>] [--path <ruta>]` | lección a memoria del proyecto |
 | `scripts/board_mcp.py` | MCP stdio, paridad casi completa |
 
 Hechos, no pensamientos; severidad disciplinada (critical interrumpe,
@@ -202,8 +208,9 @@ seguridad, agente sin perfil se rechaza salvo `sin_perfil_motivo`
 registrado, y sin `permisos` declarados recibe solo-lectura por
 defecto (`write: []`, `exec: no`, `red: false`) con aviso: declarar
 `permisos` es la vía para escribir. Esquema completo del plan
-(`objective/agents/tasks`, `coordinator`, `presupuesto_bytes`,
-campos de tarea) en `detail/brief.md` del repo. `launch` persiste
+(`objective/agents/tasks`, `coordinator`, `presupuesto_bytes`
+—explícito es puerta, el defecto 81920 solo avisa—, campos de
+tarea) en `detail/brief.md` del repo. `launch` persiste
 perfil/permisos y publica registro con hashes; el brief inyecta perfil,
 skills, método, restricciones y permisos. Límite honesto: validate no
 impide escritura de un agente con shell y mismo uid; eso exige frontera
@@ -214,7 +221,14 @@ raiz_permitida=...)`: lectura acotada —solo `/usr`, `/etc`
 declarado y la zona en solo-lectura; el home no existe dentro—,
 solo esos directorios escribibles, entorno limpio; sin red, y si
 `--unshare-net` no funciona falla cerrado salvo
-`--permitir-red-sin-aislar` declarado con aviso) es esa frontera para
+`--permitir-red-sin-aislar` declarado con aviso). Opciones de
+`exec` (antes del `--`; relativas contra `--raiz`):
+`--escribible <dir>` repetible (defecto: crea `lab/` e `informe/`;
+debe caer dentro de `--raiz`, fuera se rechaza), `--lectura <dir>`
+repetible (extra en solo-lectura), `--red`, `--env K=V` y
+`--heredar-env <nombre>` repetibles (entorno limpio; secreto no se
+hereda). Residuales: socket dentro de la zona declarada
+alcanzable y la zona legible incluye su `.git`. Es esa frontera para
 procesos lanzados envueltos; sin bwrap se declara, no se simula. Una skill en la biblioteca no mejora a nadie si
 su brief no se la mete.
 

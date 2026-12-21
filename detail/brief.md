@@ -85,19 +85,24 @@ entorno limpio, `--new-session` y
 `--die-with-parent`, sin red: si `--unshare-net` no funciona en
 esa maquina falla cerrado, salvo `--permitir-red-sin-aislar`
 declarado con aviso; nunca se simula un aislamiento que no
-existe). El brief lo anuncia a
+existe). Opciones de `exec` (antes del `--`; relativas contra
+`--raiz`): `--escribible <dir>` repetible (defecto: crea `lab/` e
+`informe/`; debe caer dentro de `--raiz`, fuera/raiz entera/symlink
+se rechaza), `--lectura <dir>` repetible (extra en solo-lectura; la
+raiz ya va), `--red`, `--env K=V` y `--heredar-env <nombre>`
+repetibles (entorno limpio con allowlist; secreto no se hereda).
+Residuales: socket dentro de la zona/lectura declarada alcanzable
+y la zona legible incluye su `.git`. El brief lo anuncia a
 agentes `solo-lectura`/`lab` cuando `bwrap` existe. Sin bubblewrap,
 `comando_solo_lectura` falla claro: se declara, no se simula. Y solo
 protege los procesos lanzados envueltos asi; un agente con shell sin
 envolver sigue pudiendo escribir. Una skill en la
 biblioteca no mejora a un agente si su brief no se la mete.
 
-Protocolo de ambiguedad, preguntar vs asumir. **Preguntar** (una
-pregunta, con opciones y recomendacion) si la respuesta cambia el
-entregable y es preferencia del usuario, o si el paso es irreversible,
-toca produccion/datos/seguridad/dinero, o cuesta deshacer mas que
-preguntar. **Asumir y seguir** si es reversible, hay convencion del
-repo que lo decide, o el coste de equivocarse es un reintento barato.
+Ambiguedad: **preguntar** (una pregunta, opciones y recomendacion)
+si cambia el entregable y es preferencia, o es irreversible /
+produccion / datos / seguridad / dinero. **Asumir y seguir** si es
+reversible, hay convencion del repo o el error cuesta un reintento.
 Nunca asumir: credenciales, permisos, alcance de seguridad, datos
 personales, ni que algo es publico (ver privacidad). Todo supuesto se
 registra en el brief y, con pizarra, como `decision` con el supuesto,
@@ -167,4 +172,7 @@ Exigencias por modo en `validate`: crear pide tarea `kind: phase0`
 (O_EXCL) durante todo el lanzamiento y nunca sobrescribe briefs ni
 db existentes: si un launch muere con `kill -9` y deja el lock
 huerfano, hay que borrarlo a mano tras comprobar que no hay otro
-launch vivo.
+launch vivo. `launch` deja backup automatico
+  `<db>.bak-auto-launch-<ts>-<hex>` (rotacion: 3 ultimos
+  `.bak-auto-*` de esa db; fallo declarado en `backup_error`, no
+  deshace el launch).

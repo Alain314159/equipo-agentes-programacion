@@ -85,6 +85,10 @@ hagan falta según los frentes reales, nunca un número fijo.
   `board.py` (summary/detail/evidence/meta con secreto se rechazan
   sin imprimir el valor). La carpeta `scripts/` viaja junta; un
   script suelto sin su hermano `_escaner.py` no es un modo soportado.
+  Residuales: mnemonic sin wordlist BIP39 embebida (forma + paradas;
+  una lista de vocabulario de 12 palabras minúsculas sin paradas
+  puede bloquear) y TOTP base32 pelado exige dígito y ≥8 caracteres
+  distintos (sin dígitos y sin etiqueta puede pasar).
 - `scripts/gemini_worker.py`, `scripts/pr_review.py` — segunda mirada
   con modelos externos gratuitos. Opcionales: necesitan claves/conector
   propios y solo deben ver código público (ver privacidad en
@@ -104,27 +108,39 @@ hagan falta según los frentes reales, nunca un número fijo.
 
 ## Uso rápido (máquina limpia)
 
-Requisitos: **Python 3.10 o superior, git y bash**. Sin dependencias
+Requisitos: **Python 3.10–3.13** (la matriz probada en CI; 3.14+ sin
+probar), **git y bash**. Sin dependencias
 que instalar: se usa desde el repo, tal cual (no hay paquete que
 instalar; ver Estado). Los bloques de abajo son `bash` de verdad —el
 patrón `B="python3 scripts/board.py ..."` seguido de `$B ...` se apoya
 en el word-splitting de bash/sh y en zsh (shell por defecto en macOS)
 falla—, así que ejecútalos con bash aunque tu shell interactiva sea
 otra. Los ejemplos crean `work/` en la raíz: es desechable y está en
-`.gitignore`, no se commitea. Comprobación rápida antes de la suite
-entera: `python3 -m unittest discover -s tests -p 'test_auditoria_docs.py'`
-(el smoke que ejecuta estos bloques tal cual).
+`.gitignore`, no se commitea. La suite entera no es una comprobación rápida: ~800 tests y
+varios minutos (en la integración R3, ~467 s en la máquina de
+trabajo; solo el smoke de docs tardó ~224 s en la re-auditoría R4).
+Comprobación rápida antes de la suite entera:
+`python3 -m unittest discover -s tests -p 'test_auditoria_docs.py'`
+(el smoke que ejecuta estos bloques tal cual). Opciones de
+`ci_local.py`: `--lint-only` (solo ruff), `--tests-only` (solo
+suite, con timings), `--no-install` (no instalar ruff si falta:
+falla el lint), `--shard i/n` y `--list-shard i/n` (reparto de la
+suite por archivo, como CI), `--python-version X.Y` y
+`--docs-python X.Y` (el smoke de docs corre solo en esa pata de la
+matriz). Ruff va fijado (`ruff==0.17.8` en `ci_local.py`, sin hashes
+y fuera de Dependabot —que solo cubre `github-actions`—: se
+actualiza a mano subiendo la versión fijada).
 
 ```bash
-git clone <url-de-este-repo> enjambre
+git clone https://github.com/Alain314159/equipo-agentes-programacion.git enjambre
 cd enjambre
 python3 ci_local.py   # lint + suite igual que CI (ruff fijado en venv local si falta)
 ```
 
 El bloque siguiente es ejecutable tal cual desde la raíz del repo y
 termina en `close --outcome success` (exit 0). Fíjate en lo que la
-pizarra exige a quien usa la CLI (integridad de proceso, no
-autenticación: ver identidad arriba): el `lease_token` que devuelve
+pizarra exige a quien usa la CLI (token por agente e integridad de proceso,
+ver identidad arriba): el `lease_token` que devuelve
 `claim` para cerrar cada tarea, un `test-result` verificado ligado a
 la tarea antes de su `done`, el `ack` de cada aviso importante, el
 coste registrado (o `--cost-unknown-reason` en el cierre) y el
@@ -232,7 +248,27 @@ pizarra). Y en la tabla de comandos: `ack-all` sin
 `--include-important` solo confirma info; liberar reservas de una
 tarea viva (`release`) exige `ENJAMBRE_LEASE_TOKEN` vigente o `--by`
 líder; `heartbeat` sin `--token` de claim con tarea viva devuelve
-`ok:false` sin renovar nada.
+`ok:false` sin renovar nada. Run nuevo sobre uno activo:
+`init --force-new --agent <lider> --reason '<motivo>'` con
+`ENJAMBRE_AGENT_TOKEN` del líder en el entorno si la pizarra tiene
+tokens (líder `planned` no vale; sobre run cerrado no se exige esa
+firma) y **reactiva a todo agente `done`** del roster
+(`agents_reactivated`; `planned` sigue `planned`): quien deba
+seguir retirado se re-marca con
+`agent-status <nombre> planned|active|done [--by <lider>]` (token
+propio, o `--by` líder con `ENJAMBRE_BY_TOKEN`; `done` con tareas
+vivas avisa). Zona: `reserve <agente> --files <rutas> [--task <id>]
+[--ttl-min N]`; memoria: `remember '<texto>' [--by <agente>]
+[--path <ruta>]`. Efectos secundarios de cierre/lanzamiento:
+`close` deja backup automático
+`<db>.bak-auto-close-<ts>-<hex>` y `launch`
+`<db>.bak-auto-launch-<ts>-<hex>` (rotación: se conservan los 3
+últimos `.bak-auto-*` de esa db), `close` añade una línea por
+cierre (re-cierre incluido) a `runs.jsonl` junto a la db y
+reconcilia el roster a `done` (`agents_reconciled_done`; con tareas
+vivas quedan `active`, `agents_still_active`); si el backup o el
+registro fallan se declaran (`backup_error`/`longitudinal_error`)
+sin deshacer el cierre.
 
 Auditoría sobre la pizarra (bruto → canónico → veredicto → prioridad →
 retest, detalle en `detail/modo-auditar.md`). Auditor y verificador se registran
@@ -419,7 +455,17 @@ solo-lectura y los escribibles declarados por allowlist de raíz;
 el home no existe dentro), entorno limpio y `--new-session`
 (sin red: si `--unshare-net` no funciona ahí falla cerrado salvo
 `--permitir-red-sin-aislar` declarado con aviso; nunca se simula
-un aislamiento que no existe). Solo protege
+un aislamiento que no existe). Opciones de `exec` (antes del `--`;
+rutas relativas contra `--raiz`): `--escribible <dir>` repetible
+(defecto: crea `lab/` e `informe/` en la raíz; **debe caer dentro
+de `--raiz`** —allowlist: fuera, la raíz entera o symlink se
+rechaza—), `--lectura <dir>` repetible (directorios extra en
+solo-lectura; la raíz ya va en solo-lectura), `--red` (permite
+red), `--env K=V` repetible y `--heredar-env <nombre>` repetible
+(el entorno nace limpio con allowlist; nombres que parecen secreto
+no se heredan). Residuales: un socket dentro de la zona/lectura
+declarada sigue alcanzable y la zona legible incluye su `.git`.
+Solo protege
 los procesos lanzados envueltos; sin bubblewrap se declara, no se
 simula. Sin `perfil` ni
 `skills`, el brief es el genérico de siempre.

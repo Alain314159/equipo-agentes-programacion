@@ -10100,7 +10100,7 @@ def cmd_finding_a_tarea(db, a):
     arreglo desde un finding confirmado, con meta finding_seq/
     fix/check y titulo del finding; el retest sigue con
     meta.retest_of=<seq>."""
-    run = require_open_run(db, "finding-a-tarea")
+    require_open_run(db, "finding-a-tarea")
     e = require_event(db, a.seq, "finding-a-tarea")
     if e["type"] != "finding":
         raise SystemExit("finding-a-tarea solo sobre finding")

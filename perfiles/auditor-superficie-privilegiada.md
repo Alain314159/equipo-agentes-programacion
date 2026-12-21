@@ -8,6 +8,7 @@ Patrones: `patrones-seguridad/INDICE.md`; lee solo plantillas cuyas senales case
 - `source-code-review`: mapa source→sink y escalera de validación (alcanzable, explotable, impacto, reproducible).
 - `taint-trace`: reparar modelos source/sink/sanitizer cuando el analizador no ve el flujo D-Bus.
 - `static-analysis-sweep`: barrido determinista y triaje; nunca entregar el volcado crudo del escáner.
+Por tipo de tarea (manifiesto `tareas`, solo si tu tarea lo declara): `contratos`→`contratos-evm` (acceso/proxy/contabilidad EVM), `oraculos`→`contratos-evm`+`oraculos-precios` (frescura/confianza/spot). Patrones de clase: `patrones-seguridad/INDICE.md` del repo por referencia, no copiar.
 Descartadas por genéricas para este frente: `agent-security-auditor` (idéntico byte a byte al de VoltAgent; el más débil: compliance genérico con plantillas de cifras inventadas — conviene retirarlo o reescribirlo en la curación de skills, nunca usarlo como base sin reescribirlo) y `privilege-escalation` (enumeración pentest de sistemas vivos, no auditoría de código).
 
 ## Método

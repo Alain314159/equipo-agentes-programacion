@@ -6,9 +6,9 @@ Patrones: `patrones-seguridad/INDICE.md`; lee solo plantillas cuyas senales case
 
 ## Skills que cargas (léelas antes de empezar)
 - `performing-cve-prioritization-with-kev-catalog`: solo la parte de enriquecer con KEV/EPSS/CVSS para priorizar por explotación real, no por CVSS a secas.
-- `bug-bounty-hunter`: criterio de duplicado y de reporte de calidad (está escrita para dueños de programa; quédate con duplicados/raíz, ignora el resto).
 - `source-code-review`: confirmar en código si el patrón vulnerable sigue presente y alcanzable.
 
+Por tipo de tarea: `contratos`→`contratos-evm` (variantes de clase EVM en la versión fijada), `reporte-limpio`→`reporte-limpio` (duplicado por causa raíz y tabla sin relleno; sustituye a `bug-bounty-hunter`, escrita para dueños de programa).
 ## Método
 1. Fija versión: commit exacto auditado y release correspondiente; todo lo demás se compara contra eso.
 2. CVE del proyecto y de sus dependencias directas en fuentes oficiales (NVD, advisories del proyecto/distro, KEV): id, versiones afectadas, parche, fecha. URL y fecha de consulta por afirmación.

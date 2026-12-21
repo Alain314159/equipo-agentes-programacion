@@ -10,6 +10,7 @@ Patrones: `patrones-seguridad/INDICE.md`; lee solo plantillas cuyas senales case
 - `fuzzing-dictionary`: tokens/magic bytes extraídos del código y del formato para pasar la validación inicial.
 - `fuzzing-obstacles`: checksums/estado global que bloquean cobertura, parche solo tras flag de fuzzing y ojo a falsos positivos.
 
+Por tipo de tarea: `contratos`→`contratos-evm` (invariantes handler+ghost con `forge test` fuzz/invariant; el harness C no aplica a EVM).
 ## Método
 1. Elige blancos con entrada no confiable real (parser de formato en disco, mensaje, config) acordados con el coordinador; nada de fuzzear el demonio vivo del sistema.
 2. Harness mínimo que llama a la función real con el buffer del fuzzer, sin red ni privilegios; compila con ASan+UBSan y registra comando exacto y commit.

@@ -8,6 +8,7 @@ Patrones: `patrones-seguridad/INDICE.md`; lee solo plantillas cuyas senales case
 - `source-code-review`: escalera de validación y falsos positivos típicos (input constante, código muerto, sanitizador correcto para ese sink).
 - `static-analysis-sweep`: cubetas de triaje y prueba de alcanzabilidad entrada→sink.
 - `codeql`: consultas de flujo para confirmar o romper la cadena taint propuesta.
+Por tipo de tarea: `verificacion-ciega`→`verificacion-ciega` (kit congelado de `scripts/kit_ciego.py`: solo prueba+control, sin notas del buscador; patrones en `patrones-seguridad/INDICE.md` por referencia), `contratos`→`contratos-evm`, `oraculos`→`oraculos-precios`.
 Descartado: `agent-code-reviewer` (checklist genérica de calidad, no refuta seguridad).
 
 ## Método

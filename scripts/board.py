@@ -4332,6 +4332,24 @@ def _board_has_tokens(db):
         return False
 
 
+def _agent_authenticated(db, name):
+    """784: el agente tiene token_hash y el llamante ya paso
+    _check_agent_token (token valido presentado): identidad
+    probada, no solo el nombre. Sin hash no hay prueba."""
+    row = find_agent(db, name) if name else None
+    return bool(row and "token_hash" in row.keys()
+                and row["token_hash"])
+
+
+def _identity_proven(db, name):
+    """784: identidad probada para renovar leases por piggyback:
+    agente autenticado, o pizarra legada sin ningun token (ahi
+    el nombre es la identidad de todo el flujo manual). Agente
+    sin hash en pizarra CON tokens: nombre sin prueba, su
+    publish/ack no prolonga un lease que quiza no puede usar."""
+    return _agent_authenticated(db, name) or not _board_has_tokens(db)
+
+
 def _require_authenticated_leader(db, by, by_token, what,
                                   exclude=None):
     """Exige --by lider autenticado (606): lider registrado
@@ -5204,9 +5222,14 @@ def _piggyback_heartbeat(db, agent, run_id):
     dueno renuevan heartbeat y el lease (no caducado) de sus
     tareas vivas + reservas de esas tareas, en la misma
     transaccion. Identidad ya comprobada por el llamante (token
-    si hay hash). Lease caducado no resucita: claim/reclaim."""
+    si hay hash). Lease caducado no resucita: claim/reclaim.
+    784: sin identidad probada (agente sin hash en pizarra con
+    tokens) solo se marca heartbeat: no se prolonga un lease
+    inutilizable ni ajeno por nombre."""
     db.execute("UPDATE agents SET heartbeat_at=? WHERE name=?"
                " AND status='active'", (now(), agent))
+    if not _identity_proven(db, agent):
+        return []
     live = [r[0] for r in db.execute(
         "SELECT id FROM tasks WHERE owner=? AND run_id=?"
         " AND status IN ('running','blocked','review')"
@@ -5371,11 +5394,21 @@ def publish(db, author, type_, summary, severity="info",
     # Con varias vivas no se adivina: aviso en el resultado.
     inherited_task = False
     ambiguous_live = []
+    expired_live = []
     if not task_id:
-        live = db.execute(
-            "SELECT id,files FROM tasks WHERE owner=? AND run_id=?"
+        rows = db.execute(
+            "SELECT id,files,lease_expires_at FROM tasks"
+            " WHERE owner=? AND run_id=?"
             " AND status IN ('running','blocked','review')"
             " ORDER BY id", (author, run["run_id"])).fetchall()
+        # 786: heredar solo de tarea con lease VIVO; una caducada
+        # ya no es del autor a efectos de fencing (otro puede
+        # reclamarla) y atribuirle el evento falsea la traza.
+        live = [r for r in rows if not r["lease_expires_at"]
+                or r["lease_expires_at"] >= now()]
+        expired_live = [r["id"] for r in rows
+                        if r["lease_expires_at"]
+                        and r["lease_expires_at"] < now()]
         if len(live) == 1:
             task_id = live[0]["id"]
             inherited_task = True
@@ -5721,6 +5754,11 @@ def publish(db, author, type_, summary, severity="info",
             f"publish sin --task con {len(ambiguous_live)} tareas"
             f" vivas {ambiguous_live}: evento sin tarea (pasa"
             " --task para trazabilidad)")
+    if expired_live and not task_id:
+        warnings.append(
+            f"publish sin --task: tarea(s) {expired_live} con"
+            " lease caducado no heredada(s); reclama de nuevo"
+            " (claim) o pasa --task explicito")
     if severity in ("important", "critical") and not delivered:
         warnings.append(
             "evento important/critical sin destinatarios: nadie activo"
@@ -7811,6 +7849,33 @@ def cmd_heartbeat(db, a):
                     " AND expires_at>=?",
                     (_plus_minutes(RESERVATION_TTL_MINUTES), name,
                      *renewed_ids, now())).rowcount
+        elif _agent_authenticated(db, name):
+            # 784: identidad probada por token de agente: el
+            # heartbeat renueva los leases vivos aunque se haya
+            # perdido el lease_token (claim lo rota). Caducado
+            # sigue sin resucitar.
+            for t in live:
+                if t["lease_expires_at"] and \
+                        t["lease_expires_at"] < now():
+                    expired.append(t["id"])
+                else:
+                    cur = db.execute(
+                        "UPDATE tasks SET lease_expires_at=?"
+                        " WHERE id=? AND owner=?",
+                        (lease_until(), t["id"], name))
+                    if cur.rowcount:
+                        renewed += cur.rowcount
+                        renewed_ids.append(t["id"])
+            if renewed:
+                db.execute("UPDATE agents SET heartbeat_at=? WHERE name=?",
+                           (now(), name))
+                placeholders = ",".join("?" * len(renewed_ids))
+                reservations = db.execute(
+                    "UPDATE reservations SET expires_at=MAX(expires_at,?)"
+                    f" WHERE owner=? AND task_id IN ({placeholders})"
+                    " AND expires_at>=?",
+                    (_plus_minutes(RESERVATION_TTL_MINUTES), name,
+                     *renewed_ids, now())).rowcount
         else:
             expired = [t["id"] for t in live
                        if t["lease_expires_at"]
@@ -7825,10 +7890,12 @@ def cmd_heartbeat(db, a):
               "reservations_renewed": reservations,
               "expired_tasks": expired, "run_id": run["run_id"]}
     warnings = []
-    if not a.token and live:
-        warnings.append("sin --token no se renuevan leases ni"
-                        " heartbeat (fencing); usa el token de claim")
-    if a.token and expired and not renewed:
+    if not a.token and live and not renewed:
+        warnings.append("sin --token de lease ni token de agente"
+                        " no se renuevan leases ni heartbeat"
+                        " (fencing); usa el token de claim o"
+                        " recupera con claim --agent-token")
+    if expired and not renewed:
         warnings.append(
             f"lease caducado en {expired}: heartbeat no lo"
             " resucita; reclama la tarea de nuevo (claim/reclaim)")
@@ -7998,11 +8065,28 @@ def cmd_claim(db, a):
     """Claim solo pending/failed o viva con lease caducado. Done no
     se reabre por claim; blocked/review con lease vivo no se roban.
     Re-claim del dueno con lease vivo exige presentar
-    --lease-token: el token vigente nunca se revela por saber el
-    nombre del dueno (z45 F1)."""
+    --lease-token: el token nunca se revela a quien solo sabe el
+    nombre del dueno (z45 F1). 784 recuperacion de lease perdido:
+    el dueno autenticado con su token de agente rota el
+    lease_token (el viejo queda invalidado); un lider autenticado
+    con --by <lider> --recover-lease rota/transfiere el lease
+    vivo de forma explicita. Atomico (Capy3): todo el
+    check-and-set corre bajo write_txn/BEGIN IMMEDIATE y el
+    UPDATE lleva CAS owner+lease_token+status: entre N
+    reclamantes simultaneos gana uno y el resto recibe rechazo
+    con el nombre del dueno, sin doble asignacion."""
     run = require_open_run(db, "claim")
     agent = canon_agent(db, a.agent)
-    _check_agent_token(db, agent, getattr(a, "agent_token", None))
+    recover = bool(getattr(a, "recover_lease", False))
+    if recover:
+        # El lider autoriza; no se exige el token del agente
+        # destino (puede ser quien perdio sus credenciales).
+        _require_authenticated_leader(
+            db, getattr(a, "by", None),
+            getattr(a, "by_token", None), "claim --recover-lease")
+    else:
+        _check_agent_token(db, agent,
+                           getattr(a, "agent_token", None))
     with write_txn(db):
         run = require_open_run(db, "claim")
         task = require_task(db, a.task)
@@ -8026,18 +8110,13 @@ def cmd_claim(db, a):
                 " redefinirla o crear otra)")
         if status in ("running", "blocked", "review") and not expired:
             if owner and norm_agent(owner) == norm_agent(agent) \
-                    and task["lease_token"]:
+                    and task["lease_token"] \
+                    and getattr(a, "lease_token", None) == \
+                    task["lease_token"]:
                 token = task["lease_token"]
-                if getattr(a, "lease_token", None) != token:
-                    raise SystemExit(
-                        f"tarea {a.task} ya reclamada por {owner}"
-                        f" ({status}, lease vivo): re-claim exige"
-                        " --lease-token vigente; el token no se"
-                        " revela por nombre")
                 db.execute("UPDATE tasks SET lease_expires_at=?"
                            " WHERE id=? AND lease_token=?",
                            (lease_until(), a.task, token))
-                released = 0
                 db.execute("UPDATE agents SET status='active',"
                            "heartbeat_at=? WHERE name=?", (now(), agent))
                 backfilled = _backfill_deliveries(db, only_agent=agent)
@@ -8045,12 +8124,58 @@ def cmd_claim(db, a):
                      "status": status,
                      "lease_token": token,
                      "lease_expires_at": lease_until(),
+                     "released_reservations": 0,
+                     "backfilled": backfilled})
+                return
+            # 784: rotacion por dueno autenticado o lider con
+            # --recover-lease explicito. Sin ninguna de las dos
+            # pruebas, el lease vivo sigue sin robarse ni
+            # revelarse por nombre (z45 F1 intacto).
+            lider = None
+            if recover:
+                lider = _require_authenticated_leader(
+                    db, getattr(a, "by", None),
+                    getattr(a, "by_token", None),
+                    "claim --recover-lease")["name"]
+            dueno_autenticado = bool(
+                owner and norm_agent(owner) == norm_agent(agent)
+                and _agent_authenticated(db, agent))
+            if lider or dueno_autenticado:
+                token = new_token()
+                released = _release_task_reservations(
+                    db, owner, a.task) if owner and \
+                    norm_agent(owner) != norm_agent(agent) else 0
+                cur = db.execute(
+                    "UPDATE tasks SET owner=?,"
+                    "started_at=COALESCE(started_at,?),"
+                    "lease_expires_at=?,lease_token=?"
+                    " WHERE id=? AND status=? AND owner IS ?"
+                    " AND lease_token IS ?",
+                    (agent, now(), lease_until(), token, a.task,
+                     status, owner, task["lease_token"]))
+                if not cur.rowcount:
+                    raise SystemExit(
+                        f"tarea {a.task} cambio durante el claim")
+                db.execute("UPDATE agents SET status='active',"
+                           "heartbeat_at=? WHERE name=?",
+                           (now(), agent))
+                backfilled = _backfill_deliveries(db, only_agent=agent)
+                out({"ok": True, "task": a.task, "owner": agent,
+                     "status": status, "lease_token": token,
+                     "lease_expires_at": lease_until(),
+                     "lease_recovered": True,
+                     "recovered_by": lider or agent,
+                     "previous_owner": owner,
                      "released_reservations": released,
                      "backfilled": backfilled})
                 return
             raise SystemExit(
                 f"tarea ya reclamada por {owner} ({status}, lease"
-                " vivo); no se roba")
+                " vivo); no se roba. Si eres el dueno y perdiste"
+                " el lease_token, re-claim con tu token de agente"
+                " lo rota; un lider puede recuperar con"
+                " claim <tarea> <agente> --by <lider>"
+                " --recover-lease")
         token = new_token()
         released = _release_task_reservations(db, owner, a.task) \
             if owner and norm_agent(owner) != norm_agent(agent) else 0
@@ -8061,9 +8186,10 @@ def cmd_claim(db, a):
         cur = db.execute(
             "UPDATE tasks SET owner=?,status=?,started_at=COALESCE(started_at,?),"
             "lease_expires_at=?,lease_token=?,finished_at=NULL"
-            " WHERE id=? AND status=?",
+            " WHERE id=? AND status=? AND owner IS ?"
+            " AND lease_token IS ?",
             (agent, new_status, now(), lease_until(), token,
-             a.task, status))
+             a.task, status, owner, task["lease_token"]))
         if not cur.rowcount:
             raise SystemExit(f"tarea {a.task} cambio durante el claim")
         db.execute("UPDATE agents SET status='active',heartbeat_at=?"
@@ -9026,6 +9152,7 @@ def cmd_ack_all(db, a):
             " AND " + PENDING_ACK_SQL + " AND e.run_id=?"
             " AND e.status<>'rejected' GROUP BY e.severity",
             (agent, run["run_id"]))}
+        _piggyback_heartbeat(db, agent, run["run_id"])
     out({"ok": True, "acked": cur.rowcount,
          "acked_by_severity": {s: counts.get(s, 0) for s in severities},
          "pending_by_severity": pending})
@@ -10943,22 +11070,33 @@ def _cmd_next_actions_uncached(db, a):
                                       " --idempotency-key) o declara el"
                                       " total/motivo al cerrar"})
     if run:
-        # 633: tambien tras close (advisory visible en verify):
-        # total sin atribucion no deja tasks_pct 0 en silencio.
+        # 633/785: next-actions solo emite el advisory accionable
+        # (done sin coste NI motivo). El tasks_pct<100 con todo
+        # declarado o total de close sin atribuir ya lo declara
+        # verify/report desde cost_coverage: emitirlo tambien
+        # aqui lo duplicaba en verify y el detail ("sin coste
+        # ni motivo") era falso cuando without=0 y declared>0.
         cov = _cost_coverage(db, run)
-        if cov["tasks_without_cost_or_reason"] or (
-                run["finished_at"] and cov["tasks_done"]
-                and (cov["tasks_pct"] or 0) < 100):
+        if cov["tasks_without_cost_or_reason"]:
+            sin = cov["tasks_without_cost_or_reason"]
             actions.append({
                 "action": "coste-cobertura-parcial",
                 "tasks_done": cov["tasks_done"],
                 "tasks_with_usage": cov["tasks_with_usage"],
                 "tasks_pct": cov["tasks_pct"],
                 "agents_pct": cov["agents_pct"],
-                "detail": "tareas done sin coste ni motivo: el"
-                          " coordinador ingiere con ingest-usage o"
-                          " cost --by <lider>/--lease-token; no"
-                          " inventar tokens"})
+                "tasks_without_cost_or_reason": sin,
+                "tasks_cost_unknown_declared":
+                    cov["tasks_cost_unknown_declared"],
+                "tasks_covered_or_declared_pct":
+                    cov["tasks_covered_or_declared_pct"],
+                "detail": f"{sin} tarea(s) done sin coste ni"
+                          " motivo (declaradas desconocidas:"
+                          f" {cov['tasks_cost_unknown_declared']}):"
+                          " el coordinador ingiere con"
+                          " ingest-usage o cost --by"
+                          " <lider>/--lease-token; no inventar"
+                          " tokens"})
     n_tasks = len(tasks)
     n_del = db.execute(
         "SELECT COUNT(*) c FROM deliveries d JOIN events e"
@@ -12335,6 +12473,9 @@ def _build_parser_uncached():
     s = sub.add_parser("claim"); s.add_argument("task"); s.add_argument("agent")
     s.add_argument("--lease-token", default=None)
     s.add_argument("--agent-token", default=None)
+    s.add_argument("--by", default=None)
+    s.add_argument("--by-token", default=None)
+    s.add_argument("--recover-lease", action="store_true")
     s.set_defaults(fn=cmd_claim)
 
     s = sub.add_parser("task-status"); s.add_argument("task"); s.add_argument("status")

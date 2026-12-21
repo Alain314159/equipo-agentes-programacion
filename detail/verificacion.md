@@ -75,6 +75,22 @@
   kit-ciego-veredicto respuesta.txt`: el veredicto solo cuenta si
   `CONTROL: COMO-ESPERADO`; si el control tambien dispara, es
   no-concluyente y no confirma ni refuta.
+- **Evidencia bundle de un comando (F2)**: `enjambre.py evidencia
+  bundle finding.json --out <trabajo>/evidencia --autor A
+  --reproductor B` (o `scripts/evidencia.py bundle ...`) hace kit
+  ciego + reproduccion en lab sin red (unshare+bwrap, argv sin
+  shell, fail-closed sin aislamiento) + CAS
+  `objects/sha256/...` con manifiesto raiz citado por hash en
+  `manifiesto.sha256` + canario anti-filtracion plantado en las
+  notas (si aparece en la salida no se escribe nada) + reporte de
+  seguridad en texto plano que el proyecto ejecuta en un minuto
+  con `evidencia reproduce <bundle>`. Tabla completa: prueba si +
+  control si = confirmed solo en nivel A ejecutable; prueba si +
+  control si-dispara = kit invalido `uncertain`; prueba no +
+  control ok = rejected; resto uncertain. Niveles B inspeccionable
+  y C juicio maximo uncertain; autor == reproductor capa a
+  uncertain. Sin Gemini; limitacion de misma familia declarada en
+  manifiesto, prompt y reporte.
 - Property-based solo donde hay ley enunciable; mutation acotado a diff
   o nocturno, nunca por commit; cobertura como puerta global nunca.
 - Imports nuevos contrastados con patrones del repo antes de CI.

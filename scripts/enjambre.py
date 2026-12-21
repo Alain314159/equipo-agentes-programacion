@@ -3203,7 +3203,7 @@ def kit_ciego_para_verificar(finding, familia_buscador, db=None,
                       "por ceguera (sin notas del buscador), "
                       "kit congelado y control, no por familia",
         "campos_excluidos": kc.campos_excluidos(finding),
-        "prompt": kc.prompt_verificador(kit, "claude"),
+        "prompt": kc.prompt_verificador_ciego(kit),
     }
     if db:
         meta = {"kit_ciego_sha256": kit["sha256"],
@@ -3395,6 +3395,14 @@ def _cli_exec(args):
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "exec":
         _cli_exec(sys.argv[2:])
+    if len(sys.argv) > 1 and sys.argv[1] == "evidencia":
+        # Un comando unificado kit+reproduccion+reporte (F2):
+        # delega en scripts/evidencia.py hermano, sin Gemini.
+        _spec = importlib.util.spec_from_file_location(
+            "enjambre_evidencia", os.path.join(AQUI, "evidencia.py"))
+        _mod = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(_mod)
+        sys.exit(_mod.main(sys.argv[2:]))
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=["validate", "launch", "verify",
                                     "ingest-usage", "exec",

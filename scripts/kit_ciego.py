@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Kit de reproduccion congelado para verificador ciego (fix4-f13).
 
-Leccion Capy 1: quien verifica un hallazgo no debe ser de la misma
-familia de modelos que quien lo encontro, y no debe ver sus notas ni
-su razonamiento: solo la prueba. Este modulo construye ese kit.
+Sin Gemini (orden 2026-12-20): verifica otro agente Muse ciego, sin
+las notas ni el razonamiento de quien lo encontro: solo la prueba.
+Limitacion declarada: es la misma familia de modelos; la
+independencia viene de la ceguera, el kit congelado y el control
+negativo, no de otra familia. Este modulo construye ese kit.
+`scripts/evidencia.py` lo completa con reproduccion en lab sin red,
+CAS de evidencia, canario, niveles A/B/C y reporte en texto plano.
 
 Un kit contiene SOLO lo permitido, por lista blanca en cada nivel:
 
@@ -48,13 +52,12 @@ integrador):
 1. Al cerrar un finding con repro declarada, el orquestador llama
    ``kit = construir_kit(finding)`` y publica su ``kit["sha256"]``
    en la pizarra (meta) junto al veredicto que se pida.
-2. ``familia_verificadora(familia_buscador)`` da la familia contraria
-   ("claude" -> "gemini", "gemini" -> "claude"; familia desconocida
-   levanta ValueError: la independencia no se adivina).
-3. ``prompt_verificador(kit, familia_buscador)`` pasa la puerta y
-   devuelve el texto a enviar SOLO al worker de esa otra familia
-   (Gemini verifica lo de Muse y viceversa). El prompt lleva el kit
-   y nada del buscador: ni su familia, ni sus notas.
+2. ``prompt_verificador_ciego(kit)`` pasa la puerta y devuelve el
+   texto a enviar SOLO al agente Muse verificador. El prompt lleva
+   el kit y nada del buscador: ni su familia, ni sus notas.
+   (``familia_verificadora``/``prompt_verificador`` quedan como
+   legado de la etapa con familia contraria; el flujo nuevo no
+   despacha a Gemini.)
 4. El veredicto solo cuenta si el verificador reproduce la prueba
    Y el control se comporta como su esperado; si el control tambien
    "falla", la prueba no discrimina y el finding queda no concluyente.
@@ -518,6 +521,39 @@ def prompt_verificador(kit, familia_buscador):
         "El control es una variante que no deberia disparar el "
         "fallo: si el control tambien se comporta como la prueba, "
         "di NO-CONCLUYENTE.\n\n"
+        "Kit:\n" + json.dumps(kit, ensure_ascii=False, indent=2,
+                              sort_keys=True) + "\n")
+
+
+def prompt_verificador_ciego(kit):
+    """Texto ciego para otro agente Muse (flujo sin Gemini).
+
+    Pasa la puerta antes de generar nada. Declara la limitacion de
+    misma familia en el propio prompt: la independencia es la
+    ceguera + kit congelado + control, no otra familia."""
+    exigir_kit_limpio(kit)
+    return (
+        "Eres un verificador independiente. Te doy un kit de "
+        "reproduccion congelado (sha256 "
+        f"{kit['sha256']}). No sabes quien lo preparo ni que concluyo; "
+        "juzga solo la prueba. Limitacion declarada: eres de la "
+        "misma familia de modelos que quien lo encontro; tu "
+        "independencia es no ver sus notas, no otra familia.\n\n"
+        "Ejecuta la `prueba` y el `control` tal como estan "
+        "declarados, en un laboratorio sin red y con el comando "
+        "como lista de argumentos (sin shell): crea los archivos, "
+        "usa la entrada exacta y compara con su `esperado`. "
+        "`python3 scripts/evidencia.py bundle` ya lo hace y deja "
+        "la transcripcion en el CAS si tienes el bundle.\n\n"
+        "Responde con este formato exacto:\n"
+        "PRUEBA: REPRODUCE | NO-REPRODUCE | NO-CONCLUYENTE\n"
+        "CONTROL: COMO-ESPERADO | NO-COMO-ESPERADO | NO-CONCLUYENTE\n"
+        "EVIDENCIA: salida y codigo de salida observados en cada "
+        "uno\n\n"
+        "El control es una variante que no deberia disparar el "
+        "fallo: si el control tambien se comporta como la prueba, "
+        "el kit es invalido y el resultado es incierto "
+        "(NO-CONCLUYENTE), nunca confirmado.\n\n"
         "Kit:\n" + json.dumps(kit, ensure_ascii=False, indent=2,
                               sort_keys=True) + "\n")
 

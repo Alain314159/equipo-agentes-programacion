@@ -5926,6 +5926,22 @@ def cmd_init(db, a):
              a.memory or None, mode, level, run_id, state_version,
              json.dumps([f"{mode}/{level}"]), json.dumps(history),
              max_seq))
+        reactivados = []
+        if existing:
+            # Integracion R3 (575): al cerrar, la reconciliacion
+            # deja done a quien no tiene tareas vivas; el roster
+            # persiste entre runs, asi que el run nuevo reactiva
+            # a los done (planned sigue planned) con backfill
+            # desde ahora: sin esto el lider reconciliado no
+            # podia ni publicar la primera approval del run nuevo.
+            reactivados = [r[0] for r in db.execute(
+                "SELECT name FROM agents WHERE status='done'"
+                " ORDER BY name")]
+            if reactivados:
+                db.execute(
+                    "UPDATE agents SET status='active',"
+                    "heartbeat_at=?,backfill_from_seq=?"
+                    " WHERE status='done'", (now(), max_seq))
         if not existing:
             # Primera pizarra legada: eventos/tareas sin run son de este.
             db.execute("UPDATE events SET run_id=? WHERE run_id IS NULL",
@@ -5936,7 +5952,9 @@ def cmd_init(db, a):
                        (run_id,))
     out({"ok": True, "objective": a.objective.strip(),
          "memory": a.memory or None, "mode": mode, "level": level,
-         "run_id": run_id, "recreated": bool(getattr(db, "recreated", False))})
+         "run_id": run_id,
+         "agents_reactivated": reactivados,
+         "recreated": bool(getattr(db, "recreated", False))})
 
 
 # Vistas internas (report/success/next-actions) no necesitan

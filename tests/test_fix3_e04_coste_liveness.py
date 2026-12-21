@@ -165,7 +165,7 @@ class CoberturaTest(Base):
 class LivenessTest(Base):
     def test_572_piggyback_publish_ack_y_started_at(self):
         self.ok("task", "t1", "--title", "uno", "--files", "src/a.py")
-        c = self.ok("claim", "t1", "ana", "--agent-token", self.ana)
+        self.ok("claim", "t1", "ana", "--agent-token", self.ana)
         viejo = "2026-01-01T00:00:00.000+00:00"
         pronto = "2999-01-01T00:00:00.000+00:00"
         # heartbeat viejo, lease vivo pero corto (simulado pasado

@@ -151,15 +151,21 @@ class LaunchTest(unittest.TestCase):
     def test_launch_token_brief_0600_y_clave(self):
         p = {"objective": "x", "mode": "auditar", "level": "estandar",
              "agents": [{"name": "lider"}, {"name": "ana"}],
+             # e05/600: todo agente lanzado reclama una tarea
              "tasks": [{"id": "t1", "agent": "ana", "kind": "audit",
                         "files": ["x.py"], "dentro": "d", "fuera": "f",
+                        "contrato": "c", "evidencia": "e", "parada": "p"},
+                       {"id": "t2", "agent": "lider", "kind": "audit",
+                        "files": ["y.py"], "dentro": "d", "fuera": "f",
                         "contrato": "c", "evidencia": "e", "parada": "p"}]}
         with tempfile.TemporaryDirectory() as d:
             m = enjambre.launch(p, os.path.join(d, "b.db"),
                                 os.path.join(d, "briefs"))
             brief = open(m["briefs"]["ana"]).read()
             self.assertIn("ENJAMBRE_AGENT_TOKEN=", brief)
-            self.assertIn("<tarea>-<agente>-<lease_token>", brief)
+            # 564: clave con sha256(lease), nunca el lease en claro
+            self.assertIn("sha256sum", brief)
+            self.assertNotIn("<tarea>-<agente>-<lease_token>", brief)
             self.assertNotIn("<tarea>-final", brief)
             mode = stat.S_IMODE(os.stat(m["briefs"]["ana"]).st_mode)
             self.assertEqual(mode, 0o600)

@@ -568,7 +568,9 @@ class ValidacionModosTest(H):
                 self.meta(url="https://e.com/a", channel="foro",
                            disclosure=DISC, status="removed"))
         snap = self.ok("snapshot", "--campaign", "--json")["campaign"]
-        self.assertEqual(snap["placements_total"], 1)
+        # 576 strict: https://e.com/a no fusiona con la variante
+        # HTTPS://E.com/a/ (esquema/barra final ya no se pliegan)
+        self.assertEqual(snap["placements_total"], 2)
         # removed sin published previo en otra URL no realiza
         self.ok("publish", "lider", "placement", "p3", "--meta",
                 self.meta(url="https://z.example/x", channel="foro",
@@ -941,8 +943,11 @@ class Ronda2BoardTest(H):
             self.bad("publish", "falso", "mode-change", "cambio", "--meta",
                      self.meta(**{"from": "auditar", "to": "arreglar",
                                   "reason": "quiero cambiar"}))
-        self.ok("agent", "jefa", "--role", "l\u00edder")
-        self.ok("publish", "jefa", "mode-change", "cambio", "--meta",
+        # 606: segundo lider exige --by lider (legado: nombre)
+        jefa_tok = self.ok("agent", "jefa", "--role", "l\u00edder",
+                           "--by", "lider")["agent_token"]
+        self.ok("publish", "jefa", "mode-change", "cambio",
+                "--agent-token", jefa_tok, "--meta",
                 self.meta(**{"from": "auditar", "to": "arreglar",
                              "reason": "reclasifico el trabajo"}))
 
@@ -2112,27 +2117,38 @@ class Ronda3BoardTest(H):
                      "--meta", self.meta(resultado="hecho de verdad",
                                          evidencia="tests en verde",
                                          pendiente="ninguno"))
-        self.ok("agent", "ana", "--role", "lider")
+        self.ok("agent", "ana", "--role", "lider", "--by", "lider")
         self.assertIsNone(self.ok("report")["final_report"])
         self.ok("reject", str(fr["seq"]), "--by", "ana",
                 "--reason", "retiro mi informe")
-        self.ok("agent", "jefa-x", "--role", "lider")
+        jefa_tok = self.ok("agent", "jefa-x", "--role", "lider",
+                           "--by", "lider")["agent_token"]
         fr2 = self.ok("publish", "jefa-x", "final-report", "informe",
+                      "--agent-token", jefa_tok,
                       "--meta", self.meta(
                           resultado="hecho de verdad",
                           evidencia="tests en verde",
                           pendiente="ninguno"))
-        self.ok("agent", "jefa-x", "--role", "verificador")
+        self.ok("agent", "jefa-x", "--role", "verificador",
+                "--agent-token", jefa_tok)
         self.assertIsNotNone(self.ok("report")["final_report"])
         self.ok("agent", "ana", "--role", "impl")
         self.bad("reject", str(fr2["seq"]), "--by", "ana",
                  "--reason", "no me gusta")
+        # 606/607: con tokens en la pizarra, el lider legado
+        # acuna primero el suyo y autoriza con credencial
+        lider_tok = self.ok("agent", "lider", "--role", "lead",
+                            "--mint-token", "--by",
+                            "lider")["agent_token"]
         for nombre, rol, desde, hasta in (
                 ("coord", "coordinadora", "arreglar", "auditar"),
                 ("jefa2", "jefa", "auditar", "arreglar"),
                 ("cir", "l\u0456der", "arreglar", "auditar")):
-            self.ok("agent", nombre, "--role", rol)
+            tok = self.ok("agent", nombre, "--role", rol,
+                          "--by", "lider", "--by-token",
+                          lider_tok)["agent_token"]
             self.ok("publish", nombre, "mode-change", "cambio",
+                    "--agent-token", tok,
                     "--meta", self.meta(**{
                         "from": desde, "to": hasta,
                         "reason": "reclasifico el trabajo"}))

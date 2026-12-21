@@ -148,8 +148,14 @@ class LaunchTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             m = enjambre.launch(plan(), os.path.join(d, "b.db"),
                                 os.path.join(d, "briefs"))
-            self.assertEqual(sorted(os.listdir(d)),
-                             ["b.db", "b.db.board-marker.json", "briefs"])
+            # e04/575: backup automatico de launch junto a la db
+            nombres = sorted(os.listdir(d))
+            backups = [n for n in nombres
+                       if n.startswith("b.db.bak-auto-launch-")]
+            self.assertEqual(len(backups), 1, nombres)
+            self.assertEqual(
+                [n for n in nombres if n not in backups],
+                ["b.db", "b.db.board-marker.json", "briefs"])
             # La db colocada no comparte inode con ningun temporal.
             self.assertEqual(os.stat(m["db"]).st_nlink, 1)
 

@@ -103,8 +103,10 @@ class CampanaTest(Harness):
         out = self.board("init", "--objective", "codigo", "--mode", "campaña")
         self.assertEqual(out["mode"], "campana")
         self.board("agent", "lider", "--role", "lead")
+        # e04/571: lider sin token sale como advisory
         self.assertEqual([a["action"] for a in self.actions()],
-                         ["campana-sin-placements"])
+                         ["campana-sin-placements",
+                          "agente-sin-token"])
         self.board("init", "--objective", "otra", "--mode", "investigar",
                    "--force-new", "--agent", "lider",
                    "--reason", "nuevo frente de prueba")

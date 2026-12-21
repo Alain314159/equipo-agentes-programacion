@@ -770,11 +770,11 @@ class Launch(unittest.TestCase):
             db = os.path.join(d, "b.db"); out = os.path.join(d, "briefs")
             real = enjambre.board
             llamadas = {"n": 0}
-            def board_falla(*args):
+            def board_falla(*args, **kwargs):
                 llamadas["n"] += 1
                 if llamadas["n"] == 3:
                     raise SystemExit("board rechaza")
-                return real(*args)
+                return real(*args, **kwargs)
             enjambre.board = board_falla
             try:
                 with rechazo("board rechaza"):

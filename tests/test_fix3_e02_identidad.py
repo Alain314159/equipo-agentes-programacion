@@ -165,7 +165,7 @@ class Init608(Base):
                 "--force-new", "--agent", "lider",
                 "--reason", "motivo real de cambio")
         # MCP: board_init expone agent_token y lo exige
-        lider = self.ok("agent", "ana", "--role", "impl",
+        self.ok("agent", "ana", "--role", "impl",
                         "--mint-token")
         # lider legado sin hash en pizarra con tokens: no basta
         r = board_mcp.call_tool(self.db, "board_init", {

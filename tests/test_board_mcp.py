@@ -342,6 +342,8 @@ class McpTest(unittest.TestCase):
     def test_backup(self):
         self.structured("board_publish", {"author": "ana", "type": "note",
                                           "summary": "antes del backup"})
+        # 439: el directorio destino debe existir (no se crea)
+        os.makedirs(os.path.join(self.dir, "copia"))
         dest = os.path.join(self.dir, "copia", "board.bak")
         info = self.structured("board_backup", {"path": dest})
         self.assertTrue(info["ok"])

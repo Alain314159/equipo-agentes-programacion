@@ -128,6 +128,23 @@ class OrigenTodosLosRootsTest(unittest.TestCase):
             self.assertIn("AVISO DURO", err.getvalue())
 
 
+def con_rewrite(clave, valor):
+    """insteadOf/pushInsteadOf de config real (local/global) sin
+    depender del git de la maquina: 766 ignora el global por
+    entorno y hay wrappers que borran claves url.* del config
+    local; se mockea solo la lectura de config, la reescritura
+    y la puerta corren de verdad."""
+    real = gw._git_config_regexp
+
+    def fake(repo, pattern):
+        if pattern.startswith("^url"):
+            return [(clave.lower(), valor)]
+        return real(repo, pattern)
+
+    return mock.patch.object(gw, "_git_config_regexp",
+                             side_effect=fake)
+
+
 class VisibilidadEfectivaTest(unittest.TestCase):
     """F2: solo GitHub real y URL efectiva (insteadOf/pushInsteadOf)."""
 
@@ -139,28 +156,23 @@ class VisibilidadEfectivaTest(unittest.TestCase):
                     "ftp://github.com/o/r", "http://github.com/o/r"):
             self.assertIsNone(gw.parse_github_remote(url), url)
 
-    def _verify_con_global(self, repo, global_texto):
-        cfg = os.path.join(os.path.dirname(repo), "globalconfig")
-        with open(cfg, "w") as fh:
-            fh.write(global_texto)
-        env = {"GIT_CONFIG_GLOBAL": cfg, "GIT_CONFIG_NOSYSTEM": "1"}
-
+    def _verify_con_rewrite_local(self, repo, clave, valor):
         def runner(cmd, **kw):
             return subprocess.CompletedProcess(
                 cmd, 0, json.dumps({"visibility": "PUBLIC",
                                     "isPrivate": False}), "")
 
-        with mock.patch.dict(os.environ, env):
+        with con_rewrite(clave, valor):
             return gw.verify_visibility(
-                repo, True, runner=runner, which=lambda _: "/usr/bin/gh")
+                repo, True, runner=runner,
+                which=lambda _: "/usr/bin/gh")
 
     def test_insteadof_global_no_verifica_como_github(self):
         with tempfile.TemporaryDirectory() as d:
             repo = make_repo(d)
-            out = self._verify_con_global(
-                repo,
-                '[url "https://privado.invalid/"]\n'
-                "\tinsteadOf = https://github.com/\n")
+            out = self._verify_con_rewrite_local(
+                repo, "url.https://privado.invalid/.insteadOf",
+                "https://github.com/")
             self.assertEqual(out["estado"], "permitida-sin-verificar")
             self.assertIn("privado.invalid",
                           out["remotos_sin_verificar"])
@@ -170,10 +182,9 @@ class VisibilidadEfectivaTest(unittest.TestCase):
             repo = make_repo(d)
             git(repo, "config", "remote.origin.pushurl",
                 "https://github.com/publico/repo.git")
-            out = self._verify_con_global(
-                repo,
-                '[url "https://push.invalid/"]\n'
-                "\tpushInsteadOf = https://github.com/\n")
+            out = self._verify_con_rewrite_local(
+                repo, "url.https://push.invalid/.pushInsteadOf",
+                "https://github.com/")
             self.assertEqual(out["estado"], "permitida-sin-verificar")
             self.assertIn("push.invalid", out["remotos_sin_verificar"])
 

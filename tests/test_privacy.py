@@ -283,7 +283,16 @@ class PrReviewIntegrationTest(unittest.TestCase):
         self.assertIn("[REDACTADO:", r.stdout)
         self.assertIn("redactado", r.stderr)
 
-    def test_private_repo_blocks_before_reviewers(self):
+    def test_no_verificable_blocks_before_reviewers(self):
+        # 766: un gh falso en el PATH del entorno ya no se usa
+        # (PATH seguro) y un remoto no verificable bloquea antes
+        # de revisores igual que un privado (la rama PRIVATE con
+        # gh real la cubren los unitarios de auditoria_pr_review).
+        # Slug GitHub inexistente: gh real no lo verifica y la
+        # puerta bloquea; el gh falso de PATH no manda.
+        self.git("remote", "set-url", "origin",
+                 "https://github.com/enjambre-test-766-inexistente/"
+                 "repo-inexistente-766.git")
         bindir = os.path.join(self.repo, "bin")
         os.makedirs(bindir)
         gh = os.path.join(bindir, "gh")
@@ -294,8 +303,10 @@ class PrReviewIntegrationTest(unittest.TestCase):
         os.chmod(gh, 0o755)
         env = dict(os.environ, PATH=bindir + os.pathsep + os.environ["PATH"])
         r = self.run_pr("--public", env=env)
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("PRIVATE", r.stderr)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertNotIn("PRIVATE", r.stderr)
+        self.assertIn("bloqueado", r.stderr)
+        self.assertIn("Nada ha salido", r.stderr)
         self.assertNotIn("hallazgos", r.stdout)
 
     def test_without_public_blocked(self):

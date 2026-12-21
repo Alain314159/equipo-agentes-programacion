@@ -83,6 +83,23 @@ def verificada(slug="publico/repo"):
             "remotos_sin_verificar": []}
 
 
+def con_rewrite(clave, valor):
+    """insteadOf/pushInsteadOf de config real (local/global) sin
+    depender del git de la maquina: 766 ignora el global por
+    entorno y hay wrappers que borran claves url.* del config
+    local; se mockea solo la lectura de config, la reescritura
+    y la puerta corren de verdad."""
+    real = gw._git_config_regexp
+
+    def fake(repo, pattern):
+        if pattern.startswith("^url"):
+            return [(clave.lower(), valor)]
+        return real(repo, pattern)
+
+    return mock.patch.object(gw, "_git_config_regexp",
+                             side_effect=fake)
+
+
 class GitEnvHeredado468Test(unittest.TestCase):
     def test_git_dir_ajeno_no_cambia_el_material(self):
         with tempfile.TemporaryDirectory() as d:
@@ -112,7 +129,9 @@ class GitEnvHeredado468Test(unittest.TestCase):
                 with self.assertRaises(gw.PrivacyBlocked):
                     gw.verify_visibility(repo)
 
-    def test_env_saneado_conserva_config_global(self):
+    def test_env_saneado_no_conserva_config_global(self):
+        # 766: GIT_CONFIG_GLOBAL del entorno ya no manda; el
+        # config global real se lee por HOME anclado, no por env.
         with mock.patch.dict(os.environ, {
                 "GIT_DIR": "/x/.git", "GIT_CONFIG_COUNT": "1",
                 "GIT_CONFIG_GLOBAL": "/tmp/globalconfig",
@@ -121,32 +140,27 @@ class GitEnvHeredado468Test(unittest.TestCase):
         self.assertNotIn("GIT_DIR", env)
         self.assertNotIn("GIT_CONFIG_COUNT", env)
         self.assertNotIn("GH_HOST", env)
-        self.assertEqual(env["GIT_CONFIG_GLOBAL"],
-                         "/tmp/globalconfig")
+        self.assertNotIn("GIT_CONFIG_GLOBAL", env)
+        self.assertNotIn("GIT_CONFIG_NOSYSTEM", env)
 
 
 class PushInsteadOf457Test(unittest.TestCase):
     def test_pushinsteadof_sin_pushurl_cuenta(self):
         with tempfile.TemporaryDirectory() as d:
             repo = make_repo(d)
-            # pushInsteadOf via config global por fichero (la que
-            # _env_saneado conserva; F2).
-            cfg = os.path.join(d, "globalconfig")
-            with open(cfg, "w") as fh:
-                fh.write('[url "https://privado.invalid/"]\n'
-                         "\tpushInsteadOf = https://github.com/\n")
-            env = {"GIT_CONFIG_GLOBAL": cfg,
-                   "GIT_CONFIG_NOSYSTEM": "1"}
-            with mock.patch.dict(os.environ, env):
-                slot = gw._effective_remote_urls(repo)["origin"]
-            self.assertEqual(
-                slot["fetch"], ["https://github.com/publico/repo.git"])
-            self.assertIn("https://privado.invalid/publico/repo.git",
-                          slot["push"])
             runner = lambda cmd, **kw: subprocess.CompletedProcess(  # noqa: E731
                 cmd, 0, json.dumps({"visibility": "PUBLIC",
                                     "isPrivate": False}), "")
-            with mock.patch.dict(os.environ, env):
+            with con_rewrite(
+                    "url.https://privado.invalid/.pushInsteadOf",
+                    "https://github.com/"):
+                slot = gw._effective_remote_urls(repo)["origin"]
+                self.assertEqual(
+                    slot["fetch"],
+                    ["https://github.com/publico/repo.git"])
+                self.assertIn(
+                    "https://privado.invalid/publico/repo.git",
+                    slot["push"])
                 self.assertIn("privado.invalid",
                               gw._git_remote_urls(repo)[-1])
                 out = gw.verify_visibility(
